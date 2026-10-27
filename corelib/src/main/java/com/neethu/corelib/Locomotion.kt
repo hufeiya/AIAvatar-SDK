@@ -150,6 +150,20 @@ enum class WalkStartResult {
 }
 
 /**
+ * A walk started from standstill — emitted on [AvatarController.walkStarted]
+ * once per walk ([SoulLinkRenderer.startWalk] 的 wasIdle 分支；走动中 retarget
+ * 不触发). [AvatarEvent.WalkStarted]（带锚点名）只覆盖 LLM `<move>` cue 路径，
+ * 本类型补齐 ai_cmd/普通 walk_to 的起步信号——消费方：电影运镜导演层的
+ * FOLLOW 跟拍规则（cinematic-camera-feasibility §5）。
+ */
+data class WalkStarted(
+    val targetX: Float,
+    val targetZ: Float,
+    /** Requested ground speed in m/s（引擎 speedCap 钳制后的有效值）. */
+    val speedMps: Float,
+)
+
+/**
  * A walk ended — emitted on [AvatarController.walkFinished] once per walk.
  * [arrived]=true means the state machine reached the target; false means the
  * walk was cancelled (user/LLM stop, interrupt). Coordinates are the final

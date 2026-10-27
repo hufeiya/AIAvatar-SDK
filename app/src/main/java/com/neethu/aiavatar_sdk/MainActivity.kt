@@ -94,6 +94,7 @@ import com.neethu.aiadapter.api.EmbeddingConfig
 import com.neethu.aiadapter.openai.OpenAiCompatibleEmbeddingAdapter
 import com.neethu.orchestrator.memory.memoryTextsOf
 import com.neethu.aiavatar_sdk.multiavatar.MultiAvatarActivity
+import com.neethu.aiavatar_sdk.camera.CameraDirector
 import com.neethu.aiavatar_sdk.ui.OnboardingGuideSheet
 import com.neethu.aiavatar_sdk.ui.MemoryPanel
 import com.neethu.aiavatar_sdk.ui.GuideVariant
@@ -1317,6 +1318,32 @@ private fun DemoScreen(
     }
 
     var chatPhase by remember { mutableStateOf(ConversationPhase.IDLE) }
+
+    // ── 电影级运镜导播（cinematic-camera-feasibility §5，P0）：三态优先级
+    // MANUAL > LLM 标签（景别请求，Solver 落位）> AUTO（走/说/回合事件表）。
+    // 相机命令统一经 AvatarController.setCameraShotSolved（面向半球+遮挡解算）。
+    val cameraDirector = remember { CameraDirector(controller, scope) }
+    cameraDirector.sessionPhase = { chatPhase }
+    cameraDirector.isVideoMode = { uiState.inputMode == InputMode.VIDEO }
+    cameraDirector.videoGestureEndsAtMs = { gestureEndsAtMs }
+    // 导演应用的景别同步 UI 徽标（P1 收编：原视频模式分支的双写归一）。
+    cameraDirector.onShotApplied = { shot ->
+        currentShot = shot
+        shotLabel = shot.label(uiState.lang)
+    }
+    LaunchedEffect(cameraDirector) {
+        // 触摸 DOWN / pad look / ai_cmd orbit·pan·zoom·reset → MANUAL 锁存
+        // （2.5s 无操作回 AUTO）；显式 camera_shot 在 FAB/ai_cmd 侧走 onManualShot。
+        controller.onManualCameraGrab = { cameraDirector.onManualCameraInput() }
+        // 运镜 glide 到位/中断感知（P1 onArrive/onInterrupt）
+        controller.onCameraShotArrived = { cameraDirector.onShotArrived() }
+        controller.onCameraShotInterrupted = { cameraDirector.onShotInterrupted() }
+        // ai_cmd/普通 walk_to 不经 <move> cue、不发 AvatarEvent.WalkStarted
+        // （该事件只在锚点 cue 路径发射）——导演跟拍规则直接吃控制器级起步流
+        // （cue 路径的双重触发由导演签名去重吸收）。挂起收集须在最后一行。
+        controller.walkStarted.collect { cameraDirector.onWalkStarted() }
+    }
+
     // 自主生命体的「用户刚说话」钩子（问候冷却重置）：rig 在下方
     // interactionCoordinator 之后创建，先占位后回填（docs/autonomy-feasibility.md §5）。
     var autonomyUserSpokeHook by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -1392,6 +1419,8 @@ private fun DemoScreen(
                         chatLines.clear()
                         chatLines.addAll(next)
                         chatLog("SentenceStarted #${ev.sequence}")
+                        // 导播：说话时距离还远 → 面向特写兜底（LLM 忘发标签的本地解）
+                        cameraDirector.onSentenceStarted()
                     }
                     is AvatarEvent.SentenceEnded ->
                         chatLog("SentenceEnded #${ev.sequence}")
@@ -1413,6 +1442,8 @@ private fun DemoScreen(
                         currentShot = ev.shot
                         shotLabel = ev.shot.label(uiState.lang)
                         chatLog("CameraChanged ${ev.shot.name}")
+                        // 导播：LLM 标签语义=景别请求，重落位为 Solver 方位
+                        cameraDirector.onLlmCameraTag(ev.shot)
                     }
                     is AvatarEvent.TagRejected ->
                         chatLog("TagRejected[${ev.kind}] ${ev.raw} reason=${ev.reason}")
@@ -1451,6 +1482,8 @@ private fun DemoScreen(
                         chatLines.clear()
                         chatLines.addAll(next)
                         chatLog("WalkStarted ${ev.anchor} target=(${ev.targetX}, ${ev.targetZ})")
+                        // 导播：无锁定且本回合 LLM 未发标签 → FOLLOW（Solver 定距）
+                        cameraDirector.onWalkStarted()
                     }
                     is AvatarEvent.WalkArrived -> {
                         val next = ChatTranscript.append(
@@ -1461,6 +1494,8 @@ private fun DemoScreen(
                         chatLines.clear()
                         chatLines.addAll(next)
                         chatLog("WalkArrived (${ev.x}, ${ev.z})")
+                        // 导播：SPEAKING → CU；否则 1.2s 落定确认后回 FS 静观
+                        cameraDirector.onWalkSettled(arrived = true)
                     }
                     is AvatarEvent.WalkInterrupted -> {
                         // 归因分流（collision-feasibility §4.3 步骤 3）：BLOCKED =
@@ -1477,6 +1512,8 @@ private fun DemoScreen(
                         chatLines.clear()
                         chatLines.addAll(next)
                         chatLog("WalkInterrupted (${ev.x}, ${ev.z}) reason=${ev.reason} blocker=${ev.blockerId}")
+                        // 导播：与 WalkArrived 同表（SPEAKING → CU）；FOLLOW 中被打断保持跟拍防翻飞
+                        cameraDirector.onWalkSettled(arrived = false)
                     }
                     is AvatarEvent.ToolCallsIssued ->
                         chatLog("ToolCallsIssued ${ev.names}")
@@ -1484,19 +1521,10 @@ private fun DemoScreen(
                         chatLog("ToolCallFinished ${ev.name} isError=${ev.isError}")
                     is AvatarEvent.TurnCompleted -> {
                         chatLog("TurnCompleted subtitleLen=${chatLines.lastOrNull { it.role == ChatRole.AVATAR }?.text?.length ?: 0}")
-                        // 需求 6:视频模式回合结束(语音+手势都到点)自动回面部特写
-                        if (uiState.inputMode == InputMode.VIDEO) {
-                            launch {
-                                val waitMs = gestureEndsAtMs - System.currentTimeMillis()
-                                if (waitMs > 0) delay(waitMs)
-                                // 等待期间用户可能已切走视频模式,复查再动镜头
-                                if (uiState.inputMode == InputMode.VIDEO) {
-                                    controller.setCameraShot(CameraShot.CLOSE_UP)
-                                    currentShot = CameraShot.CLOSE_UP
-                                    shotLabel = CameraShot.CLOSE_UP.label(uiState.lang)
-                                }
-                            }
-                        }
+                        // 导播（P1 收编）：视频模式=等手势播完回面向 CU（旧逻辑
+                        // 原样搬入 CameraDirector.onTurnCompleted，UI 徽标经
+                        // onShotApplied 同步）；普通模式=延时 1.5s 回 MS
+                        cameraDirector.onTurnCompleted()
                     }
                     is AvatarEvent.TurnFailed -> {
                         chatError = ev.error.message ?: uiState.strings().turnFailed
@@ -3348,7 +3376,8 @@ private fun DemoScreen(
                     val shots = CameraShot.entries
                     val next = shots[(shots.indexOf(currentShot) + 1).mod(shots.size)]
                     currentShot = next
-                    controller.setCameraShot(next)
+                    // 显式景别命令 = 手动锁存 + Solver 落位（导播三态的 MANUAL 态）
+                    cameraDirector.onManualShot(next)
                     shotLabel = next.label(uiState.lang)
                 },
                 shape = RoundedCornerShape(50),

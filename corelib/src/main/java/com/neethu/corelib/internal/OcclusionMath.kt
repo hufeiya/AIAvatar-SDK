@@ -24,7 +24,22 @@ internal object OcclusionMath {
         target: FloatArray,
         min: FloatArray,
         max: FloatArray,
-    ): Boolean {
+    ): Boolean = segmentAabbEntryT(eye, target, min, max) != null
+
+    /**
+     * Segment [eye]→[target] vs AABB [min]..[max]: entry parameter t clamped
+     * to [0, 1] (slab method, same semantics as [segmentIntersectsAabb] — a
+     * start-inside segment enters at t = 0), or null when the segment misses.
+     *
+     * 消费方：ShotSolver 降级排序（cinematic-camera-feasibility §4.5「取遮挡
+     * 线最晚命中」需要每条视线的穿透起点，Boolean 变体表达不了）。
+     */
+    fun segmentAabbEntryT(
+        eye: FloatArray,
+        target: FloatArray,
+        min: FloatArray,
+        max: FloatArray,
+    ): Float? {
         var tEnter = 0f
         var tExit = 1f
         for (axis in 0..2) {
@@ -33,7 +48,7 @@ internal object OcclusionMath {
             val hi = max[axis]
             if (abs(d) < 1e-8f) {
                 // Parallel to this axis' slabs: must start inside the slab.
-                if (eye[axis] < lo || eye[axis] > hi) return false
+                if (eye[axis] < lo || eye[axis] > hi) return null
             } else {
                 val inv = 1f / d
                 var t0 = (lo - eye[axis]) * inv
@@ -45,10 +60,10 @@ internal object OcclusionMath {
                 }
                 if (t0 > tEnter) tEnter = t0
                 if (t1 < tExit) tExit = t1
-                if (tEnter > tExit) return false
+                if (tEnter > tExit) return null
             }
         }
-        return true
+        return tEnter
     }
 
     /**

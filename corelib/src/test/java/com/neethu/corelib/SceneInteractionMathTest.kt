@@ -141,7 +141,7 @@ class SceneInteractionMathTest {
     @Test
     fun `lie target points the head along yaw forward with the belly up`() {
         // yaw=180（BED_LIE）：head 应指向 -Z，脸朝 +Y
-        val lie = ContactPoseMath.lieTargetMatrix(identity(), 180f)
+        val lie = ContactPoseMath.lieTargetMatrix(identity(), 180f, 0f)
         val q = ContactPoseMath.toQuaternion(lie)
         val headAxis = applyQuat(q, floatArrayOf(0f, 1f, 0f))
         assertEquals(0f, headAxis[0], 1e-4f)
@@ -155,12 +155,45 @@ class SceneInteractionMathTest {
 
     @Test
     fun `lie target yaw 0 points the head toward plus Z`() {
-        val lie = ContactPoseMath.lieTargetMatrix(identity(), 0f)
+        val lie = ContactPoseMath.lieTargetMatrix(identity(), 0f, 0f)
         val q = ContactPoseMath.toQuaternion(lie)
         val headAxis = applyQuat(q, floatArrayOf(0f, 1f, 0f))
         assertEquals(0f, headAxis[0], 1e-4f)
         assertEquals(0f, headAxis[1], 1e-4f)
         assertEquals(1f, headAxis[2], 1e-4f) // forward(0) = +Z
+    }
+
+    @Test
+    fun `lie target is supine regardless of pre-lie heading - prone regression`() {
+        // P1 真机验收⑤回归：Rx(−90) 是世界系翻倒，不先归一 heading 时脸的
+        // 朝天分量 = 入睡前朝向的 z 分量（朝 −Z 半球入睡即俯卧——真机实锤
+        // bed_lie 后俯卧、俯拍弧全圆无脸）。修复后：任意站立 heading 入睡，
+        // 肚皮恒朝 +Y（仰卧）、头恒指向 forward(yawDeg)。
+        for (headingDeg in listOf(0f, 90f, 180f, -90f, -135f)) {
+            val stand = rotationY(headingDeg)
+            val lie = ContactPoseMath.lieTargetMatrix(stand, 180f, Math.toRadians(headingDeg.toDouble()).toFloat())
+            val q = ContactPoseMath.toQuaternion(lie)
+            val belly = applyQuat(q, floatArrayOf(0f, 0f, 1f))
+            assertEquals("heading=$headingDeg 肚皮应朝 +Y", 1f, belly[1], 1e-4f)
+            assertEquals("heading=$headingDeg 肚皮水平分量应为 0", 0f, belly[0], 1e-4f)
+            assertEquals(0f, belly[2], 1e-4f)
+            val headAxis = applyQuat(q, floatArrayOf(0f, 1f, 0f))
+            assertEquals("heading=$headingDeg 头应指向 forward(180°)=-Z", -1f, headAxis[2], 1e-4f)
+            assertEquals(0f, headAxis[1], 1e-4f)
+        }
+    }
+
+    /** 世界系绕 Y 旋转矩阵（列主序，无平移/缩放）。 */
+    private fun rotationY(deg: Float): FloatArray {
+        val r = Math.toRadians(deg.toDouble())
+        val c = kotlin.math.cos(r).toFloat()
+        val s = kotlin.math.sin(r).toFloat()
+        return floatArrayOf(
+            c, 0f, -s, 0f,
+            0f, 1f, 0f, 0f,
+            s, 0f, c, 0f,
+            0f, 0f, 0f, 1f,
+        )
     }
 
     @Test

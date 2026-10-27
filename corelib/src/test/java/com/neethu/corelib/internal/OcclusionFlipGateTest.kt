@@ -70,4 +70,28 @@ class OcclusionFlipGateTest {
         gate.reset()
         assertFalse(gate.flipsAllowed)
     }
+
+    // ── P1 单向化（cinematic-camera-feasibility §6.2）：每帧 ≤1 组翻转限流 ──
+
+    @Test
+    fun `每帧预算1组 领完即拒 下一帧重置`() {
+        val gate = OcclusionFlipGate()
+        gate.update(false, false, 0.016f)
+        assertTrue("本帧第 1 组可领", gate.tryTakeFlip())
+        assertFalse("同帧第 2 组拒绝（≤1 组/帧）", gate.tryTakeFlip())
+        gate.update(false, false, 0.016f) // 帧边界：预算重置
+        assertTrue("下一帧预算恢复", gate.tryTakeFlip())
+        assertFalse(gate.tryTakeFlip())
+    }
+
+    @Test
+    fun `运动期预算独立于稳态闸 hide照常可领`() {
+        // P1 单向化：flipsAllowed=false（运动窗）只冻结 unhide；hide 走同一
+        // 预算口——运动中预算照常可领（放行方向由控制器 hide/unhide 分流）。
+        val gate = OcclusionFlipGate()
+        gate.update(bodyMoving = true, cameraGliding = true, dtSeconds = 0.016f)
+        assertFalse("运动窗稳态闸关（unhide 冻结）", gate.flipsAllowed)
+        assertTrue("hide 预算不受稳态闸影响", gate.tryTakeFlip())
+        assertFalse(gate.tryTakeFlip())
+    }
 }

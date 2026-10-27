@@ -72,6 +72,13 @@ internal class ContactPoseController(
 
         /** Return to the stand matrix on clear. */
         private const val EXIT_SECONDS = 0.6f
+
+        /** 视为「定姿中」的相位窗（activeRequest 的有效窗口；EXITING 起身中不豁免）。 */
+        private val POSED_PHASES = setOf(
+            ContactPosePhase.ENTERING,
+            ContactPosePhase.ALIGNING,
+            ContactPosePhase.HOLDING,
+        )
     }
 
     private var phase = ContactPosePhase.NONE
@@ -102,6 +109,13 @@ internal class ContactPoseController(
     val isActive: Boolean get() = phase != ContactPosePhase.NONE
 
     fun snapshot(): ContactPoseSnapshot = ContactPoseSnapshot(phase, kind, aligned)
+
+    /**
+     * 当前生效的接触请求（相机 P1 接触家具豁免的反查锚源，§4.3）：坐/躺
+     * 定姿进行中（ENTERING/ALIGNING/HOLDING）返回原请求（含接触点 x/y/z 与
+     * LIE 的脚→头轴 yawDeg）；NONE/EXITING 返回 null（起身中不豁免）。
+     */
+    fun activeRequest(): ContactPoseRequest? = request?.takeIf { phase in POSED_PHASES }
 
     /** Reset without restoring the root (model reload — the old root is gone). */
     fun reset() {
@@ -152,7 +166,10 @@ internal class ContactPoseController(
             }
             ContactKind.LIE -> {
                 animFrom = root.clone()
-                animTo = ContactPoseMath.lieTargetMatrix(root, req.yawDeg)
+                // 传入当前站立 heading（SIT 的 turn 归一同款权威）：翻倒前先把
+                // 脸归到世界 +Z，保证恒仰卧（P1 验收⑤俯卧修复，见
+                // ContactPoseMath.lieTargetMatrix 头注）。
+                animTo = ContactPoseMath.lieTargetMatrix(root, req.yawDeg, headingOf(root))
                 animDur = LIE_TURN_SECONDS
                 animT = 0f
                 waitingOneShot = false

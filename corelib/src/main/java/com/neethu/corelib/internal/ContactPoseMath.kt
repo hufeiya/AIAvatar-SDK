@@ -198,15 +198,24 @@ internal object ContactPoseMath {
      * feet→head body axis from the scene asset), belly up. Composed in world
      * space on top of the captured stand matrix so the baked VRM0 flip and
      * unit-cube scale survive.
+     *
+     * @param headingRad 当前站立朝向（[headingOf] 同源，belly heading 弧度）。
+     *   Rx(−90) 是**世界系**翻倒：脸的朝天分量 = 入睡前朝向的 z 分量——不先
+     *   归一朝向就翻，朝 −Z 半球入睡会得到**俯卧**（P1 真机验收⑤实锤：bed_lie
+     *   后俯卧、俯拍弧全圆无脸）。与 SIT 路径的 turn=targetYaw−heading 同款
+     *   归一：先 Ry(−heading) 把脸转到世界 +Z，再翻倒（+Z→+Y 恒仰卧），最后
+     *   Ry(yaw+180) 把头（−Z）转到 forward(yawDeg)。
      */
-    fun lieTargetMatrix(standMatrix: FloatArray, yawDeg: Float): FloatArray {
+    fun lieTargetMatrix(standMatrix: FloatArray, yawDeg: Float, headingRad: Float): FloatArray {
         val yawRad = Math.toRadians(yawDeg.toDouble()).toFloat()
-        // Rx(−90) tips the standing body flat with the face up (head toward −Z,
-        // the yawDeg=180 direction); Ry(yawDeg + 180) then points the head
-        // along forward(yawDeg). Applied left-to-world on the stand matrix.
+        // Ry(−heading): face → world +Z（heading=atan2(face.x, face.z) 的逆）。
+        // Rx(−90) tips the standing body flat with the face up (head toward −Z);
+        // Ry(yawDeg + 180) then points the head along forward(yawDeg). Applied
+        // left-to-world on the stand matrix.
+        val faceToPlusZ = rotationY(-headingRad)
         val tip = rotationX(-F_PI_2)
         val turn = rotationY(yawRad + Math.PI.toFloat())
-        return mul(turn, mul(tip, standMatrix))
+        return mul(turn, mul(tip, mul(faceToPlusZ, standMatrix)))
     }
 
     private val F_PI_2 = (Math.PI / 2).toFloat()

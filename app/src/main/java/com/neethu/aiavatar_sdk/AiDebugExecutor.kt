@@ -1089,10 +1089,11 @@ private fun interactCommand(
     return "$result; pair with `camera_shot follow` for a tracking camera"
 }
 
-/** ai_cmd pose_state：接触定姿状态 + 防遮挡诊断。 */
+/** ai_cmd pose_state：接触定姿状态 + 防遮挡诊断 + 锚点标定 dump（P1-R2）。 */
 private fun poseStateCommand(controller: AvatarController, chat: AiChatDebugHooks?): String {
     val poseLine = chat?.interaction?.stateText() ?: "pose=none (coordinator not wired)"
-    return "$poseLine\nocclusion: ${controller.getOcclusionDebugInfo() ?: "n/a"}"
+    return "$poseLine\nocclusion: ${controller.getOcclusionDebugInfo() ?: "n/a"}" +
+        "\n${controller.getContactAnchorDebugInfo() ?: "anchor_debug: n/a (no model)"}"
 }
 
 /** ai_cmd pose_clear：起身（结束坐/躺姿）。 */
@@ -1366,7 +1367,11 @@ private fun cameraShotCommand(controller: AvatarController, arg: String?): Strin
             "camera_shot expects closeup|macro|medium|full|long|over|follow|off, got '$arg'"
         )
     }
-    controller.setCameraShot(shot)
+    // 显式景别命令 = 手动接管（导演层 MANUAL 锁存）+ Solver 落位
+    // （cinematic-camera-feasibility §3 分工铁律 / §8-P0 验收①：背对角色
+    // closeup 仍解到见脸的方位——不再回世界固定角）。
+    controller.notifyManualCameraGrab()
+    controller.setCameraShotSolved(shot)
     return "camera gliding to $shot (${shot.label})"
 }
 

@@ -3,6 +3,8 @@ package com.neethu.corelib.internal
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.SurfaceView
 import android.view.Choreographer
@@ -68,6 +70,15 @@ import com.neethu.corelib.accessory.AccessoryManager
 import com.neethu.corelib.accessory.AccessoryHost
 import com.neethu.corelib.accessory.AccessorySpec
 import com.neethu.corelib.accessory.AccessoryState
+import com.neethu.corelib.camera.AxisLimit
+import com.neethu.corelib.camera.ContactExemption
+import com.neethu.corelib.camera.SoftOccluderPicker
+import com.neethu.corelib.camera.PoseKind
+import com.neethu.corelib.camera.ShotSolver
+import com.neethu.corelib.camera.SolverInput
+import com.neethu.corelib.camera.ShotPose as SolverShotPose
+import com.neethu.corelib.camera.ShotSupervision
+import com.neethu.corelib.camera.ShotSupervision.SupervisionSample as CameraSupervisionSample
 import com.neethu.corelib.vfx.VfxAnchor
 import com.neethu.corelib.vfx.VfxHandle
 import com.neethu.corelib.vfx.VfxInfo
@@ -297,7 +308,56 @@ internal class SoulLinkRenderer(
     // FOLLOW 跟拍的激活瞬间快照：yaw/pitch 固定为激活时的相机角度（每帧从
     // 当前 gaze 重取会自参照固化漂移——实测收成低机位仰拍）；距离取
     // max(激活时距离, 2.5×span)，跟拍=保持当前取景只跟随，不拉近。
+    // ⚠距离必须**激活时快照**（followDistanceMeters）：真机 R2 锚点/相机爆炸
+    // 事故（eye 冲到 1e12 且持续增长）的根因是旧实现每帧回读 currentDist 作
+    // 目标距离——快照方向与实际眼位方向不一致时，单帧误差幅度 ~D 可把眼甩到
+    // ~2D，下一帧目标距离随之翻倍（正反馈，~40 帧到 1e12）。原 0.9m
+    // approach guard 的 plain setCameraShot(FOLLOW)（会清注入进入本路径）P1
+    // 起由导播监督 tick 的 setCameraShotSolved(FOLLOW)（Solver 注入路径）
+    // 承担——相机摆 Solver 面向角，不再回落世界角快照。
     private var followYawPitch: Pair<Float, Float>? = null
+    private var followDistanceMeters: Float? = null
+
+    // 电影级运镜 P0（docs/cinematic-camera-feasibility.md §6.1）：Solver 位姿
+    // 注入——yaw/pitch/distance 用解算值，pivot 仍每帧收骨骼锚（呼吸/微动不
+    // 脱框）。单参 setCameraShot / clearCameraShot 清注入（旧调用全兼容回落
+    // shotPose 世界角）。
+    private var injectedShotPose: SolverShotPose? = null
+
+    /** 爆炸锚点中止追踪的告警节流（2s）。 */
+    private var lastSteerAbortLogNanos = 0L
+
+    /**
+     * 手动相机钩子（导演层的 MANUAL 锁存源）：任何「用户接管相机」的入口
+     * （触摸 DOWN、pad look 每帧 orbit、ai_cmd orbit/pan/zoom/reset——全部
+     * 走 [cancelShotTransition]）触发一次。触摸/pad look 的连续输入会逐帧
+     * 刷新，2.5s 无操作回 AUTO 的计时由消费方（CameraDirector）自持。
+     */
+    var onManualCameraGrab: (() -> Unit)? = null
+
+    /**
+     * 运镜 glide 到位回调（cinematic-camera-feasibility §5 配套小改，P1）：
+     * 静态 shot 的闭环收敛（距离+角度双阈值，[updateCameraShot] Arrived 判定）
+     * 时触发一次。导演层据此编排「到了再说话」一类时序。主线程回调；FOLLOW
+     * 跟拍永远在途，不触发。
+     */
+    var onCameraShotArrived: (() -> Unit)? = null
+
+    /**
+     * 运镜 glide 中断回调（P1）：超时（[SHOT_TIMEOUT_NANOS] 未收敛）或目标
+     * pivot 爆炸中止时触发——之前这两路只打 Log，导演编排不了失败分支。
+     * 手动接管取消 glide 走 [onManualCameraGrab]（语义是「接管」不是失败），
+     * 不触发本回调。主线程回调。
+     */
+    var onCameraShotInterrupted: (() -> Unit)? = null
+
+    /**
+     * faceYaw 逐模型校准键（[ShotSolver.FaceYaw] 表 key；模型文件名）。由
+     * AvatarController 装载模型时写入。null/未标定 = faceYaw 走根节点
+     * heading 直读（引擎权威，免标定即正确）；P2 真机标定后按名填表才切
+     * 骨 yaw + 轴向校准（head 转头增益）。
+     */
+    internal var faceYawModelKey: String? = null
 
     // Scene (environment/background GLB) support
     private var sceneAsset: FilamentAsset? = null
@@ -401,12 +461,10 @@ internal class SoulLinkRenderer(
      */
     private var gestureOverlayEnabled = true
 
-    /** 走动中角色逼近静态机位时自动切 FOLLOW（P1 遗留形态：走进相机粉屏）。 */
-    private val cameraApproachGuardMeters = 0.9f
-    // 相机自护的 getLookAt 复用缓冲（每帧分配逃逸）
-    private val shotEye = FloatArray(3)
-    private val shotTarget = FloatArray(3)
-    private val shotUp = FloatArray(3)
+    // （P1 收编）原 0.9m approach guard（含其 getLookAt 复用缓冲）已删除，
+    // 职责并入导播监督 tick 的距离近档规则（CameraDirector.tickSupervision，
+    // 常数 ShotSupervision.APPROACH_GUARD_M 同值 0.9f）——渲染帧回路不再
+    // 自护切 FOLLOW，避免双写。
 
     /**
      * 方案 C 总开关（P2）：false = 强制程序位移（A/B 对拍用，ai_cmd
@@ -470,6 +528,18 @@ internal class SoulLinkRenderer(
      * (AvatarSession turns it into UI events).
      */
     var onWalkFinished: ((com.neethu.corelib.WalkFinished) -> Unit)? = null
+
+    /**
+     * Fired once per walk when it **starts from standstill** ([startWalk] 的
+     * wasIdle 分支)——走动中 retarget(摇杆逐帧/LLM 续腿/看门狗重发)不触发。
+     * 电影运镜导演层的跟拍事件源(cinematic-camera-feasibility §5 WalkStarted
+     * 行):ai_cmd/普通 walk_to 不经 `<move>` cue、不发 AvatarEvent.WalkStarted,
+     * 导演直接吃本控制器级流。
+     */
+    var onWalkStarted: ((com.neethu.corelib.WalkStarted) -> Unit)? = null
+
+    /** 回调投递主线程（walkStarted 的线程亲和；见 startWalk 内注释）。 */
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var fpsFrameCount = 0
     private var fpsWindowStartNanos = 0L
 
@@ -505,6 +575,39 @@ internal class SoulLinkRenderer(
         private const val SHOT_ARRIVE_DIST = 0.012f
         private const val SHOT_ARRIVE_ANGLE_RAD = 0.02f
         private const val SHOT_TIMEOUT_NANOS = 4_000_000_000L
+
+        /**
+         * 运镜闭环单帧 pan 手势的像素上限（P1 验收修复「相机飞出世界」）：
+         * camutils pan 按像素差平移 eye+target，巨量 err 的 roundToInt 溢出
+         * （±2^31 px）会瞬移 pivot 形成正反馈天文数——单帧步长钉在 2000px
+         * （≈数米），朝目标方向定步长收敛，不再放大。
+         */
+        private const val MAX_STEER_PAN_PIXELS = 2000f
+
+        /**
+         * FOLLOW 跟拍距离的物理上限（米，爆炸自愈护栏）：正常取景（激活快照
+         * ≥2.5×span，guard 就近激活）远低于此；相机被异常帧甩远时，本上限把
+         * 目标距离拉回 ≤25m，闭环数秒内自我归位而非自锁在天边（真机 R2 事故）。
+         */
+        private const val FOLLOW_MAX_DISTANCE_M = 25f
+
+        /**
+         * LYING 床面估计的回退余量（米，§4.2「拿不到用 floorY+0.6」）：接触
+         * 豁免反查不命中 collider 时，床面 = 地板 + 此值。
+         */
+        private const val LYING_SURFACE_FALLBACK_M = 0.6f
+
+        /**
+         * LYING 头侧轴向限位的端面内收余量（米，P1-R2 验收⑤）：眼位退离床头
+         * 板端平面的安全距离（网格与 AABB 端面同位）。
+         */
+        private const val LYING_PLANE_MARGIN_M = 0.05f
+
+        /**
+         * 躺/仰判别的骨盆 up 竖直分量阈值（§4.4）：hips up 列归一后 |y| 低于
+         * 此值 ≈ 骨盆离竖直 >60°，判躺平。
+         */
+        private const val LYING_UP_Y_MAX = 0.5f
 
         // tan(fovDegrees/2) — feeds the pan world-per-pixel conversion.
         private val MANIP_FOV_TAN = tan(Math.toRadians((MANIP_FOV_DEGREES / 2f).toDouble())).toFloat()
@@ -973,7 +1076,14 @@ internal class SoulLinkRenderer(
 
     private fun normalize(v: FloatArray): FloatArray {
         val length = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
-        return if (length > 0f) floatArrayOf(v[0] / length, v[1] / length, v[2] / length) else v
+        // P1 验收修复（相机飞出世界的 1/eps 特征防线）：eps 下限——亚正规浮点
+        // 模长（eye≈target 退化态）除出 1e19+ 天文方向向量喂进闭环；模长不足
+        // 返回稳定 +Z 兜底（ShotSolver.normalize 同口径）。
+        return if (length > 1e-8f) {
+            floatArrayOf(v[0] / length, v[1] / length, v[2] / length)
+        } else {
+            floatArrayOf(0f, 0f, 1f)
+        }
     }
 
     private fun applyIblSettings() {
@@ -1506,6 +1616,9 @@ internal class SoulLinkRenderer(
 
             // A pending shot re-frames the freshly loaded character to the
             // same framing (shot survives model switches until cancelled).
+            // 上一具模型的 Solver 注入位姿（旧 span/朝向）一并作废——新模型
+            // 先回落世界角，下一次解算按新骨骼重解。
+            injectedShotPose = null
             activeShot?.let { shot ->
                 shotSteering = true
                 shotDeadlineNanos = System.nanoTime() + SHOT_TIMEOUT_NANOS
@@ -2163,6 +2276,10 @@ internal class SoulLinkRenderer(
         stopRendering()
         shotSteering = false
         activeShot = null
+        injectedShotPose = null
+        followYawPitch = null
+        followDistanceMeters = null
+        onManualCameraGrab = null
         // 配饰先走（renderable 持材质实例 + 挂在骨骼层级内，先于模型销毁）
         accessoryManager?.destroyAll()
         accessoryManager = null
@@ -2782,6 +2899,16 @@ internal class SoulLinkRenderer(
                 )
             )
         }
+        // 新起步（wasIdle）外流一次：AvatarEvent.WalkStarted 只覆盖 `<move>` cue
+        // 路径，ai_cmd/普通 walk_to 的导演跟拍源走本回调（走动中 retarget 不触发）。
+        // ⚠线程亲和：startWalk 可能在 doFrame（pad 驱动路径）里被调——回调投递
+        // 主线程，消费链（导演→Solver）读 transformManager 统一钉在主线程，
+        // 且不与 doFrame 重入。
+        if (wasIdle) {
+            mainHandler.post {
+                onWalkStarted?.invoke(com.neethu.corelib.WalkStarted(targetX, targetZ, effective))
+            }
+        }
         return WalkStartResult.STARTED
     }
 
@@ -3369,17 +3496,11 @@ internal class SoulLinkRenderer(
         // 被场景棱柱顶死 → stopWalk + BLOCKED 归因。碰撞全发生在上面两个
         // 写入点的 resolve 里，账本到齐此刻已完整。
         updateBlockedWalkDetection(commandedX, commandedZ, actualX, actualZ, frameBlockerId)
-        // 相机自护：静态机位下角色走近到脸前 → 自动切 FOLLOW 跟拍
-        if (motion != null && activeShot != null && activeShot != CameraShot.FOLLOW) {
-            cameraManipulator.getLookAt(shotEye, shotTarget, shotUp)
-            val dx = mat[12] - shotEye[0]
-            val dy = mat[13] - shotEye[1]
-            val dz = mat[14] - shotEye[2]
-            if (dx * dx + dy * dy + dz * dz < cameraApproachGuardMeters * cameraApproachGuardMeters) {
-                android.util.Log.i("SoulLinkRenderer", "avatar approaching static camera → FOLLOW")
-                setCameraShot(CameraShot.FOLLOW)
-            }
-        }
+        // （P1 收编）原「0.9m approach guard：走动中角色逼近静态机位 → 切
+        // FOLLOW」已并入导播监督 tick 的距离近档规则（cinematic-camera-
+        // feasibility §5 配套小改，CameraDirector.tickSupervision）——此处
+        // 不再判，避免双写。Stage 侧 AvatarRuntime 的孪生守卫是另一条驱动
+        // 链，本期不动。
         if (locomotionEngine.consumeArrived()) {
             val s = locomotionEngine.snapshot()
             activeGait = null
@@ -3455,9 +3576,10 @@ internal class SoulLinkRenderer(
     // ── 防遮挡（墙体自动剖切）────────────────────────────────────────
 
     /**
-     * 翻转闸门（P2 真机验收 3/3 Filament 崩溃修复）：翻转（layerMask/castShadows
-     * 位写）只允许在「角色静止 + 相机静止」的稳态发生——身体/相机运动窗口内
-     * 冻结评估。崩溃归因见 OcclusionFlipGate 头注。
+     * 翻转闸门（P2 真机验收 3/3 Filament 崩溃修复；P1 单向化 §6.2）：
+     * unhide（layerMask/castShadows 位写回显）只允许在「角色静止 + 相机静止」
+     * 的稳态发生；hide（消除遮挡方向）经每帧 ≤1 组预算即时放行。崩溃归因与
+     * 单向化机理见 OcclusionFlipGate 头注。
      */
     private val occlusionFlipGate = OcclusionFlipGate()
 
@@ -3475,6 +3597,9 @@ internal class SoulLinkRenderer(
         val bodyMoving = locomotionEngine.snapshot().phase != com.neethu.corelib.WalkPhase.IDLE ||
             contactPose.snapshot().phase == com.neethu.corelib.ContactPosePhase.ENTERING
         occlusionFlipGate.update(bodyMoving, shotSteering, dtSeconds)
+        // P1 单向化接线：gate 挂进控制器——hide 即时放行（运动窗口照常），
+        // unhide 仍受稳态闸；每帧 ≤1 组翻转预算在 gate.update 逐帧重置。
+        sceneOcclusion.flipGate = occlusionFlipGate
         sceneOcclusion.update(occlusionEye, occlusionBodyPoints, dtSeconds, occlusionFlipGate.flipsAllowed)
     }
 
@@ -3720,14 +3845,54 @@ internal class SoulLinkRenderer(
      * (zoom/pan/orbit/reset) cancels only the in-flight glide.
      */
     fun setCameraShot(shot: CameraShot) {
+        injectedShotPose = null
         activeShot = shot
         shotSteering = true
         shotDeadlineNanos = System.nanoTime() + SHOT_TIMEOUT_NANOS
         if (shot == CameraShot.FOLLOW) {
             followYawPitch = currentYawPitch()
+            // 距离=激活时快照（≥2.5×span 防贴脸）——见 followDistanceMeters 头注
+            // 的正反馈事故；每帧回读 currentDist 会把任何一次甩远自锁成永久目标。
+            followDistanceMeters = if (modelViewer.asset == null) null else {
+                val head = boneAnchor(headEntity, HEAD_FALLBACK_Y)
+                val chest = boneAnchor(chestEntity, CHEST_FALLBACK_Y)
+                val hips = boneAnchor(hipsEntity, HIPS_FALLBACK_Y)
+                val span = dist3(head, hips).coerceIn(0.25f, 1.5f)
+                val pivot = ShotSolver.pivotFor(shot, head, chest, hips)
+                val (eyeNow, _, _) = cameraLookAt()
+                val currentDist = pivot?.let { dist3(eyeNow, it) } ?: 0f
+                maxOf(currentDist, 2.5f * span)
+            }
         } else {
             followYawPitch = null
+            followDistanceMeters = null
         }
+    }
+
+    /**
+     * 位姿注入重载（cinematic-camera-feasibility §6.1）：steering 目标用
+     * [pose] 的 yaw/pitch/distance；pivot 仍每帧收骨骼锚（[updateCameraShot]
+     * 里逐帧 [shotPose] 的 pivot 与注入三值合成）。单参重载的旧调用全兼容
+     * （回落 shotPose 世界角）。
+     */
+    fun setCameraShot(shot: CameraShot, pose: SolverShotPose) {
+        setCameraShot(shot)
+        injectedShotPose = pose
+        if (shot == CameraShot.FOLLOW) {
+            // 注入接管 FOLLOW 的 yaw/pitch：激活快照不再参与（§4.2 面向角跟拍）。
+            followYawPitch = null
+        }
+    }
+
+    /**
+     * Solver 落位入口（导演层/LLM 标签/显式命令共用）：现场收集 SolverInput
+     * （骨骼锚、遮挡体集合、bounds/floor/ceiling、faceYaw 权威链）跑
+     * [ShotSolver.solve]，成功则注入位姿；无模型/解算失败回落 [setCameraShot]
+     * 世界角旧行为。
+     */
+    fun setCameraShotSolved(shot: CameraShot, followSpeedMps: Float? = null) {
+        val pose = solveShotPose(shot, followSpeedMps)
+        if (pose != null) setCameraShot(shot, pose) else setCameraShot(shot)
     }
 
     /** Release the camera-shot mode; the camera stays where it is. */
@@ -3735,6 +3900,8 @@ internal class SoulLinkRenderer(
         activeShot = null
         shotSteering = false
         followYawPitch = null
+        followDistanceMeters = null
+        injectedShotPose = null
     }
 
     /** The last requested shot (camera mode), or `null` when released. */
@@ -3743,6 +3910,9 @@ internal class SoulLinkRenderer(
     /** Stops steering toward the shot; keeps it as the current mode. */
     private fun cancelShotTransition() {
         shotSteering = false
+        // 手动接管信号（触摸 DOWN / pad look / ai_cmd orbit·pan·zoom·reset 都
+        // 收敛到本函数）——导演层 MANUAL 锁存的事件源，见 onManualCameraGrab。
+        onManualCameraGrab?.invoke()
     }
 
     /** Goal pose of a shot, in world space. */
@@ -3770,12 +3940,39 @@ internal class SoulLinkRenderer(
         if (!shotSteering) return
         val shot = activeShot ?: return
         val follow = shot == CameraShot.FOLLOW
-        val pose = shotPose(shot) ?: run { shotSteering = false; return }
+        // 注入合成（§6.1）：pivot 每帧收骨骼锚（shotPose 内现取），yaw/pitch/
+        // distance 用 Solver 解算值覆盖——呼吸/微动不脱框，方位不回世界角。
+        // P1 验收修复（相机飞出世界，2/2 确定性）：注入三值先过有限性/量级
+        // 校验——非法注入（非有限、distance≤0 或 >50m）回落世界角 base，天文
+        // 目标不得进闭环。
+        val pose = shotPose(shot)?.let { base ->
+            val inj = injectedShotPose
+            val injSane = inj != null &&
+                inj.yawRad.isFinite() && inj.pitchRad.isFinite() &&
+                inj.distance.isFinite() && inj.distance > 0f && inj.distance <= 50f
+            if (injSane) ShotPose(base.pivot, inj!!.distance, inj.yawRad, inj.pitchRad) else base
+        } ?: run { shotSteering = false; return }
+        // 爆炸锚点护栏（真机 R2 containment）：目标 pivot 异常（非有限/房间尺度
+        // 外 ≥100m）时中止追踪——相机不得被拖去天涯海角；锚点恢复正常后下一帧
+        // steering 已停,由后续切镜/重新激活自愈（节流告警定位种子帧）。
+        if (pose.pivot.any { !it.isFinite() || abs(it) > 100f }) {
+            if (nowNanos - lastSteerAbortLogNanos > 2_000_000_000L) {
+                lastSteerAbortLogNanos = nowNanos
+                android.util.Log.w(
+                    "SoulLinkRenderer",
+                    "camera steering aborted: exploded shot pivot %s".format(pose.pivot.toList()),
+                )
+            }
+            shotSteering = false
+            onCameraShotInterrupted?.invoke()
+            return
+        }
         // FOLLOW 跟拍永远"未到位"（主体在动）：跳过超时与到位判定，闭环
         // 持续把 pivot 收向移动中的锚点；阻尼更软防跟随抖动。
         if (!follow && nowNanos > shotDeadlineNanos) {
             android.util.Log.w("SoulLinkRenderer", "Camera shot transition timed out")
             shotSteering = false
+            onCameraShotInterrupted?.invoke()
             return
         }
         val w = surfaceView.width
@@ -3784,18 +3981,50 @@ internal class SoulLinkRenderer(
         val dt = ((nowNanos - lastFrameTimeNanos) / 1_000_000_000.0f).coerceIn(0.001f, 0.05f)
         val step = 1f - exp(-dt * (if (follow) FOLLOW_APPROACH_RATE else SHOT_APPROACH_RATE))
 
+        // P1 验收修复（相机飞出世界）：goalEye 终态校验——非有限或越房间尺度
+        // （分量 >100m）的目标不进闭环（防病态注入把 eye 带出世界）。
         val goalDir = orbitDirection(pose.yaw, pose.pitch)
         val goalEye = floatArrayOf(
             pose.pivot[0] + goalDir[0] * pose.distance,
             pose.pivot[1] + goalDir[1] * pose.distance,
             pose.pivot[2] + goalDir[2] * pose.distance,
         )
+        if (goalEye.any { !it.isFinite() || abs(it) > 100f }) {
+            if (nowNanos - lastSteerAbortLogNanos > 2_000_000_000L) {
+                lastSteerAbortLogNanos = nowNanos
+                android.util.Log.w(
+                    "SoulLinkRenderer",
+                    "camera steering aborted: exploded goal eye %s".format(goalEye.toList()),
+                )
+            }
+            shotSteering = false
+            onCameraShotInterrupted?.invoke()
+            return
+        }
 
         // Measure #1 — current eye and gaze.
         val eye = FloatArray(3)
         val target = FloatArray(3)
         val up = FloatArray(3)
         cameraManipulator.getLookAt(eye, target, up)
+        // P1-R1 验收修订（逃逸残余）：当前相机态出界（|eye|>100m）时**不再冻结
+        // steering**——上轮冻结导致逃逸后自锁死需人工 reset（烤机 940m 滞留）。
+        // pan/orbit/scroll 步长均已逐帧 clamp（≤2000px / ±π / ±500），闭环有界
+        // 且朝 Solver 合法目标（pivot 周围）定步收敛=自愈；此处仅节流留痕。
+        // 重度异常（非有限）同理交闭环处理（normalize 兜底 + clamp 步长有界）。
+        if (eye.any { !it.isFinite() || abs(it) > 100f } ||
+            target.any { !it.isFinite() || abs(it) > 100f }
+        ) {
+            if (nowNanos - lastSteerAbortLogNanos > 2_000_000_000L) {
+                lastSteerAbortLogNanos = nowNanos
+                android.util.Log.w(
+                    "SoulLinkRenderer",
+                    "camera steering self-heal: camera state out of world eye=%s target=%s — bounded loop recovering".format(
+                        eye.toList(), target.toList(),
+                    ),
+                )
+            }
+        }
         val gaze = normalize(floatArrayOf(target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]))
 
         // 1) Strafe pan: lateral (⊥ gaze) correction. camutils moves eye+pivot
@@ -3809,10 +4038,13 @@ internal class SoulLinkRenderer(
         val panX = -dot(err, right) * step / worldPerPixel
         val panY = -dot(err, upward) * step / worldPerPixel
         if (abs(panX) >= 1f || abs(panY) >= 1f) {
+            // 像素 clamp（P1 验收修复）：单帧手势步长有界（≤2000px ≈ 数米），
+            // 巨量 err 不得 roundToInt 溢出（Int.MIN/MAX 反向瞬移正反馈）——
+            // clamp 后朝目标方向的定步长收敛,天边相机数帧内拉回。
             cameraManipulator.grabBegin(w / 2, h / 2, true)
             cameraManipulator.grabUpdate(
-                w / 2 + panX.roundToInt(),
-                h / 2 + panY.roundToInt()
+                w / 2 + panX.coerceIn(-MAX_STEER_PAN_PIXELS, MAX_STEER_PAN_PIXELS).roundToInt(),
+                h / 2 + panY.coerceIn(-MAX_STEER_PAN_PIXELS, MAX_STEER_PAN_PIXELS).roundToInt()
             )
             cameraManipulator.grabEnd()
         }
@@ -3850,6 +4082,8 @@ internal class SoulLinkRenderer(
         val gazeDot = dot(normalize(floatArrayOf(target[0] - eye[0], target[1] - eye[1], target[2] - eye[2])), goalDir)
         if (!follow && dist3(eye, goalEye) < SHOT_ARRIVE_DIST && gazeDot > cos(SHOT_ARRIVE_ANGLE_RAD)) {
             shotSteering = false
+            // 到位通知（P1 onArrive）：导演编排「到了再说话」时序的感知缝。
+            onCameraShotArrived?.invoke()
         }
     }
 
@@ -3858,6 +4092,11 @@ internal class SoulLinkRenderer(
      * scale with the head→hips span so any model proportion frames correctly.
      * Bones that fail to resolve fall back to proportional anchors of the
      * normalized rig (feet ≈ −1, head top ≈ +1 around MODEL_CENTER).
+     *
+     * preset 数值（pivot 插值权重/距离 span/pitch）与 [ShotSolver.presetFor]
+     * 同源单点——Solver 注入位姿与本回落路径永不漂移。OVER_SHOULDER 的
+     * yaw=38° 是旧世界角语义（注入前行为），只留在本回落路径（Solver 域内
+     * OS 走面向弧，不再有固定 38° 偏置）。
      */
     private fun shotPose(shot: CameraShot): ShotPose? {
         if (modelViewer.asset == null) return null
@@ -3866,71 +4105,36 @@ internal class SoulLinkRenderer(
         val hips = boneAnchor(hipsEntity, HIPS_FALLBACK_Y)
         val span = dist3(head, hips).coerceIn(0.25f, 1.5f)
         return when (shot) {
-            CameraShot.CLOSE_UP -> ShotPose(
-                pivot = lerp3(head, chest, 0.22f),
-                distance = 1.45f * span,
-                yaw = 0f,
-                pitch = toRadians(6f),
-            )
-            CameraShot.MACRO -> ShotPose(
-                // 面部微距：比特写更贴近（~0.6× 距离），枢轴同样压在面部
-                // （头骨略往胸口方向带一点，头骨在 VRM 里常位于颅顶）
-                pivot = lerp3(head, chest, 0.18f),
-                distance = 0.9f * span,
-                yaw = 0f,
-                pitch = toRadians(4f),
-            )
-            CameraShot.MEDIUM_SHOT -> ShotPose(
-                pivot = lerp3(head, hips, 0.45f),
-                distance = 1.85f * span,
-                yaw = 0f,
-                pitch = toRadians(4f),
-            )
-            CameraShot.FULL_SHOT -> ShotPose(
-                pivot = lerp3(head, hips, 1.10f),
-                distance = 3.9f * span,
-                yaw = 0f,
-                pitch = toRadians(5f),
-            )
-            CameraShot.LONG_SHOT -> ShotPose(
-                // Full-body plus generous margin so large dance moves
-                // (jumps, arm swings, hip travel) stay in frame.
-                pivot = lerp3(head, hips, 1.0f),
-                distance = 6.0f * span,
-                yaw = 0f,
-                pitch = toRadians(6f),
-            )
-            CameraShot.OVER_SHOULDER -> ShotPose(
-                pivot = lerp3(head, chest, 0.55f),
-                distance = 2.1f * span,
-                yaw = toRadians(38f),
-                pitch = toRadians(6f),
-            )
             CameraShot.FOLLOW -> {
                 // 跟拍：pivot 骑在移动的身体上（hips 为主）；yaw/pitch 用
                 // 激活瞬间的快照（orbit 修正≈0，闭环只做 pan+dolly，相机
-                // 不随角色转向甩动）；距离保留激活时的取景（下限 2.5×span
-                // 防贴脸），从远拉近的构图突变不存在——只跟随。
-                val pivot = lerp3(head, hips, 0.9f)
+                // 不随角色转向甩动）；距离用**激活时快照**（followDistanceMeters
+                // ，下限 2.5×span 防贴脸、上限 FOLLOW_MAX_DISTANCE_M 是爆炸
+                // 自愈护栏——被异常帧甩远的相机会被拉回主体），从远拉近的
+                // 构图突变不存在——只跟随。⚠不得每帧回读 currentDist 作目标
+                // 距离（正反馈翻倍失稳，见 followDistanceMeters 头注）。
+                val pivot = ShotSolver.pivotFor(shot, head, chest, hips) ?: return null
                 val yawPitch = followYawPitch ?: currentYawPitch().also { followYawPitch = it }
-                val currentDist = run {
-                    val (eyeNow, targetNow, _) = cameraLookAt()
-                    dist3(eyeNow, pivot)
-                }
+                val distance = (followDistanceMeters ?: run {
+                    val (eyeNow, _, _) = cameraLookAt()
+                    maxOf(dist3(eyeNow, pivot), 2.5f * span)
+                }).coerceAtMost(FOLLOW_MAX_DISTANCE_M)
                 ShotPose(
                     pivot = pivot,
-                    distance = maxOf(currentDist, 2.5f * span),
+                    distance = distance,
                     yaw = yawPitch.first,
                     pitch = yawPitch.second.coerceIn(toRadians(-60f), toRadians(60f)),
                 )
             }
-            // 多虚拟人 P3 的双人同框：单人路径只有一个演员，退化为全景
-            CameraShot.GROUP_SHOT -> ShotPose(
-                pivot = lerp3(head, hips, 1.10f),
-                distance = 3.9f * span,
-                yaw = 0f,
-                pitch = toRadians(5f),
-            )
+            else -> {
+                val preset = ShotSolver.presetFor(shot) ?: return null
+                ShotPose(
+                    pivot = ShotSolver.pivotFor(shot, head, chest, hips) ?: return null,
+                    distance = preset.distanceSpan * span,
+                    yaw = if (shot == CameraShot.OVER_SHOULDER) toRadians(38f) else 0f,
+                    pitch = toRadians(preset.pitchDeg),
+                )
+            }
         }
     }
 
@@ -3945,6 +4149,425 @@ internal class SoulLinkRenderer(
             )
         )
         return atan2(-gaze[0], -gaze[2]) to asin((-gaze[1]).coerceIn(-1f, 1f))
+    }
+
+    // ── ShotSolver 装配（cinematic-camera-feasibility §4.1/§4.3）──────────
+
+    /**
+     * 现场收集 [SolverInput] 跑 [ShotSolver.solve]：骨骼锚 + 相机当前角 +
+     * 遮挡体集合（场景 colliders 棱柱保守包世界 AABB + 剖切组 AABB 按显隐态
+     * 过滤）+ bounds/floorY/ceilingY + faceYaw 权威链。无模型返回 null。
+     */
+    private fun solveShotPose(shot: CameraShot, followSpeedMps: Float?): SolverShotPose? {
+        if (modelViewer.asset == null) return null
+        val head = boneAnchor(headEntity, HEAD_FALLBACK_Y)
+        val chest = boneAnchor(chestEntity, CHEST_FALLBACK_Y)
+        val hips = boneAnchor(hipsEntity, HIPS_FALLBACK_Y)
+        val (camYaw, camPitch) = currentYawPitch()
+        // faceYaw 三级权威取值埋点（验收官要求的诊断口）：背半球类故障（面向
+        // 半球变背向半球）先看这里——head/hips 骨原始 yaw vs 根 heading 的差
+        // 即逐模型轴向常数（±180° 前科），P2 校准表按此填。
+        val headYaw = boneWorldYawRad(headEntity)
+        val hipsYaw = boneWorldYawRad(hipsEntity)
+        val rootHeading = rootHeadingNow()
+        var faceYaw = ShotSolver.FaceYaw.resolve(headYaw, hipsYaw, rootHeading, faceYawModelKey)
+        val poseKind = solverPoseKind()
+        // LYING 的 faceYaw 特源（§4.4 躺姿口径）：水平「面向」无意义，权威取
+        // ContactPoseRequest.yawDeg 的脚→头轴（接触契约明文「head points along
+        // forward(yawDeg)」，场景资产约定 0=+Z 正转 +X——与 orbit yaw 同约定）。
+        // 骨 yaw/根 heading 在躺平矩阵下语义漂移，不作躺姿权威。
+        val lieRequest = if (poseKind == PoseKind.LYING) contactPose.activeRequest() else null
+        lieRequest?.let { faceYaw = toRadians(it.yawDeg) }
+        val bounds = scenePlacement?.bounds
+        // LYING 头侧轴向限位（P1-R2 验收⑤，验收官建议 a）：从豁免命中 collider
+        // 推床轴（faceYaw 方向）端面——床头板网格高于 collider 盒顶（实测盒顶
+        // 0.42、网格更高），眼位「几何出盒」仍被网格物理遮挡；头侧（+faceYaw）
+        // 候选 eye 的轴向投影必须留在床垫侧（端面内收 5cm 余量）。
+        val lyingExemption = if (poseKind == PoseKind.LYING) contactExemption() else null
+        val lyingHeadPlane = if (poseKind == PoseKind.LYING && lieRequest != null &&
+            lyingExemption?.colliderId != null
+        ) {
+            val dirX = sin(faceYaw)
+            val dirZ = cos(faceYaw)
+            val maxOffset = abs(dirX) * lyingExemption.hx + abs(dirZ) * lyingExemption.hz -
+                LYING_PLANE_MARGIN_M
+            if (maxOffset > 0f) {
+                AxisLimit(dirX, dirZ, lyingExemption.centerX, lyingExemption.centerZ, maxOffset)
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+        android.util.Log.i(
+            "SoulLinkRenderer",
+            "camera solve %s faceYaw=%.1f° (headYaw=%s, hipsYaw=%s, rootHeading=%.1f°, model=%s, calibrated=%s) pivot=(%.2f,%.2f,%.2f) span=%.2f bounds=%s".format(
+                shot,
+                ShotSolver.toDegrees(ShotSolver.wrapAngle(faceYaw)),
+                headYaw?.let { "%.1f°".format(ShotSolver.toDegrees(ShotSolver.wrapAngle(it))) } ?: "none",
+                hipsYaw?.let { "%.1f°".format(ShotSolver.toDegrees(ShotSolver.wrapAngle(it))) } ?: "none",
+                ShotSolver.toDegrees(ShotSolver.wrapAngle(rootHeading)),
+                faceYawModelKey ?: "none",
+                (ShotSolver.FaceYaw.calibrationRad(faceYawModelKey) != null).toString(),
+                head[0], head[1], head[2],
+                dist3(head, hips),
+                bounds?.let { "[%.1f,%.1f,%.1f,%.1f]".format(it.minX, it.maxX, it.minZ, it.maxZ) } ?: "none",
+            )
+        )
+        // 锚点量级护栏（真机 R2 锚点/相机爆炸的终端 containment）：锚点读数
+        // 非有限或房间尺度外（>100m）时跳过 Solver，回落世界角旧行为——注入
+        // 位姿/闭环目标不得被爆炸锚点带飞；埋点已先行落盘供定位种子。
+        fun sane(v: FloatArray) = v.all { it.isFinite() && abs(it) < 100f }
+        if (!sane(head) || !sane(chest) || !sane(hips)) {
+            android.util.Log.w(
+                "SoulLinkRenderer",
+                "camera solve skipped: exploded bone anchor head=%s chest=%s hips=%s".format(
+                    head.toList(), chest.toList(), hips.toList(),
+                ),
+            )
+            return null
+        }
+        val input = SolverInput(
+            shot = shot,
+            head = head,
+            chest = chest,
+            hips = hips,
+            poseKind = poseKind,
+            faceYawRad = faceYaw,
+            // 三拆（P1 验收⑤）：occluders=豁免集（视线遮断）；scoringOccluders=
+            // 全量（eye 不进任何 collider 盒 + 打分对床品侵入知情）。
+            occluders = solverOccluders(exemptContact = true),
+            scoringOccluders = solverOccluders(exemptContact = false),
+            roomBounds = scenePlacement?.bounds,
+            floorY = sceneCollision.floorY.takeIf { sceneCollision.colliderCount > 0 },
+            ceilingY = solverCeilingY(),
+            // LYING 的床面估计（§4.2「床面=接触 collider 顶面，拿不到用
+            // floorY+0.6」——P1-R1 验收修订：bed 类 collider 常把床头板并入
+            // 同一 AABB（dream_bedroom bed 顶 0.42=床头板，床垫面=接触点
+            // y=-0.288），「collider 顶」比真实床垫面高 0.7m，把躺姿相机全部
+            // 抬到床头板之上（验收 eye y=0.87 高位脚侧的成因）。权威改用
+            // **接触点 y**（资产契约即床垫面），collider 顶退为兜底。
+            contactSurfaceY = if (poseKind == PoseKind.LYING) {
+                lieRequest?.y
+                    ?: lyingExemption?.surfaceTopY
+                    ?: sceneCollision.floorY.takeIf { sceneCollision.colliderCount > 0 }
+                        ?.plus(LYING_SURFACE_FALLBACK_M)
+            } else null,
+            lyingHeadPlane = lyingHeadPlane,
+            currentCameraYawRad = camYaw,
+            currentCameraPitchRad = camPitch,
+            followSpeedMps = followSpeedMps ?: locomotionEngine.snapshot().speed,
+            spanMeters = dist3(head, hips).coerceIn(0.25f, 1.5f),
+            viewAspect = if (surfaceView.height > 0) {
+                surfaceView.width.toFloat() / surfaceView.height.toFloat()
+            } else 16f / 9f,
+            face = faceAnchor(),
+        )
+        return ShotSolver.solve(input)
+    }
+
+    /**
+     * 姿态分域（ContactPose 快照 → SolverInput.poseKind）：HOLDING/ALIGNING
+     * 的 LIE→LYING、SIT HOLDING→SITTING，其余（含过渡相）STANDING。
+     *
+     * P1 躺/仰判别按骨盆 up 向量（§4.4）：LIE 相位之外再验髋骨 up 列的竖直
+     * 分量——躺平（含 ENTERING 翻转过半）才进 LYING 域，防接触状态与实际
+     * 体态脱节（根矩阵被外部直写等）时俯拍弧误入。
+     */
+    private fun solverPoseKind(): PoseKind {
+        val snap = contactPose.snapshot()
+        return when {
+            snap.kind == com.neethu.corelib.ContactKind.LIE &&
+                snap.phase in listOf(
+                    com.neethu.corelib.ContactPosePhase.ENTERING,
+                    com.neethu.corelib.ContactPosePhase.ALIGNING,
+                    com.neethu.corelib.ContactPosePhase.HOLDING,
+                ) &&
+                pelvisLyingFlat() -> PoseKind.LYING
+            snap.kind == com.neethu.corelib.ContactKind.SIT &&
+                snap.phase == com.neethu.corelib.ContactPosePhase.HOLDING -> PoseKind.SITTING
+            else -> PoseKind.STANDING
+        }
+    }
+
+    /**
+     * 骨盆是否躺平：hips 骨世界矩阵 up 列（第 1 列）归一后的竖直分量 <
+     * [LYING_UP_Y_MAX]（≈ 离竖直 >60°）。按列自身长度归一，对 renderScale
+     * 缩放不敏感。无髋骨（实体未解析）返回 true（按接触状态口径放行）。
+     */
+    private fun pelvisLyingFlat(): Boolean {
+        if (hipsEntity == 0) return true
+        val tm = modelViewer.engine.transformManager
+        val instance = tm.getInstance(hipsEntity)
+        if (instance == 0) return true
+        val m = FloatArray(16)
+        tm.getWorldTransform(instance, m)
+        val len = sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9])
+        if (len < 1e-8f) return true
+        return abs(m[9] / len) < LYING_UP_Y_MAX
+    }
+
+    /** 骨骼世界矩阵的水平 yaw（3 列 x/z 分量，与 orbit/heading 同约定）；无骨 null。 */
+    private fun boneWorldYawRad(entity: Int): Float? {
+        if (entity == 0) return null
+        val tm = modelViewer.engine.transformManager
+        val instance = tm.getInstance(entity)
+        if (instance == 0) return null
+        val m = FloatArray(16)
+        tm.getWorldTransform(instance, m)
+        return atan2(m[8], m[10])
+    }
+
+    /** 根节点当前 heading（[rootHeadingRad] 同式，VRM0 翻转带符号）。 */
+    private fun rootHeadingNow(): Float {
+        val asset = modelViewer.asset ?: return 0f
+        val tm = modelViewer.engine.transformManager
+        val instance = tm.getInstance(asset.root)
+        if (instance == 0) return 0f
+        val m = FloatArray(16)
+        tm.getWorldTransform(instance, m)
+        return rootHeadingRad(m)
+    }
+
+    /**
+     * 遮挡体集合（§4.3）：场景 colliders（WALL/FURNITURE/PROP 棱柱，yaw 保守
+     * 包成世界 AABB——宁过度避让不穿帮；STEP 楼梯不进集合）+ 剖切组 AABB
+     * （已隐藏的墙不算遮挡）。地板不进集合。
+     *
+     * P1 验收⑤三拆（接触家具豁免的口径细化）：[exemptContact]=true 剔除接触
+     * 家具（**视线遮断**用——坐椅不被自椅判挡）；false 为全量（**eye 合法性
+     * 与打分可见面积**用——eye 不得进自椅/自床盒，打分对床品侵入知情）。
+     */
+    private fun solverOccluders(exemptContact: Boolean): List<com.neethu.corelib.camera.Aabb> {
+        val out = mutableListOf<com.neethu.corelib.camera.Aabb>()
+        val exemptId = if (exemptContact) contactExemption().colliderId else null
+        for (c in sceneCollision.colliderSnapshot()) {
+            if (c.kind == ColliderKind.STEP) continue
+            if (c.id == exemptId) continue
+            val yaw = toRadians(c.yawDeg)
+            val cosY = abs(cos(yaw))
+            val sinY = abs(sin(yaw))
+            val halfX = cosY * c.hx + sinY * c.hz
+            val halfZ = sinY * c.hx + cosY * c.hz
+            out.add(
+                com.neethu.corelib.camera.Aabb(
+                    min = floatArrayOf(c.x - halfX, c.y, c.z - halfZ),
+                    max = floatArrayOf(c.x + halfX, c.y + c.h, c.z + halfZ),
+                )
+            )
+        }
+        for ((wMin, wMax) in sceneOcclusion.visibleOccluderAabbs()) {
+            out.add(com.neethu.corelib.camera.Aabb(wMin, wMax))
+        }
+        // 软遮挡体（P1-R2 吊灯缺陷）：未被 collider 覆盖的中等尺寸场景网格
+        // （吊灯/壁挂/垂饰）补进 eye 合法性与打分全量集。
+        out.addAll(softOccluders())
+        return out
+    }
+
+    /** 软遮挡体缓存（按场景 asset 代际惰性重建——扫描一次性，解算期只读）。 */
+    private var softOccludersCache: List<com.neethu.corelib.camera.Aabb> = emptyList()
+    private var softOccludersFor: FilamentAsset? = null
+
+    private fun softOccluders(): List<com.neethu.corelib.camera.Aabb> {
+        val asset = sceneAsset ?: return emptyList()
+        if (softOccludersFor === asset) return softOccludersCache
+        val meshes = sceneOcclusion.scanRenderableWorldAabbs(asset).map {
+            com.neethu.corelib.camera.Aabb(it.wMin, it.wMax)
+        }
+        val colliders = sceneCollision.colliderSnapshot().map { c ->
+            val yaw = toRadians(c.yawDeg)
+            val cosY = abs(cos(yaw))
+            val sinY = abs(sin(yaw))
+            val hx = cosY * c.hx + sinY * c.hz
+            val hz = sinY * c.hx + cosY * c.hz
+            com.neethu.corelib.camera.Aabb(
+                min = floatArrayOf(c.x - hx, c.y, c.z - hz),
+                max = floatArrayOf(c.x + hx, c.y + c.h, c.z + hz),
+            )
+        }
+        softOccludersCache = SoftOccluderPicker.pick(
+            meshes = meshes,
+            colliders = colliders,
+            managedGroups = sceneOcclusion.allOccluderAabbs().map {
+                com.neethu.corelib.camera.Aabb(it.first, it.second)
+            },
+        )
+        softOccludersFor = asset
+        android.util.Log.i(
+            "SoulLinkRenderer",
+            "soft occluders: ${softOccludersCache.size}/${meshes.size} scene meshes",
+        )
+        return softOccludersCache
+    }
+
+    /**
+     * 接触家具豁免的反查（[ContactExemption.nearestColliderId]）：坐/躺定姿中
+     * 以 ContactPose 锚为锚，从场景 colliders 反查最近的可豁免体 id；非坐躺
+     * 或反查不到返回 null（不豁免）。同时把该 collider 顶面作为 LYING 的床面
+     * 估计来源（[solveShotPose] 的 contactSurfaceY）。
+     */
+    private data class ContactExemptionHit(
+        val colliderId: String?,
+        val surfaceTopY: Float?,
+        val centerX: Float = 0f,
+        val centerZ: Float = 0f,
+        val hx: Float = 0f,
+        val hz: Float = 0f,
+    )
+
+    private fun contactExemption(): ContactExemptionHit {
+        val req = contactPose.activeRequest() ?: return ContactExemptionHit(null, null)
+        val colliders = sceneCollision.colliderSnapshot()
+        val probes = colliders.map { c ->
+            val yaw = toRadians(c.yawDeg)
+            val cosY = abs(cos(yaw))
+            val sinY = abs(sin(yaw))
+            ContactExemption.ColliderProbe(
+                id = c.id,
+                exemptible = c.kind == ColliderKind.FURNITURE || c.kind == ColliderKind.PROP,
+                centerX = c.x,
+                centerZ = c.z,
+                halfX = cosY * c.hx + sinY * c.hz,
+                halfZ = sinY * c.hx + cosY * c.hz,
+                topY = c.y + c.h,
+            )
+        }
+        val id = ContactExemption.nearestColliderId(probes, floatArrayOf(req.x, req.y, req.z))
+        val hit = id?.let { exempt -> colliders.firstOrNull { it.id == exempt } }
+        return ContactExemptionHit(
+            colliderId = id,
+            surfaceTopY = hit?.let { it.y + it.h },
+            centerX = hit?.x ?: 0f,
+            centerZ = hit?.z ?: 0f,
+            hx = hit?.hx ?: 0f,
+            hz = hit?.hz ?: 0f,
+        )
+    }
+
+    /**
+     * 天花板下限来源：墙棱柱顶面的最大值（dream_bedroom 墙顶 2.4m）。没有
+     * colliders sidecar 的场景返回 null（不 clamp 天花板，与遮挡集同退化）。
+     * 刻意不用剖切 CEILING 组的 AABB 下沿——吊灯装饰会把可用高度压到头部。
+     */
+    private fun solverCeilingY(): Float? = sceneCollision.colliderSnapshot()
+        .filter { it.kind == ColliderKind.WALL }
+        .maxOfOrNull { it.y + it.h }
+
+    /** 头→髋 span（渲染层取景同款夹取）；无模型 null。导演层的距离越档判定用。 */
+    fun avatarSpanMeters(): Float? {
+        if (modelViewer.asset == null) return null
+        val head = boneAnchor(headEntity, HEAD_FALLBACK_Y)
+        val hips = boneAnchor(hipsEntity, HIPS_FALLBACK_Y)
+        return dist3(head, hips).coerceIn(0.25f, 1.5f)
+    }
+
+    /** 眼骨查询复用缓冲（faceAnchor 用，避免逐 tick 分配）。 */
+    private val faceEyeBuffer = FloatArray(3)
+
+    /**
+     * 脸锚点 = 双眼骨中点（P1-R1 验收官建议 a：头心不代表「见脸」，双眼中点
+     * 才是）。经 boneSemantics 查 leftEye/rightEye 语义实体（VRM humanoid 映
+     * 射，随骨架重建）；单眼缺失退另一眼，双眼缺失 null（调用方退 head）。
+     */
+    private fun faceAnchor(): FloatArray? {
+        val lx = boneSemantics["lefteye"] ?: 0
+        val rx = boneSemantics["righteye"] ?: 0
+        var got = false
+        var fx = 0f; var fy = 0f; var fz = 0f
+        if (lx != 0 && resolveBonePosition("lefteye", faceEyeBuffer)) {
+            fx = faceEyeBuffer[0]; fy = faceEyeBuffer[1]; fz = faceEyeBuffer[2]; got = true
+        }
+        if (rx != 0 && resolveBonePosition("righteye", faceEyeBuffer)) {
+            if (got) {
+                fx = (fx + faceEyeBuffer[0]) / 2f
+                fy = (fy + faceEyeBuffer[1]) / 2f
+                fz = (fz + faceEyeBuffer[2]) / 2f
+            } else {
+                fx = faceEyeBuffer[0]; fy = faceEyeBuffer[1]; fz = faceEyeBuffer[2]; got = true
+            }
+        }
+        return if (got) floatArrayOf(fx, fy, fz) else null
+    }
+
+    /**
+     * 监督 tick 采样帧（cinematic-camera-feasibility §5「相机监督 tick」行，
+     * P1）：骨骼锚 + 相机 lookAt + Solver 遮挡集 + 档位距离的现场纯数据快照。
+     * 判定纯函数在 [ShotSupervision.evaluate]（JVM 可测），节奏（0.5s tick、
+     * 2-tick hysteresis、动作执行）在导演层。无模型/无激活 shot/锚点爆炸
+     * 返回 null（本 tick 跳过）。
+     */
+    fun supervisionSample(): CameraSupervisionSample? {
+        val asset = modelViewer.asset ?: return null
+        val shot = activeShot ?: return null
+        val head = boneAnchor(headEntity, HEAD_FALLBACK_Y)
+        val chest = boneAnchor(chestEntity, CHEST_FALLBACK_Y)
+        val (eye, target, _) = cameraLookAt()
+        val gaze = normalize(
+            floatArrayOf(target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]),
+        )
+        // 脚部世界点 = 根矩阵平移（站姿即地面点；躺姿作代理——全身景别才用）。
+        val tm = modelViewer.engine.transformManager
+        val rootInstance = tm.getInstance(asset.root)
+        if (rootInstance == 0) return null
+        val rootMat = FloatArray(16)
+        tm.getWorldTransform(rootInstance, rootMat)
+        val feet = floatArrayOf(rootMat[12], rootMat[13], rootMat[14])
+        val span = avatarSpanMeters() ?: return null
+        val tier = if (shot == CameraShot.FOLLOW) {
+            ShotSolver.followDistanceSpan(locomotionEngine.snapshot().speed) * span
+        } else {
+            ShotSolver.presetFor(shot)?.distanceSpan?.times(span) ?: return null
+        }
+        fun sane(v: FloatArray) = v.all { it.isFinite() && abs(it) < 100f }
+        if (!sane(head) || !sane(chest) || !sane(feet) || !sane(eye) ||
+            gaze.any { !it.isFinite() }
+        ) {
+            return null
+        }
+        val bodyMoving = locomotionEngine.snapshot().phase != com.neethu.corelib.WalkPhase.IDLE ||
+            contactPose.snapshot().phase == com.neethu.corelib.ContactPosePhase.ENTERING
+        return CameraSupervisionSample(
+            shot = shot,
+            head = head,
+            chest = chest,
+            feet = feet,
+            eye = eye,
+            gaze = gaze,
+            aspect = if (surfaceView.height > 0) {
+                surfaceView.width.toFloat() / surfaceView.height.toFloat()
+            } else 16f / 9f,
+            tierDistanceMeters = tier,
+            bodyMoving = bodyMoving,
+            // 监督 SIGHT 查与 Solver 同口径：接触豁免集（坐椅不被自椅判挡）。
+            occluders = solverOccluders(exemptContact = true),
+            face = faceAnchor(),
+        )
+    }
+
+    /**
+     * 接触定姿锚点诊断（ai_cmd pose_state 附带，P1-R2 躺姿对位标定数据源）：
+     * root/hips/face 世界坐标 + 生效接触目标。无模型 null。
+     */
+    fun contactAnchorDebug(): String? {
+        val asset = modelViewer.asset ?: return null
+        val tm = modelViewer.engine.transformManager
+        val rootInstance = tm.getInstance(asset.root)
+        val root = if (rootInstance != 0) {
+            val m = FloatArray(16)
+            tm.getWorldTransform(rootInstance, m)
+            "%.2f,%.2f,%.2f".format(m[12], m[13], m[14])
+        } else {
+            "n/a"
+        }
+        val hips = boneAnchor(hipsEntity, HIPS_FALLBACK_Y)
+        val face = faceAnchor()
+        val req = contactPose.activeRequest()
+        return "anchor_debug: root=($root) hips=(%.2f,%.2f,%.2f) face=%s lieTarget=%s".format(
+            hips[0], hips[1], hips[2],
+            face?.let { "(%.2f,%.2f,%.2f)".format(it[0], it[1], it[2]) } ?: "none",
+            req?.let { "(%.2f,%.2f,%.2f) yaw=%.0f".format(it.x, it.y, it.z, it.yawDeg) } ?: "none",
+        )
     }
 
     /** World position of a bone entity, or a proportional fallback anchor. */
@@ -3978,12 +4601,6 @@ internal class SoulLinkRenderer(
                 (a[1] - b[1]) * (a[1] - b[1]) +
                 (a[2] - b[2]) * (a[2] - b[2])
         )
-
-    private fun lerp3(a: FloatArray, b: FloatArray, t: Float): FloatArray = floatArrayOf(
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-    )
 
     /** Unit vector from the pivot toward the eye for orbit angles (θ, φ). */
     private fun orbitDirection(theta: Float, phi: Float): FloatArray =

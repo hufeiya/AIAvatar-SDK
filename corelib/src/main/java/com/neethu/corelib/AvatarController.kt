@@ -79,6 +79,12 @@ class AvatarController : AvatarActor {
         onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
     )
 
+    /** Walk-started events relayed from the renderer (see [walkStarted]). */
+    private val _walkStarted = MutableSharedFlow<com.neethu.corelib.WalkStarted>(
+        extraBufferCapacity = 8,
+        onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+    )
+
     /**
      * Render mode auto-detected from the currently loaded model's materials,
      * or `null` before the first auto-detected load.
@@ -123,8 +129,14 @@ class AvatarController : AvatarActor {
         this.renderer = renderer
         renderer.onFpsUpdated = { value -> _fps.value = value }
         renderer.onWalkFinished = { finished -> _walkFinished.tryEmit(finished) }
+        renderer.onWalkStarted = { started -> _walkStarted.tryEmit(started) }
         renderer.onAccessoriesUpdated = { list -> _accessories.value = list }
         renderer.onEffectsUpdated = { list -> _effects.value = list }
+        // 手动相机钩子随视图重建转发（视图闪断重建后导演层的 MANUAL 锁存不断）
+        renderer.onManualCameraGrab = manualGrabHook
+        // 运镜到位/中断回调随视图重建转发（P1 onArrive/onInterrupt）
+        renderer.onCameraShotArrived = shotArrivedHook
+        renderer.onCameraShotInterrupted = shotInterruptedHook
         // A material-driven mode switch happens mid-load (the model is already
         // rendered in the detected mode), so bookkeeping only: keep the reload
         // trigger in sync and expose the value — no reload, no settings push.
@@ -140,6 +152,7 @@ class AvatarController : AvatarActor {
     internal fun detach() {
         renderer?.onFpsUpdated = null
         renderer?.onWalkFinished = null
+        renderer?.onWalkStarted = null
         renderer?.onAccessoriesUpdated = null
         renderer?.onEffectsUpdated = null
         this.renderer = null
@@ -205,6 +218,9 @@ class AvatarController : AvatarActor {
         }
 
         currentModelPath = pathKey
+        // faceYaw 逐模型校准键（cinematic-camera-feasibility §4.4）：文件名作
+        // key（AvatarRuntime.modelKey 同语义），P2 真机标定后按名填表。
+        r.faceYawModelKey = pathKey.substringAfterLast('/')
         _state.value = AvatarState.Loading(pathKey)
 
         try {
@@ -831,6 +847,16 @@ class AvatarController : AvatarActor {
     override val walkFinished: SharedFlow<WalkFinished> = _walkFinished.asSharedFlow()
 
     /**
+     * One event per walk **started from standstill**（[WalkStarted.targetX/Z] =
+     * 目标点，[WalkStarted.speedMps] = 钳制后有效速度）；走动中 retarget（摇杆
+     * 逐帧/LLM 续腿/看门狗重发）不触发。`AvatarEvent.WalkStarted`（带锚点名）
+     * 只覆盖 LLM `<move>` cue 路径（AvatarSession dispatchCues），ai_cmd/普通
+     * walk_to 的起步信号走本流——消费方：电影运镜导演层的 FOLLOW 跟拍规则
+     * （cinematic-camera-feasibility §5）。
+     */
+    val walkStarted: SharedFlow<com.neethu.corelib.WalkStarted> = _walkStarted.asSharedFlow()
+
+    /**
      * Walk toward a world-space XZ point (meters): plays the configured gait
      * on loop while the locomotion layer turns the avatar toward the target
      * (in place first, ~20° gate) and advances along its facing direction,
@@ -1170,6 +1196,94 @@ class AvatarController : AvatarActor {
     override fun setCameraShot(shot: CameraShot) {
         renderer?.setCameraShot(shot)
     }
+
+    /**
+     * Solver 落位切镜（cinematic-camera-feasibility §4/§6.1）：现场解算无遮挡
+     * 合法机位（面向半球候选弧 + 线段-AABB 遮断 + 通用 clamp），yaw/pitch/
+     * distance 注入渲染闭环，pivot 仍每帧收骨骼锚。无模型/解算失败回落
+     * [setCameraShot] 世界角旧行为。消费方：LLM `<cam:>` 标签的 Solver 落位、
+     * 导播事件表、ai_cmd `camera_shot`（验收①：背对角色 closeup 仍见脸）。
+     *
+     * @param followSpeedMps FOLLOW 速度档依据（walk≥2.2×span、run≥3.2×span）；
+     *   null = 读引擎当前快照速度。
+     */
+    fun setCameraShotSolved(shot: CameraShot, followSpeedMps: Float? = null) {
+        renderer?.setCameraShotSolved(shot, followSpeedMps)
+    }
+
+    /**
+     * 手动相机接管通知（导演层 MANUAL 锁存源之二）：显式相机命令
+     * （ai_cmd `camera_shot` / UI 视角 FAB）不经 [cancelShotTransition]，
+     * 由命令侧调用。触摸/pad look/orbit·pan·zoom·reset 走渲染层
+     * [onManualCameraGrab] 钩子自动触发，无需手动调。
+     */
+    fun notifyManualCameraGrab() {
+        renderer?.onManualCameraGrab?.invoke()
+    }
+
+    /**
+     * 手动相机接管钩子：任何用户/命令接管相机的动作（触摸、pad look、
+     * ai_cmd orbit/pan/zoom/reset、显式 camera_shot 经 [notifyManualCameraGrab]）
+     * 触发一次。主线程回调。钩子由本类持有并在 [attach] 时转发给渲染器——
+     * 视图重建（Activity 闪断重建）后仍有效。
+     */
+    var onManualCameraGrab: (() -> Unit)?
+        get() = manualGrabHook
+        set(value) {
+            manualGrabHook = value
+            renderer?.onManualCameraGrab = value
+        }
+
+    private var manualGrabHook: (() -> Unit)? = null
+
+    /**
+     * 运镜 glide 到位钩子（渲染层 [SoulLinkRenderer.onCameraShotArrived] 的
+     * 转发，P1）：静态 shot 闭环收敛时触发一次，导演层编排「到了再说话」
+     * 时序的感知缝。主线程回调；视图重建后仍有效（attach 转发）。
+     */
+    var onCameraShotArrived: (() -> Unit)?
+        get() = shotArrivedHook
+        set(value) {
+            shotArrivedHook = value
+            renderer?.onCameraShotArrived = value
+        }
+
+    private var shotArrivedHook: (() -> Unit)? = null
+
+    /**
+     * 运镜 glide 中断钩子（渲染层 [SoulLinkRenderer.onCameraShotInterrupted]
+     * 的转发，P1）：超时/目标 pivot 爆炸中止时触发；手动接管走
+     * [onManualCameraGrab] 不触发本钩子。主线程回调；视图重建后仍有效。
+     */
+    var onCameraShotInterrupted: (() -> Unit)?
+        get() = shotInterruptedHook
+        set(value) {
+            shotInterruptedHook = value
+            renderer?.onCameraShotInterrupted = value
+        }
+
+    private var shotInterruptedHook: (() -> Unit)? = null
+
+    /**
+     * 头→髋 span（米，渲染层取景同款 [0.25,1.5] 夹取）；无模型/无视图 null。
+     * 导演层「距离越档」判定的档位基准（CU 档 = 1.45×span，ShotSolver preset）。
+     */
+    fun avatarSpanMeters(): Float? = renderer?.avatarSpanMeters()
+
+    /**
+     * 监督 tick 采样帧（P1，cinematic-camera-feasibility §5）：骨骼锚 + 相机
+     * lookAt + Solver 遮挡集 + 档位距离的纯数据快照，判定纯函数在
+     * ShotSupervision.evaluate。无模型/无激活 shot/锚点爆炸 null（本 tick 跳过）。
+     * 线程语义同 [getCameraLookAt]（主线程）。
+     */
+    fun cameraSupervisionSample(): com.neethu.corelib.camera.ShotSupervision.SupervisionSample? =
+        renderer?.supervisionSample()
+
+    /**
+     * 接触定姿锚点诊断（P1-R2 躺姿对位标定数据源）：root/hips/face 世界坐标
+     * + 生效接触目标；ai_cmd `pose_state` 附带。无模型 null。主线程。
+     */
+    fun getContactAnchorDebugInfo(): String? = renderer?.contactAnchorDebug()
 
     /**
      * Release the camera-shot mode. The camera stays where it is; gestures

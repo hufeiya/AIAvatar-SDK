@@ -73,12 +73,67 @@ internal class SceneOcclusionController(private val engine: Engine) {
     private val groups = mutableListOf<OccluderGroup>()
     private var worldAabbsDirty = true
 
-    /** Master switch (ai_cmd / host toggle). Inert when no scene is attached. */
+    /**
+     * Master switch (ai_cmd / host toggle). Inert when no scene is attached.
+     *
+     * P1 验收观察项修复：置 false（`occlusion off`）时**强制恢复所有已隐藏
+     * 组**——原语义只停评估（update 早退），A/B 对拍时已隐藏的墙维持隐藏态
+     * （off 后 WALL_SOUTH 不回来，需移相机才刷新）。关闭=回到「无剖切」的
+     * 全显基线，属状态突变，不经翻转闸/每帧预算（与 detach 同口径）。
+     */
     @Volatile
     var enabled: Boolean = true
+        set(value) {
+            if (!value && field) forceShowAll()
+            field = value
+        }
+
+    /** 强制恢复全部已隐藏组（off/拆除时用，不经闸门与限流）。 */
+    private fun forceShowAll() {
+        val rm = engine.renderableManager
+        for (g in groups) {
+            if (!g.hidden) continue
+            show(g, rm)
+        }
+    }
 
     /** Number of occluder groups discovered in the current scene. */
     val occluderCount: Int get() = groups.size
+
+    /**
+     * Solver 遮挡集的剖切侧投影（cinematic-camera-feasibility §4.3）：当前
+     * 「未隐藏」且世界 AABB 有效的组的世界 AABB 快照——已隐藏的墙不算遮挡
+     * （看不见的墙不挡机位）。地板不在候选组内（sidecar 契约）。脏标记时先
+     * 补算（解算时机 ≠ 每帧剖切更新，模型/场景刚载入即解算要拿到新鲜 AABB）。
+     */
+    fun visibleOccluderAabbs(): List<Pair<FloatArray, FloatArray>> {
+        ensureWorldAabbs()
+        return groups
+            .filter { it.aabbValid && !it.hidden }
+            .map { it.wMin.copyOf() to it.wMax.copyOf() }
+    }
+
+    /**
+     * 全部剖切组 AABB（含隐藏组，P1-R2 软遮挡体剔除用——剖切组管理的墙/顶
+     * 网格不进软遮挡集，避免「房外相机落进已隐藏墙的网格盒」毁掉剖切模式）。
+     */
+    fun allOccluderAabbs(): List<Pair<FloatArray, FloatArray>> {
+        ensureWorldAabbs()
+        return groups
+            .filter { it.aabbValid }
+            .map { it.wMin.copyOf() to it.wMax.copyOf() }
+    }
+
+    /** 脏标记时补算组世界 AABB（visible/all 两个投影口共用）。 */
+    private fun ensureWorldAabbs() {
+        if (!worldAabbsDirty) return
+        val tm = engine.transformManager
+        val rm = engine.renderableManager
+        for (g in groups) {
+            if (!g.aabbValid) computeGroupAabb(g, tm, rm)
+        }
+        worldAabbsDirty = false
+    }
 
     /** Count of currently hidden groups (diagnostics). */
     val hiddenCount: Int get() = groups.count { it.hidden }
@@ -165,9 +220,11 @@ internal class SceneOcclusionController(private val engine: Engine) {
      * @param eye camera world position (3 floats)
      * @param bodyPoints avatar world anchor points (head/chest/hips), each 3 floats
      * @param dtSeconds frame delta for the unhide hysteresis
-     * @param flipsAllowed 翻转放行闸（[OcclusionFlipGate]）：false = 冻结 hide/show
-     *   （身体/相机运动窗口内不评估——P2 真机验收 3/3 崩溃的翻转风暴窗口）。
-     *   冻结期间连 unhide 消抖计时也一并冻结，放行后从静止状态重新评估。
+     * @param flipsAllowed unhide 放行闸（[OcclusionFlipGate]，P1 单向化
+     *   §6.2）：false = 只冻结 **unhide**（含消抖计时——冻结期不推进，放行后
+     *   从静止状态重新累计）；**hide（消除遮挡方向）即时放行**，运动窗口内
+     *   照常评估。另每帧 ≤1 组翻转（gate 的 [OcclusionFlipGate.tryTakeFlip]
+     *   预算，hide/unhide 合计），防同帧多组位写（P2 崩溃前科的翻转风暴窗）。
      */
     fun update(
         eye: FloatArray,
@@ -184,7 +241,6 @@ internal class SceneOcclusionController(private val engine: Engine) {
             }
             worldAabbsDirty = false
         }
-        if (!flipsAllowed) return
         for (g in groups) {
             if (g.entities.any { rm.getInstance(it) == 0 }) continue
             if (!g.aabbValid) continue
@@ -194,13 +250,25 @@ internal class SceneOcclusionController(private val engine: Engine) {
             }
             if (blocked) {
                 g.clearFor = 0f
-                if (!g.hidden) hide(g, rm)
+                // hide（消除遮挡方向）：即时放行（P1 单向化），仅受每帧预算限制。
+                if (!g.hidden && takeFlip()) hide(g, rm)
             } else if (g.hidden) {
+                // unhide：消抖计时 + 稳态闸（flipsAllowed=false 时计时一并冻结）。
+                if (!flipsAllowed) continue
                 g.clearFor += dtSeconds
-                if (g.clearFor >= UNHIDE_DELAY_SECONDS) show(g, rm)
+                if (g.clearFor >= UNHIDE_DELAY_SECONDS && takeFlip()) show(g, rm)
             }
         }
     }
+
+    /**
+     * 每帧 ≤1 组翻转限流的取额口（§6.2）：gate 已挂时走 [OcclusionFlipGate.
+     * tryTakeFlip] 预算；未挂（测试/旁路）恒放行。
+     */
+    private fun takeFlip(): Boolean = flipGate?.tryTakeFlip() ?: true
+
+    /** 每帧翻转预算源（渲染层挂载 [OcclusionFlipGate]，预算在 gate.update 逐帧重置）。 */
+    internal var flipGate: OcclusionFlipGate? = null
 
     /** Union of the renderable world AABBs (mesh-local box × world transform). */
     private fun computeGroupAabb(
