@@ -1,0 +1,94 @@
+{
+  "anchors": [
+    {
+      "name": "spawn",
+      "x": 0.0,
+      "z": -2.2,
+      "label": "中央出生点",
+      "labelEn": "spawn",
+      "links": [
+        "stairs_base",
+        "floor_south",
+        "floor_west",
+        "floor_east"
+      ]
+    },
+    {
+      "name": "floor_south",
+      "x": 0.0,
+      "z": -3.4,
+      "label": "底层南侧",
+      "labelEn": "floor south",
+      "links": [
+        "spawn",
+        "floor_west",
+        "floor_east"
+      ]
+    },
+    {
+      "name": "floor_west",
+      "x": -2.2,
+      "z": -1.6,
+      "label": "底层西侧(绕行起点)",
+      "labelEn": "floor west",
+      "links": [
+        "spawn",
+        "floor_south"
+      ]
+    },
+    {
+      "name": "floor_east",
+      "x": 2.2,
+      "z": -1.6,
+      "label": "底层东侧(绕行起点)",
+      "labelEn": "floor east",
+      "links": [
+        "spawn",
+        "floor_south"
+      ]
+    },
+    {
+      "name": "stairs_base",
+      "x": 0.0,
+      "z": -1.4,
+      "label": "台阶正前(第一级前 0.5m)",
+      "labelEn": "stairs base",
+      "links": [
+        "spawn",
+        "stairs_top"
+      ]
+    },
+    {
+      "name": "stairs_top",
+      "x": 0.0,
+      "z": -0.35,
+      "label": "台阶顶(第三级上,栅格最深可走格)",
+      "labelEn": "stairs top",
+      "links": [
+        "stairs_base",
+        "platform_top"
+      ]
+    },
+    {
+      "name": "platform_top",
+      "x": 0.0,
+      "z": 0.9,
+      "label": "顶层平台中央(0.48m)",
+      "labelEn": "platform top",
+      "links": [
+        "stairs_top",
+        "platform_edge"
+      ]
+    },
+    {
+      "name": "platform_edge",
+      "x": 1.1,
+      "z": 0.5,
+      "label": "平台前缘悬崖角(朝 -Z 走=snapDown 悬崖阻挡)",
+      "labelEn": "platform edge",
+      "links": [
+        "platform_top"
+      ]
+    }
+  ]
+}

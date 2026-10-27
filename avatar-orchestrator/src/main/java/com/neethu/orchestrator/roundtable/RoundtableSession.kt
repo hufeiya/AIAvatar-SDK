@@ -392,6 +392,14 @@ class RoundtableSession(
         val online = specs.filter { sessionById[it.id] != null }
         val positions = online.mapNotNull { s -> relay.positionOf(s.id)?.let { s.id to it } }.toMap()
         Log.i(TAG, "formation: online=${online.map { it.id }} positions=$positions")
+        // P1.5 多人走位寻路（§7.2「各自寻路」）：走动路径（换位/对走）起步前逐槽
+        // 刷新碰撞场快照——此后该槽 driver 的 walkTo 走栅格 A*（P1-T2 PathPlanner
+        // 复用，输入=公开 CollisionField 快照缝），运行时再叠圆-圆分离；null =
+        // 该槽未接寻路回落直线（V1 行为）。只换「怎么走」：StageFormation 的
+        // 对谈位摆位与 1.6m 间距不经此处（锚点/推导落点原样下发）。
+        online.forEach { slot ->
+            sessionById[slot.id]?.locomotionDriver?.collisionField = relay.collisionFieldOf(slot.id)
+        }
         val plans = StageFormation.plan(
             positions = positions,
             anchors = online.mapNotNull { s ->
@@ -451,7 +459,13 @@ class RoundtableSession(
         if (pending.isEmpty()) finishFormation(face = true)
     }
 
-    /** 中断便签（用户/模型半路停步）：该槽放弃对位（含对视目标），其余到齐照常收队。 */
+    /**
+     * 中断便签（用户/模型半路停步）：该槽放弃对位（含对视目标），其余到齐照常
+     * 收队。P1.5：分离互顶的 BLOCKED 归因中断（WalkInterrupted reason=BLOCKED，
+     * stage 侧 blocked 检测把「被别人顶住」的停滞强制停步）走同一入口——事件
+     * 形态不变、消费按槽位归属，FSM 观望解除（放弃对位/收队）不受归因语义
+     * 影响；持续互顶的兜底是 stage 侧看门狗断路器（40s 非收敛强停）。
+     */
     private fun onFormationAbort(slotId: String) {
         val pending = formationPending ?: return
         if (!pending.remove(slotId)) return

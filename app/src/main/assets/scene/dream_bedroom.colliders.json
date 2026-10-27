@@ -1,0 +1,21 @@
+{
+  "floorY": -0.97,
+  "stepHeight": 0.25,
+  "colliders": [
+    { "id": "wall_north", "kind": "wall", "x": 0.0, "y": -0.97, "z": -7.35, "hx": 4.1, "hz": 0.35, "h": 3.37, "yawDeg": 0 },
+    { "id": "wall_south", "kind": "wall", "x": 0.0, "y": -0.97, "z": -0.4, "hx": 4.1, "hz": 0.1, "h": 3.37, "yawDeg": 0 },
+    { "id": "wall_east", "kind": "wall", "x": 3.98, "y": -0.97, "z": -4.05, "hx": 0.23, "hz": 3.55, "h": 3.37, "yawDeg": 0 },
+    { "id": "wall_west", "kind": "wall", "x": -4.03, "y": -0.97, "z": -4.0, "hx": 0.17, "hz": 3.6, "h": 3.37, "yawDeg": 0 },
+    { "id": "bed", "kind": "furniture", "x": -2.35, "y": -0.97, "z": -5.09, "hx": 1.2, "hz": 1.34, "h": 1.39, "yawDeg": 0 },
+    { "id": "desk", "kind": "furniture", "x": 1.0, "y": -0.97, "z": -6.58, "hx": 1.5, "hz": 0.46, "h": 1.53, "yawDeg": 0 },
+    { "id": "nightstand", "kind": "furniture", "x": -0.8, "y": -0.97, "z": -6.09, "hx": 0.29, "hz": 0.32, "h": 1.1, "yawDeg": 0 },
+    { "id": "bookcase", "kind": "furniture", "x": -3.64, "y": -0.97, "z": -2.34, "hx": 0.19, "hz": 0.71, "h": 1.05, "yawDeg": 0 },
+    { "id": "media_console", "kind": "furniture", "x": 0.3, "y": -0.97, "z": -1.04, "hx": 1.33, "hz": 0.29, "h": 0.57, "yawDeg": 0 },
+    { "id": "side_table", "kind": "furniture", "x": 3.15, "y": -0.97, "z": -2.7, "hx": 0.33, "hz": 0.33, "h": 0.6, "yawDeg": 0 },
+    { "id": "chair_desk", "kind": "furniture", "x": 1.0, "y": -0.97, "z": -5.55, "hx": 0.29, "hz": 0.3, "h": 1.0, "yawDeg": 0 },
+    { "id": "chair_reading", "kind": "furniture", "x": 2.83, "y": -0.97, "z": -3.9, "hx": 0.54, "hz": 0.46, "h": 1.14, "yawDeg": -65 },
+    { "id": "plant_window", "kind": "prop", "x": 3.38, "y": -0.97, "z": -6.54, "hx": 0.49, "hz": 0.45, "h": 1.29, "yawDeg": 0 },
+    { "id": "plant_bedside", "kind": "prop", "x": -3.6, "y": -0.28, "z": -6.73, "hx": 0.22, "hz": 0.24, "h": 0.59, "yawDeg": 0 },
+    { "id": "tv", "kind": "prop", "x": 0.3, "y": -0.02, "z": -0.66, "hx": 0.98, "hz": 0.06, "h": 1.14, "yawDeg": 0 }
+  ]
+}

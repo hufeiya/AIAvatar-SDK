@@ -57,7 +57,13 @@
       "hipsLift": 0.09,
       "sitInClip": "animations/06_坐姿/Standing To Sitting Transition.vrma",
       "sitLoopClip": "animations/06_坐姿/Sit With Fidgeting Feet.vrma",
-      "standUpClip": "animations/06_坐姿/Standing Up From Seated Position.vrma"
+      "standUpClip": "animations/06_坐姿/Standing Up From Seated Position.vrma",
+      "dismount": [
+        -0.65,
+        -0.97,
+        -4.65
+      ],
+      "note": "P2D 下床落点:dismount=bed_approach 实测三轴(y=-0.97=meta spawn 实高,即 colliders.json floorY,不从 offsetY 推算);起身 EXITING 平移目标换此点,旋转仍回 stand 矩阵"
     },
     {
       "id": "bed_lie",
@@ -69,7 +75,13 @@
       "z": -5.08,
       "yawDeg": 180,
       "approach": "bed_approach",
-      "hipsLift": 0.09
+      "hipsLift": 0.09,
+      "dismount": [
+        -0.65,
+        -0.97,
+        -4.65
+      ],
+      "note": "P2D 下床落点:同 bed_sit(bed_approach 侧床边地板),床中段起身滑向床边不再弹回床垫"
     },
     {
       "id": "desk_approach",

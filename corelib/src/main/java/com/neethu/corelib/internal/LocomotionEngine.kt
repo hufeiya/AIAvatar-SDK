@@ -99,6 +99,20 @@ internal class LocomotionEngine {
     private var lastZ = 0f
 
     /**
+     * 最近一次 [update] 收到的 rootY（世界系脚底高，权威读数缓存）——
+     * [snapshot].y 供 walk_state 观测（P1 楼梯登阶/吸附的数值判据口）。
+     */
+    private var lastY = 0f
+
+    /**
+     * §8.2-2 楼梯限速：commanded 速度的逐帧上限（m/s）。渲染层按地面斜率
+     * 探针（SceneCollisionWorld.isOnStairs）逐帧刷新——超阈设 walk 档（禁跑步，
+     * 跑步上楼滑步露馅）、平地设 Float.MAX_VALUE；[com.neethu.corelib.internal.SoulLinkRenderer.startWalk]
+     * 入口也按它钳速选步态（≥RUN_SPEED_MPS 的跑步步态选不中）。缺省不限。
+     */
+    var speedCapMps: Float = Float.MAX_VALUE
+
+    /**
      * 原地转向模式（多虚拟人 P3 对谈位互相对着）：只转不挪，朝向对齐目标
      * 即到达（照常发 arrived 事件）。startWalk/stopWalk 都会退出本模式。
      */
@@ -213,6 +227,7 @@ internal class LocomotionEngine {
         rootHeadingRad: Float = Float.NaN,
     ): FrameMotion? {
         lastX = rootX
+        lastY = rootY
         lastZ = rootZ
         if (!rootHeadingRad.isNaN()) headingRad = rootHeadingRad
         if (phase == WalkPhase.IDLE || dtSeconds <= 0f) return null
@@ -296,7 +311,7 @@ internal class LocomotionEngine {
         val turnRadiusCap =
             if (kotlin.math.abs(headingErrRad) > ALIGN_RAD) TURN_RATE_RAD_PER_S * dist * TURN_RADIUS_K
             else Float.MAX_VALUE
-        val commanded = minOf(speed, brakeSpeed, turnRadiusCap) * ease
+        val commanded = minOf(speed, brakeSpeed, turnRadiusCap, speedCapMps) * ease
         if (externalGait) {
             // 方案 C：渲染层以 commanded 设步态变速，位移来自素材提取
             return if (commanded >= dist / dtSeconds) {
@@ -325,6 +340,7 @@ internal class LocomotionEngine {
         phase = phase,
         x = lastX,
         z = lastZ,
+        y = lastY,
         headingDeg = Math.toDegrees(wrapAngle(headingRad).toDouble()).toFloat(),
         targetX = targetX,
         targetZ = targetZ,

@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlin.math.atan2
 
 /**
  * Primary API surface for controlling a 3D avatar.
@@ -631,11 +632,19 @@ class AvatarController : AvatarActor {
      * calibration (see the `scene_offset` / `scene_rot` ai_cmd probes).
      * `null` keeps the previous behavior (scene loaded as-is).
      *
+     * [colliders] is the parsed `<scene>.colliders.json` sidecar (防穿模 P0,
+     * docs/collision-feasibility.md §4.2 — app 侧 SceneMetaParser 解析,世界系
+     * 数值)。`null` = 缺 sidecar/坏文件,碰撞禁用(位移原样通过)。
+     *
      * @param assetPath Relative path inside `assets/`, e.g. `"scene/living_room.glb"`.
      */
-    fun loadScene(assetPath: String, placement: ScenePlacement? = null) {
+    fun loadScene(
+        assetPath: String,
+        placement: ScenePlacement? = null,
+        colliders: SceneCollidersSpec? = null,
+    ) {
         val r = renderer ?: return
-        r.loadScene(assetPath, placement)
+        r.loadScene(assetPath, placement, colliders)
         // Update state to include scene path
         val current = _state.value
         if (current is AvatarState.Ready) {
@@ -852,6 +861,19 @@ class AvatarController : AvatarActor {
     fun turnTo(yawDeg: Float): Boolean = renderer?.turnTo(yawDeg) ?: false
 
     /**
+     * 原地转向世界点（[AvatarActor.turnTo]）：换算成「当前根位姿 → 目标点」
+     * 的绝对朝向后走 [turnTo(yawDeg)]（渲染层再按同一位姿综合 1m 前方目标
+     * 点，往返换算同一帧内无漂移）。无渲染层 = false。到达照常经
+     * [walkFinished] 外流（arrived=true）。
+     */
+    override fun turnTo(targetX: Float, targetZ: Float): Boolean {
+        val s = renderer?.walkSnapshot() ?: return false
+        val yawDeg =
+            Math.toDegrees(atan2((targetX - s.x).toDouble(), (targetZ - s.z).toDouble())).toFloat()
+        return turnTo(yawDeg)
+    }
+
+    /**
      * Locomotion state snapshot (phase / position / heading / target / speed),
      * for diagnostics and UI.
      */
@@ -956,6 +978,55 @@ class AvatarController : AvatarActor {
 
     /** Occlusion diagnostics (candidate/hidden counts + hidden node names). */
     fun getOcclusionDebugInfo(): String? = renderer?.occlusionDebugString()
+
+    // ── Public API: Scene Collision（防穿模碰撞,docs/collision-feasibility.md §6 T4）──
+
+    /**
+     * Toggle the scene collision layer (碰撞主开关,ai_cmd `colliders on|off` 落点):
+     * off = 两个位移写入点的水平推离退化为恒等（位移原样通过）。默认 on;
+     * 未挂 colliders sidecar 的场景本就无碰撞体,开关无观测差异。
+     */
+    fun setSceneCollisionEnabled(enabled: Boolean) {
+        renderer?.setSceneCollisionEnabled(enabled)
+    }
+
+    /** Whether the scene collision layer is on (default true). */
+    fun isSceneCollisionEnabled(): Boolean = renderer?.isSceneCollisionEnabled() ?: false
+
+    /** Attached colliders sidecar's floorY (scan-export calibration hint); null = none attached. */
+    fun getSceneCollisionFloorY(): Float? = renderer?.sceneCollisionFloorY()
+
+    /**
+     * Collision diagnostics: switch/floorY/stepHeight + one line per collider
+     * (id/kind/footprint). `null` = 当前场景未挂 colliders sidecar。
+     */
+    fun getSceneCollisionDebugInfo(): String? = renderer?.sceneCollisionDebugString()
+
+    /**
+     * autogen colliders_scan（§4.2 路线 B）:扫当前场景全部渲染实体的世界
+     * AABB → 竖直棱柱化 → 启发式过滤,返回候选棱柱（世界系）。空场景/全被
+     * 过滤 = 空列表;id 是 entity id(坑 2),人类可读名靠人工修。
+     */
+    fun scanSceneColliderCandidates(): List<SceneColliderCandidate> =
+        renderer?.scanSceneColliderCandidates() ?: emptyList()
+
+    /**
+     * colliders_debug 命中查询:点 XZ 圆与哪些碰撞棱柱相碰。x/z 缺省 = 角色
+     * 当前位置。返回 `null` = 无模型或当前场景未挂 colliders sidecar;空列表
+     * = 挂载了但该点无命中。
+     */
+    fun getSceneCollisionHitsAt(x: Float? = null, z: Float? = null): List<SceneColliderHit>? =
+        renderer?.sceneCollisionHitsAt(x, z)
+
+    /**
+     * 碰撞世界的纯数据快照（期 P1《楼梯+寻路》§7.1 跨模块缝）：棱柱 XZ 足迹
+     * （含垂直区间与楼梯 climbable 标记）+ floorY/stepHeight + 行走边界，给
+     * 纯 JVM 寻路层（avatar-orchestrator 的 NavigationGrid/PathPlanner）消费
+     * ——collider 算法本体是 internal，跨模块只见这份数据。`null` = 无渲染器
+     * 或当前场景未挂 colliders sidecar（调用方回落两点直线走：bounds clamp +
+     * P0 碰撞层兜底，P0 行为不变）。
+     */
+    fun getCollisionField(): CollisionField? = renderer?.collisionFieldSnapshot()
 
     // ── Public API: Render Settings ──────────────────────────────────────
 

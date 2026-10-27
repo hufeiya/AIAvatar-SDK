@@ -113,3 +113,54 @@ python tools/gen_dream_interactions.py             # 重投影交互点 sidecar
 #   ai_cmd interactions / interact bed_sit / pose_state / pose_clear
 #   ai_cmd occlusion on|off|state；camera_shot follow + orbit 绕视验收
 ```
+
+## 七、P2·dismount 下床落点（2026-10-27）
+
+collision-feasibility §9.1 缺口表的落地：起身（clearContactPose）不再一律
+弹回「定姿开始时抓拍的 standMatrix」——从床中段起身会平移滑到床边地板落点。
+
+- **消费端**（corelib `ContactPoseController.clear`）：请求带完整 `dismount`
+  三元组时，EXITING 的**平移 lerp 目标**换成落点（x/z 直接用，y=场景地板
+  实高），旋转/缩放列仍取 stand 矩阵——起身剪辑（standUpClip）、烘焙 Y-180
+  翻转、unit-cube 缩放、`resyncHeadingRad` 重同步全不变；退出是 0.6s 平移
+  滑移而非瞬跳。残缺/非有限三元组回落 standMatrix（向后兼容硬要求，无
+  dismount 的锚点行为逐字节不变）。JVM 单测 ContactPoseControllerTest 锁
+  目标替换/回落/滑移/LIE/全流程 8 例。
+- **坑 4 抄入**：dismount 归定姿链合法瞬移，**不参与 P0 resolve**——与
+  T2-P0 豁免同一条（SoulLinkRenderer `collisionSuspended = contactPose.
+  isActive` 天然覆盖 EXITING），起身滑下床不会被碰撞层推回床垫。对偶义务
+  在标定侧：落点必须是床 collider 足迹外的合法站立点（退出完成帧碰撞恢复
+  时零穿透起步），别标进床里。
+- **§9.2 关系式抄入**：床 collider top 必须低于床面接触点（设计值
+  -0.97+0.55≈-0.42 < 床面接触点 -0.30，即床面高 0.67m）——0.67m ≫
+  stepHeight 0.25，登阶越不过，交互链合法到达，两条路径互不干扰。
+  实际标定注：P0 的 bed 棱柱取整床 AABB（h=1.39 含床头板，top=+0.42），
+  比设计指引的「床垫可踩面」取法保守；登阶不变式（top 高出地板 ≫
+  stepHeight）两种取法都成立，未来 P1 地面高度场要吃床面时须把 bed 棱柱
+  改回床垫面高再标。
+
+### 标定
+
+| 场景 | 锚点 | dismount | 来源 |
+| --- | --- | --- | --- |
+| dream_bedroom | bed_sit / bed_lie | `[-0.65, -0.97, -4.65]` | =bed_approach 实测三轴；y=-0.97=meta spawn 实高（=colliders.json floorY），不从 offsetY 推算（坑 6 同源） |
+| dream_bedroom_3 | bed_sit / bed_lie | `[0.15, -0.998, -4.4]` | =bed_approach 实测三轴（y=-0.998 床侧地板实高，同 entry/north_aisle）；本场景尚无 colliders.json，标定到位时 floorY 应取该实测值 |
+
+标定锁（InteractionAnchorsTest，照 ColliderScanExportTest 读真实 sidecar
+惯例）：dismount 值漂移、y 与 spawn 实高脱钩、落点入床足迹（余量 < 身体
+半径 0.20m）、床顶登阶不变式破缺，都会第一时间红。
+
+### 范围外（本计划明确排除）
+
+- **mount 上床过渡素材**（§9.1 缺口表三选一：repo 外 1510 存量 fbx2vrma
+  检索 climb/sit-and-roll 类 / Blender 手 K 2s「坐床沿摆腿后仰」/ 先用坐姿
+  链+根旋转顶一段）：需 Blender 手 K 或外部素材检索，素材到位后挂
+  `mountInClip` 字段（与 sitInClip 同构，就位链加一拍）另立项。
+- **落地缓冲剪辑**（可选非阻塞项）：库内现成 `Landing From Jump.vrma`
+  （animations/10_跳跃/，已在库确认）未接——需新增 anchor→request 剪辑槽
+  与 EXITING 完成后的衔接播放设计，属 P2 后续。
+- PromptTexts 起身话术（§11 P2 行）未动。
+
+**再投影提醒**：`<场景>.interactions.json` 由 tools/gen_dream_interactions.py
+从资产包投影生成，`dismount`/`note` 是投影后手标字段——重跑投影脚本会丢，
+需回填（P1 手标的 yoga_spot/desk_top 等 note 同此）。

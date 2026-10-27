@@ -53,7 +53,9 @@ import com.neethu.aiavatar_sdk.loadWalkAnchors
 import com.neethu.aiavatar_sdk.multiavatar.show.DanceShowController
 import com.neethu.aiavatar_sdk.multiavatar.show.ShowState
 import com.neethu.aiavatar_sdk.multiavatar.show.parseCameraShot
+import com.neethu.aiavatar_sdk.parseSceneColliders
 import com.neethu.aiavatar_sdk.parseSceneMeta
+import com.neethu.aiavatar_sdk.sceneCollidersAssetName
 import com.neethu.aiavatar_sdk.sceneMetaAssetName
 import com.neethu.corelib.AvatarConfig
 import com.neethu.corelib.AvatarState
@@ -211,7 +213,13 @@ private fun MultiAvatarScreen() {
                             context.assets.open(sceneMetaAssetName(DEFAULT_SCENE))
                                 .use { it.readBytes().toString(Charsets.UTF_8) }
                         }.getOrNull()?.let { parseSceneMeta(it) }
-                        stage.loadScene("scene/$DEFAULT_SCENE", meta)
+                        // 防穿模 sidecar（P1.5 多人：走动推离/寻路/圆-圆分离共用；
+                        // 缺文件/坏文件传 null = 碰撞禁用，单人 MainActivity 同语义）
+                        val colliders = runCatching {
+                            context.assets.open(sceneCollidersAssetName(DEFAULT_SCENE))
+                                .use { it.readBytes().toString(Charsets.UTF_8) }
+                        }.getOrNull()?.let { parseSceneColliders(it) }
+                        stage.loadScene("scene/$DEFAULT_SCENE", meta, colliders)
                         slots["A"] = stage.loadAvatar(
                             AvatarSpec(modelAssetPath = DEFAULT_MODEL_A, spawn = AvatarSpawn.LEFT)
                         )
@@ -1286,8 +1294,13 @@ private class StageCommandRouter(
                         context.assets.open(sceneMetaAssetName(t[1]))
                             .use { it.readBytes().toString(Charsets.UTF_8) }
                     }.getOrNull()?.let { parseSceneMeta(it) }
-                    stage.loadScene("scene/${t[1]}", meta)
-                    log("scene ${t[1]} loaded (meta=${meta != null})")
+                    // P1.5：sidecar 逐演员喂入（缺文件/坏文件 = 碰撞禁用）
+                    val colliders = runCatching {
+                        context.assets.open(sceneCollidersAssetName(t[1]))
+                            .use { it.readBytes().toString(Charsets.UTF_8) }
+                    }.getOrNull()?.let { parseSceneColliders(it) }
+                    stage.loadScene("scene/${t[1]}", meta, colliders)
+                    log("scene ${t[1]} loaded (meta=${meta != null}, colliders=${colliders?.colliders?.size ?: 0})")
                 }
             }
 

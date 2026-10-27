@@ -67,6 +67,15 @@ interface AvatarActor {
 
     fun stopWalk()
 
+    /**
+     * 原地转向世界点（只转不挪，无步态要求）：转到位照常发 [walkFinished]
+     * （arrived=true）。走动中/mimic 中/定姿中拒绝返回 false（防抖纪律同
+     * [startWalk]）。消费方：多虚拟人对谈位互相对着，与 LocomotionDriver 的
+     * 腿间过渡（期 P1《楼梯+寻路》验收场景 3：提取步态无对齐门，~90° 转角
+     * 起步即沿旧航向扫出转弯弧撞家具——续腿先 [turnTo] 对齐航向再起步）。
+     */
+    fun turnTo(targetX: Float, targetZ: Float): Boolean
+
     fun getWalkState(): WalkSnapshot?
 
     /** 每次走动结束一条（arrived/cancelled），AvatarSession 转成事件与续腿。 */

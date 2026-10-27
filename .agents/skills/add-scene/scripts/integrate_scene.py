@@ -6,6 +6,8 @@
 - 剖切组与常显节点名对拍 GLB 实际节点名（防手写错字到真机才暴露）；
 - 拷 glb / cutaway / anchors 原样三件 + meta 补 spawn 字段
   （SPAWN 锚点 gltf 坐标 + meta 偏移，yawDeg=0 面向相机——911c28f 约定）；
+- 可选第六件 <场景>.colliders.json（防穿模,§4.1）：schema 校验 + 原样拷贝,
+  缺件只提示不拦（碰撞禁用 = 历史行为,标定可后补）；
 - 调 tools/gen_dream_interactions.py 重投影出 <场景>.interactions.json；
 - 回归守卫：重投影后旧场景的 interactions.json 必须字节不变
   （git diff 检查，防止误改 gen 脚本冲掉已验收场景）。
@@ -105,6 +107,39 @@ def main():
     if errors:
         print("\n".join(f"✗ {e}" for e in errors))
         sys.exit(1)
+
+    # ── 1.5 第六件（可选）：<场景>.colliders.json 防穿模碰撞体 ──────
+    # 校验 schema 与世界系数值(§4.1);缺件不拦接入(碰撞禁用=历史行为),
+    # 但提示补标定。拷贝见第 8 步。
+    colliders_path = os.path.join(pkg, f"{scene}.colliders.json")
+    colliders_ok = False
+    if os.path.isfile(colliders_path):
+        try:
+            cd = load_json(colliders_path)
+            if not isinstance(cd.get("floorY"), (int, float)):
+                fail("colliders.json 缺 floorY(必填,坑 6——禁从 meta offsetY 推算)")
+            else:
+                colliders_ok = True
+                entries = cd.get("colliders", [])
+                if not isinstance(entries, list):
+                    fail("colliders.json 的 colliders 不是数组")
+                    colliders_ok = False
+                    entries = []
+                for i, c in enumerate(entries):
+                    if not isinstance(c, dict):
+                        fail(f"colliders.json 条目 {i} 不是对象")
+                        continue
+                    for k in ("x", "y", "z", "hx", "hz", "h"):
+                        if not isinstance(c.get(k), (int, float)):
+                            fail(f"colliders.json 条目 {i}({c.get('id', '?')}) 缺数值字段 {k}")
+                    if c.get("kind") not in (None, "wall", "furniture", "step", "prop"):
+                        fail(f"colliders.json 条目 {i} kind 非法: {c.get('kind')!r}(wall|furniture|step|prop)")
+        except ValueError as e:
+            fail(f"colliders.json 不是合法 JSON: {e}")
+    else:
+        note("缺第六件 colliders.json——防穿模不生效(位移原样通过)。补标定:"
+             "真机 ai_cmd colliders_scan 导出候选 → 人工修成 §4.1 格式 "
+             "(docs/collision-feasibility.md §4.2 路线 B;floorY 必填)")
 
     # ── 2. meta：偏移 + 可走范围 ────────────────────────────────────
     meta = load_json(files["meta"])
@@ -227,7 +262,11 @@ def main():
     os.makedirs(APP_SCENE, exist_ok=True)
     for label in ("glb", "cutaway", "anchors"):
         shutil.copy2(files[label], os.path.join(APP_SCENE, os.path.basename(files[label])))
-    print(f"已拷贝 glb/cutaway/anchors → {APP_SCENE}")
+    if colliders_ok:
+        shutil.copy2(colliders_path, os.path.join(APP_SCENE, os.path.basename(colliders_path)))
+        print(f"已拷贝 glb/cutaway/anchors/colliders → {APP_SCENE}")
+    else:
+        print(f"已拷贝 glb/cutaway/anchors → {APP_SCENE}(colliders 缺件未拷)")
 
     app_meta = os.path.join(APP_SCENE, f"{scene}.meta.json")
     if os.path.isfile(app_meta):

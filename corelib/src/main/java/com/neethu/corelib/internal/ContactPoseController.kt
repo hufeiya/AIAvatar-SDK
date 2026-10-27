@@ -23,7 +23,11 @@ import com.neethu.corelib.ContactPoseSnapshot
  * Every phase animates the root matrix between captured snapshots, so
  * interruptions (clear mid-transition) always converge back to the exact
  * stand matrix captured at pose start — rotation slerp + translation lerp
- * preserve the baked unit-cube scale and the VRM0 Y-180 flip.
+ * preserve the baked unit-cube scale and the VRM0 Y-180 flip. One carve-out:
+ * a request carrying a [ContactPoseRequest.dismountX] triplet reroutes the
+ * exit translation to that landing point (bed-edge floor) while the
+ * rotation/scale columns still come from the stand matrix — see
+ * [dismountLanding].
  *
  * Glue only: transform/clip access arrives as lambdas from SoulLinkRenderer;
  * the math lives in [ContactPoseMath] (JVM tested). Runs on the Choreographer
@@ -169,13 +173,25 @@ internal class ContactPoseController(
             // engine auto-takes over idle when it finishes.
             playClip(req.standUpClipAssetPath, false, 0f)
         }
+        val landing = dismountLanding(req)
         animFrom = currentMatrix()
         animTo = standMatrix.clone()
+        landing?.let { d ->
+            // §9.1 下床落点：只换平移 lerp 目标，旋转/缩放列保持 stand 矩阵
+            // （起身姿势、烘焙翻转、heading 重同步全不变）。
+            animTo[12] = d[0]
+            animTo[13] = d[1]
+            animTo[14] = d[2]
+        }
         animT = 0f
         animDur = EXIT_SECONDS
         waitingOneShot = false
         phase = ContactPosePhase.EXITING
-        onLog("contact pose → EXITING (back to stand matrix)")
+        onLog(
+            if (landing == null) "contact pose → EXITING (back to stand matrix)"
+            else "contact pose → EXITING (back to stand matrix, dismount=(%.2f, %.2f, %.2f))"
+                .format(landing[0], landing[1], landing[2]),
+        )
         return true
     }
 
@@ -258,6 +274,38 @@ internal class ContactPoseController(
                 hips[0], hips[1], hips[2], hipsTarget[0], hipsTarget[1], hipsTarget[2],
             ),
         )
+    }
+
+    /**
+     * Stand-up landing point from the request, or null when the exit must
+     * return to the captured stand matrix exactly as before: no triplet, a
+     * ragged one (all-or-nothing — the app coordinator already drops short
+     * arrays upstream), or a non-finite component (broken asset data must not
+     * poison the root lerp with NaN; falling back to the stand matrix is the
+     * pre-dismount behavior).
+     *
+     * §9.1 下床落点: standing up mid-bed must not drop the body back onto the
+     * mattress, so the exit translation lerp targets the bed-edge floor point
+     * instead (x/z straight from the anchor, y = scene floor real height).
+     *
+     * §10 坑4: the dismount move is a legal teleport inside the pose chain
+     * and does not participate in the P0 horizontal resolve — same exemption
+     * line as every other pose-driven root move (SoulLinkRenderer's
+     * collisionSuspended = contactPose.isActive, EXITING included), so the
+     * slide off the mattress is never pushed back onto it. The counterpart
+     * obligation sits in the calibration: the landing point must be a valid
+     * standing spot OUTSIDE the bed collider footprint (bed_approach-side
+     * floor; dream_bedroom keeps 0.5m to the footprint edge > body radius
+     * 0.20m) so the first post-exit frame is penetration-free, and the bed
+     * top (height above floor ≫ stepHeight) stays unclimbable on foot so the
+     * walk channel and the pose channel never interfere (§9.2).
+     */
+    private fun dismountLanding(req: ContactPoseRequest?): FloatArray? {
+        val dx = req?.dismountX ?: return null
+        val dy = req.dismountY ?: return null
+        val dz = req.dismountZ ?: return null
+        if (!dx.isFinite() || !dy.isFinite() || !dz.isFinite()) return null
+        return floatArrayOf(dx, dy, dz)
     }
 
     /** Interpolated matrix between [animFrom] and [animTo] at the eased phase. */

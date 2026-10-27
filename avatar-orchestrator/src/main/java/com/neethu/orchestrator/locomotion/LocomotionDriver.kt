@@ -2,8 +2,12 @@ package com.neethu.orchestrator.locomotion
 
 import android.util.Log
 import com.neethu.corelib.AvatarActor
+import com.neethu.corelib.CollisionField
 import com.neethu.corelib.WalkPhase
 import com.neethu.corelib.WalkStartResult
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.atan2
 
 /**
  * LLM 请求的行走驱动（`<move:锚点>` 标签与 `move_to` 工具共用，与
@@ -15,7 +19,17 @@ import com.neethu.corelib.WalkStartResult
  * P2 waypoint 图（§7.2 V2）：锚点表带 links 时 [walkTo] 经
  * [WaypointRouter] BFS 求途经锚点序列，逐段起步——到达一段由
  * [onWalkFinished]（AvatarSession 从 controller.walkFinished 转交）接着走
- * 下一段，中断/停步清空队列。全表无 links 时维持两点直线（V1 行为）。
+ * 下一段，中断/停步清空队列。**大转角腿间过渡先原地 [AvatarActor.turnTo]
+ * 对齐下一腿航向再起步**（[INTER_LEG_TURN_GATE_RAD]：提取步态无对齐门，
+ * 转角起步扫弧撞家具——期 P1 验收场景 3 实测）。图保留为语义层：**有图走
+ * 图、无图走栅格**（§7.1）——无图拓扑且 [collisionField] 注入时改走占据
+ * 栅格寻路（[PathPlanner]，A*+视线拉直）；栅格也不可用（未注入/不可达）
+ * 才退两点直线（V1 行为，bounds clamp 兜底）。
+ *
+ * P1 坐标入口（《楼梯+寻路》坐标通道）：[walkToCoords] 吃自由目标点
+ * （ai_cmd `walk_to ai_x ai_z` 落点），内部「当前位姿 → [PathPlanner] 规划
+ * → pendingLegs 逐段」，[Outcome] 复用锚点通道的同一组值，续腿/中断语义与
+ * 锚点通道完全同构。
  *
  * 防抖（坑 9）：走动中收到新指令一律忽略（不排队不替换目标）——"边走边改
  * 目标"的语义不进 V1，提示词与协议块同步约束模型不要连发。结果枚举
@@ -59,11 +73,32 @@ open class LocomotionDriver(private val controller: AvatarActor) {
     /** 当前锚点表（协议块词表与解析共用同一份，会话内不变）。 */
     var anchors: List<MoveAnchor> = emptyList()
 
+    /**
+     * 碰撞场纯数据快照（期 P1《楼梯+寻路》，[com.neethu.corelib.CollisionField]）：
+     * 集成方经 `AvatarController.getCollisionField()` 取快照注入（ai_cmd 坐标
+     * 通道每笔刷新；场景 attach/摘除后数据变，data class 等值检查落空即重建
+     * 栅格——照 occlusion AABB 缓存失效模式）。null = 未注入/场景未挂
+     * colliders sidecar：寻路不可用，[walkTo]/[walkToCoords] 回落两点直线
+     * （V1 行为，P0 语义不变）。
+     */
+    var collisionField: CollisionField? = null
+
     /** 行走速度（m/s），`move_to` 的可选 speed 参数与标签通道共用。 */
     var speed: Float = 1.0f
 
     /** waypoint 路由的剩余途经锚点（含最终目标；空 = 单段直线走动中）。 */
     private val pendingLegs = ArrayDeque<MoveAnchor>()
+
+    /**
+     * 腿间原地转向进行中（[onWalkFinished] 大转角过渡先
+     * [AvatarActor.turnTo]，转到位的 walkFinished 到达后再起步队头腿）。
+     * 新路由/停步/中断一律复位——转向完成事件丢了也不能污染下一条路由。
+     */
+    private var interLegTurn = false
+
+    /** 栅格缓存（坑 7：寻路不进渲染线程，调用方算；栅格随场景 attach 重建）。 */
+    private var cachedGridField: CollisionField? = null
+    private var cachedGrid: NavigationGrid? = null
 
     /** 名字解析对大小写不敏感（extractor 已归一小写；锚点表手写大小写兜底）。 */
     open fun find(name: String): MoveAnchor? =
@@ -84,24 +119,94 @@ open class LocomotionDriver(private val controller: AvatarActor) {
         }
         // waypoint 路由（P2 §7.2 V2）：图拓扑（任一锚点带 links）时起点取
         // **全局最近锚点**（不设半径——保证从图节点出发走verified连线，比
-        // 直线穿越未知几何安全）；无图 = 直线（V1 行为，bounds clamp 兜底）。
+        // 直线穿越未知几何安全）；无图走栅格（P1 §7.1，注入碰撞场时）——
+        // 语义锚点当自由目标规划，绕开直线会穿墙/穿家具的锚点对；栅格也不
+        // 可用 = 直线（V1 行为，bounds clamp 兜底）。
         val state = controller.getWalkState()
         val graphed = anchors.any { it.links.isNotEmpty() }
-        val from = if (state != null && graphed) {
-            WaypointRouter.nearestAnchor(anchors, state.x, state.z, maxDistMeters = Float.MAX_VALUE)
-        } else {
-            null
+        val route: List<MoveAnchor> = when {
+            graphed -> {
+                val from = if (state != null) {
+                    WaypointRouter.nearestAnchor(anchors, state.x, state.z, maxDistMeters = Float.MAX_VALUE)
+                } else {
+                    null
+                }
+                skipNearFirstLeg(WaypointRouter.route(anchors, from, anchor), controller.getWalkState())
+            }
+            collisionField != null && state != null -> gridRoute(state.x, state.z, anchor.x, anchor.z, anchor)
+            else -> listOf(anchor)
         }
-        val route = skipNearFirstLeg(WaypointRouter.route(anchors, from, anchor), controller.getWalkState())
         pendingLegs.clear()
+        interLegTurn = false // 新路由替换旧状态（转向完成事件丢失也不污染）
         pendingLegs.addAll(route.drop(1)) // 第一段立即起步，剩余逐段续
-        val first = route.first()
-        val outcome = startLeg(first)
-        if (outcome != Outcome.STARTED) pendingLegs.clear()
+        val outcome = startOrDrop(route.first())
         if (pendingLegs.isNotEmpty()) {
             Log.i(TAG, "waypoint route to '${anchor.name}': ${route.joinToString("→") { it.name }}")
         }
         return outcome
+    }
+
+    /**
+     * 坐标入口（期 P1《楼梯+寻路》坐标通道，ai_cmd `walk_to ai_x ai_z` 落点）：
+     * 自由目标点 → [PathPlanner] 栅格规划 → pendingLegs 逐段（续腿/中断与
+     * 锚点通道同构）。[speed] 非 null 时更新共用速度。[collisionField] 未
+     * 注入/规划不可达 → 单段直线兜底——运行时 bounds clamp + P0 碰撞层推离
+     * → blocked 归因链（WalkInterrupted(BLOCKED)）接住，不新增 Outcome 值。
+     */
+    open fun walkToCoords(x: Float, z: Float, speed: Float? = null): Outcome {
+        speed?.let { this.speed = it }
+        controller.getWalkState()?.let { state ->
+            if (state.phase != WalkPhase.IDLE) {
+                Log.i(TAG, "walkToCoords ignored (already walking): target=($x, $z)")
+                return Outcome.ALREADY_WALKING
+            }
+        }
+        val state = controller.getWalkState()
+        val final = MoveAnchor(
+            String.format(Locale.US, "target(%.2f, %.2f)", x, z),
+            x,
+            z,
+        )
+        val route = if (state != null) gridRoute(state.x, state.z, x, z, final) else listOf(final)
+        pendingLegs.clear()
+        interLegTurn = false // 新路由替换旧状态（转向完成事件丢失也不污染）
+        pendingLegs.addAll(route.drop(1))
+        val outcome = startOrDrop(route.first())
+        if (route.size > 1) {
+            Log.i(TAG, "grid route to ($x, $z): ${route.size} legs")
+        }
+        return outcome
+    }
+
+    /**
+     * 栅格路由：当前位置 → (toX, toZ) 的拉直折线 → [MoveAnchor] 腿序列（末
+     * 段恒为 [final]，保留语义名）。规划不可用/不可达 = 单段 [final] 直线
+     * 兜底。规划在调用方线程现算（坑 7：毫秒级，渲染线程只读 startWalk 指令
+     * 结果）；栅格随快照数据变化重建（data class 等值作键）。
+     */
+    private fun gridRoute(fromX: Float, fromZ: Float, toX: Float, toZ: Float, final: MoveAnchor): List<MoveAnchor> {
+        val field = collisionField ?: return listOf(final)
+        if (field.bounds == null) return listOf(final)
+        val grid = if (cachedGrid != null && cachedGridField == field) {
+            cachedGrid!!
+        } else {
+            NavigationGrid(field).also {
+                cachedGrid = it
+                cachedGridField = field
+            }
+        }
+        val plan = PathPlanner.plan(grid, fromX, fromZ, toX, toZ) ?: return listOf(final)
+        return plan.waypoints.mapIndexed { i, wp ->
+            if (i == plan.waypoints.lastIndex) {
+                final
+            } else {
+                MoveAnchor(
+                    String.format(Locale.US, "wp%d(%.2f, %.2f)", i + 1, wp.x, wp.z),
+                    wp.x,
+                    wp.z,
+                )
+            }
+        }.ifEmpty { listOf(final) }
     }
 
     open fun startLeg(anchor: MoveAnchor): Outcome {
@@ -124,18 +229,72 @@ open class LocomotionDriver(private val controller: AvatarActor) {
 
     /**
      * 走动结束转交（AvatarSession 从 controller.walkFinished 收集后调用）：
-     * [arrived]=true 续走下一段；false（停步/中断）清空队列。
+     * [arrived]=true 续走下一段——**下一腿航向与当前朝向夹角超过
+     * [INTER_LEG_TURN_GATE_RAD] 时先原地 [AvatarActor.turnTo] 对齐再起步**
+     * （期 P1《楼梯+寻路》验收场景 3 根因：提取步态的引擎位移沿当前朝向+
+     * 逐帧转向、没有对齐门，~90° 转角的续腿起走即沿旧航向扫出 R≈v/ω 的
+     * 转弯弧，2.5 m/s RUN 下扫 1.3-2.5m 撞进拐点旁家具被 BLOCKED）；false
+     * （停步/中断）清空队列与挂起的腿间转向。
      */
     open fun onWalkFinished(arrived: Boolean) {
         if (!arrived) {
             if (pendingLegs.isNotEmpty()) Log.i(TAG, "walk interrupted — ${pendingLegs.size} legs dropped")
             pendingLegs.clear()
+            interLegTurn = false
             return
         }
-        val next = pendingLegs.removeFirstOrNull() ?: return
+        // 腿间原地转向完成：航向已对齐，起步队头腿（不再重判转向，防振荡）
+        if (interLegTurn) {
+            interLegTurn = false
+            val leg = pendingLegs.removeFirstOrNull() ?: return
+            Log.i(TAG, "inter-leg turn done → leg '${leg.name}'")
+            startOrDrop(leg)
+            return
+        }
+        val next = pendingLegs.firstOrNull() ?: return
+        val err = interLegTurnErrorRad(next)
+        if (err != null && err > INTER_LEG_TURN_GATE_RAD && controller.turnTo(next.x, next.z)) {
+            Log.i(
+                TAG,
+                "arrival → in-place turn ${Math.toDegrees(err.toDouble()).toInt()}° before '${next.name}'",
+            )
+            interLegTurn = true
+            return
+        }
+        pendingLegs.removeFirst()
         Log.i(TAG, "arrival → next leg '${next.name}'")
-        val outcome = startLeg(next)
+        startOrDrop(next)
+    }
+
+    /**
+     * 起步一段腿；拒绝（NO_GAIT/NO_SCENE/…）= 整条路由作废（既有语义）。
+     */
+    private fun startOrDrop(leg: MoveAnchor): Outcome {
+        val outcome = startLeg(leg)
         if (outcome != Outcome.STARTED) pendingLegs.clear()
+        return outcome
+    }
+
+    /**
+     * 下一腿的腿间航向误差（弧度，[onWalkFinished] 的过渡判定输入）：
+     * 无 walk 快照（无渲染层/无场景，V1 直线兜底态）或下一腿就在脚下
+     * （方向未定义，交给引擎到达判定秒收）= null——都不转向，直接起步。
+     */
+    private fun interLegTurnErrorRad(leg: MoveAnchor): Float? {
+        val state = controller.getWalkState() ?: return null
+        val dx = leg.x - state.x
+        val dz = leg.z - state.z
+        if (dx * dx + dz * dz <= ARRIVE_EPS_M2) return null
+        val desired = atan2(dx, dz)
+        val current = Math.toRadians(state.headingDeg.toDouble()).toFloat()
+        return abs(wrapAngle(desired - current))
+    }
+
+    /** Wrap [x] into (−π, π].（照 LocomotionEngine.wrapAngle 同式。） */
+    private fun wrapAngle(x: Float): Float {
+        val piF = Math.PI.toFloat()
+        val twoPi = 2f * piF
+        return ((x + piF) % twoPi + twoPi) % twoPi - piF
     }
 
     /** 剩余途经锚点名（诊断/ai_cmd；空 = 无多段腿在排队）。 */
@@ -144,16 +303,31 @@ open class LocomotionDriver(private val controller: AvatarActor) {
     /** 停步并回到 idle（`stop_moving` 工具 / 中断语义）。 */
     open fun stopWalking() {
         pendingLegs.clear()
+        interLegTurn = false
         controller.stopWalk()
     }
 
     companion object {
         private const val TAG = "LocomotionDriver"
+
+        /** 到达容差（米）平方——与引擎 ARRIVE_EPS 同值：下一腿贴脚=方向未定义，不判转向。 */
+        private const val ARRIVE_EPS_M2 = 0.06f * 0.06f
     }
 }
 
 /** 距首途经点小于此值（米）且有后续腿时跳过该腿（U 型腿温床）。 */
 internal const val NEAR_FIRST_LEG_SKIP_M = 0.6
+
+/**
+ * 腿间转角门（弧度，~34°；期 P1《楼梯+寻路》验收场景 3 修复）：续腿的航向
+ * 误差超过它就先原地 [AvatarActor.turnTo] 对齐再起步。提取步态（方案 C）在
+ * 引擎里没有对齐门（转身体同时走出弧线），起走位移沿当前朝向扫弧，半径
+ * R ≈ v/ω（ω=引擎转向率 2.6 rad/s）：横向扫出量 R(1−cosθ) 在引擎钳速上限
+ * 3.0 m/s 下 34° ≈ 0.20m，恰好压在栅格规划净空
+ * （[NavigationGrid.AVATAR_RADIUS_M] 0.22m）内；45° 已 0.34m——验收实测
+ * ~90° 转角续腿扫出 1.3-2.5m，先后撞 chair_desk/side_table 双双 BLOCKED。
+ */
+internal const val INTER_LEG_TURN_GATE_RAD = 0.6f
 
 /**
  * 起点就近跳过（P0 道具验收②r2 卡死现场,纯函数单测锁行为）：图路由的 from

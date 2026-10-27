@@ -433,6 +433,14 @@ class StageChatRig(
         return walking || legsQueued
     }
 
+    /**
+     * P1.5 多人走位寻路：逐槽碰撞场快照（RoundtableSession 开题编排起步前注入
+     * 该槽 driver——换位/对走走栅格 A* 绕行 + 运行时圆-圆分离）。未挂 colliders
+     * sidecar = null → 编排回落直线（V1 行为）。
+     */
+    override fun collisionFieldOf(slotId: String): com.neethu.corelib.CollisionField? =
+        chats[slotId]?.handle?.getCollisionField()
+
     /** 调试快照：编排状态 + 各槽会话配置概要。 */
     fun snapshot(): String {
         val rt = roundtable

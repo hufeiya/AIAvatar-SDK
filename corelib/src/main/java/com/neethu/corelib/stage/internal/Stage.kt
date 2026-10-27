@@ -28,9 +28,14 @@ import com.neethu.corelib.AvatarRenderSettings
 import com.neethu.corelib.CameraShot
 import com.neethu.corelib.LightingRig
 import com.neethu.corelib.RenderMode
+import com.neethu.corelib.SceneCollidersSpec
+import com.neethu.corelib.SceneColliderSpec
 import com.neethu.corelib.ScenePlacement
 import com.neethu.corelib.ToneMappingMode
+import com.neethu.corelib.internal.ColliderKind
 import com.neethu.corelib.internal.MToonMaterialFactory
+import com.neethu.corelib.internal.SceneAvatarCircles
+import com.neethu.corelib.internal.SceneCollider
 import com.neethu.corelib.internal.SkyboxManager
 import com.neethu.corelib.internal.SkyboxTexturePacker
 import com.neethu.corelib.vfx.internal.VfxManager
@@ -270,6 +275,20 @@ internal class Stage(
 
     fun hasScene(): Boolean = sceneAsset != null
 
+    /**
+     * 多人动态圆注册表（P1.5 圆-圆分离）：舞台全体演员共享同一份，各
+     * AvatarRuntime 逐帧上报自身位置（bind 时分发进各演员的过滤 world），
+     * resolve 时推开至半径和——上报/读取同在帧泵线程，§6 无锁。
+     */
+    internal val avatarCircles = SceneAvatarCircles()
+
+    // P1.5：当前场景的碰撞 sidecar（世界系标定）。loadScene 换数据并喂给在场的
+    // 演员；此后 createRuntime 的演员在进场时就地挂接（demo 装配序是先场景后
+    // 演员——只在 loadScene 逐演员喂会漏掉后上的演员）。
+    private var activeColliders: List<SceneCollider> = emptyList()
+    private var activeFloorY: Float = 0f
+    private var activeStepHeightM: Float = com.neethu.corelib.internal.SceneCollisionWorld.DEFAULT_STEP_HEIGHT_M
+
     // ── VFX 特效（P1 团播路径；与单人 SoulLinkRenderer 同构）─────────────
 
     /**
@@ -374,6 +393,9 @@ internal class Stage(
     fun createRuntime(id: String): AvatarRuntime {
         ensureAvatarLoaders()
         val runtime = AvatarRuntime(this, id)
+        // P1.5：当前场景 sidecar 就地挂接（demo 装配序先场景后演员——loadScene
+        // 时本演员尚不存在，漏挂即碰撞/寻路全哑）
+        runtime.attachSceneCollision(activeColliders, activeFloorY, activeStepHeightM)
         synchronized(runtimes) {
             runtimes.add(runtime)
             // 多演员默认隔帧步进（P3 降频杠杆的 P0 版）；单演员保持每帧
@@ -932,7 +954,7 @@ internal class Stage(
 
     // ── 场景 GLB（单虚拟人逐行移植）──────────────────────────────────────
 
-    fun loadScene(assetsPath: String, placement: ScenePlacement? = null) {
+    fun loadScene(assetsPath: String, placement: ScenePlacement? = null, colliders: SceneCollidersSpec? = null) {
         removeScene()
         activeScenePlacement = placement
         sceneBaseMatrix = null
@@ -954,8 +976,23 @@ internal class Stage(
                     asset.releaseSourceData()
                     sceneAsset = asset
                     applyScenePlacement()
+                    // 防穿模 sidecar（P1.5 多人接线落点，单人 SoulLinkRenderer.loadScene
+                    // 同款）：换数据 + 喂给在场演员——走动推离/寻路快照/圆-圆分离
+                    // 共用；null = 缺 sidecar，各演员空 world 恒等（P0 语义）。
+                    if (colliders != null) {
+                        activeColliders = colliders.colliders.map { it.toSceneCollider() }
+                        activeFloorY = colliders.floorY
+                        activeStepHeightM = colliders.stepHeightM
+                    } else {
+                        activeColliders = emptyList()
+                        activeFloorY = 0f
+                    }
+                    allRuntimes().forEach { rt ->
+                        rt.attachSceneCollision(activeColliders, activeFloorY, activeStepHeightM)
+                    }
                     Log.i(TAG, "Scene loaded: $assetsPath (${asset.entities.size} entities)" +
-                        (placement?.let { ", placement(yaw=${it.yawDeg}, off=${it.offsetX}/${it.offsetY}/${it.offsetZ})" } ?: ""))
+                        (placement?.let { ", placement(yaw=${it.yawDeg}, off=${it.offsetX}/${it.offsetY}/${it.offsetZ})" } ?: "") +
+                        (colliders?.let { ", colliders=${it.colliders.size}" } ?: ""))
                 } else {
                     Log.e(TAG, "Failed to create scene asset: $assetsPath")
                 }
@@ -1011,7 +1048,24 @@ internal class Stage(
         }
         sceneAsset = null
         sceneBaseMatrix = null
+        // 旧房间的碰撞体不许泄漏进下一个场景（单人 removeScene 同款语义）：
+        // 各演员过滤 world 清空 = 空 world 恒等，等新 sidecar 重挂
+        activeColliders = emptyList()
+        activeFloorY = 0f
+        allRuntimes().forEach { rt -> rt.attachSceneCollision(emptyList(), floorY = 0f) }
     }
+
+    /** 公共 sidecar 条目 → 碰撞世界内部模型（SoulLinkRenderer 同款映射的字段抄写）。 */
+    private fun SceneColliderSpec.toSceneCollider() = SceneCollider(
+        id = id,
+        kind = when (kind) {
+            com.neethu.corelib.SceneColliderKind.WALL -> ColliderKind.WALL
+            com.neethu.corelib.SceneColliderKind.FURNITURE -> ColliderKind.FURNITURE
+            com.neethu.corelib.SceneColliderKind.STEP -> ColliderKind.STEP
+            com.neethu.corelib.SceneColliderKind.PROP -> ColliderKind.PROP
+        },
+        x = x, y = y, z = z, hx = hx, hz = hz, h = h, yawDeg = yawDeg,
+    )
 
     private fun populateSceneEntities() {
         sceneResourceLoader?.asyncUpdateLoad()

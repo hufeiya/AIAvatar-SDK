@@ -59,6 +59,9 @@
 | `pad` | `ai_arg`=子命令（见下） | **手柄枢纽族**（docs/gamepad-control-feasibility.md §6）：与物理手柄写**同一份模拟量轴状态**（corelib drive/look 通道），AI 的连续控制通道。子命令：`move <左右-1..1> <前后-1..1> [秒]`（左摇杆=走动，**相机相对**，+1=前；秒=到时自动归零，省略=锁存最长 10s）/ `look <yaw> <pitch> [秒]`（右摇杆=视角环绕）/ `release`（全轴归零=松开手柄）/ `run [on\|off]`（跑步增益，省略=翻转，=手柄 A 键）/ `press a\|b`（注入按键沿）/ `state`（设备/轴值/锁存源/走动相位快照）/ `on\|off`（总开关）。数字也可用 `ai_x/ai_y/ai_z` extras 按位传（第 1/2/3 个数）。**人机仲裁**：任一通道硬件摇杆真实越死区=立即清该通道 AI 锁存（人 > AI）；Activity onPause 时轴自动清零（防后台走位）。真机已验证：锁存走动/限时走/视角环绕/跑步换挡/A 键注入 |
 | `scene_offset` | `ai_x` `ai_y` `ai_z` | 对位标定探针：把已加载场景平移指定米数（在 load 抓拍的基准上累计，不逐次叠加）；回显可直接抄进 `assets/scene/<场景>.meta.json` 的 placement JSON |
 | `scene_rot` | `ai_x`=度 | 对位标定探针：把已加载场景绕 Y 轴旋转指定度数；同 scene_offset 回显 meta |
+| `colliders` | `ai_arg`= on \| off（省略=state） | **防穿模碰撞调试族**（docs/collision-feasibility.md §6，T4）：碰撞层主开关（off=双写入点推离退化为恒等）+ 状态行（开关/floorY/stepHeight/逐棱柱 id/kind/足迹）。state 同时是标定核对入口——没挂 sidecar（`assets/scene/<场景>.colliders.json` 缺失/floorY 缺失）会明说「no colliders attached = 碰撞禁用」 |
+| `colliders_scan` | — | **autogen 碰撞体候选导出**（§4.2 路线 B）：扫当前场景全部渲染实体世界 AABB→竖直棱柱化→启发式过滤（房间级大板/大背景板/微体积剔除）→ JSON 落盘到应用外部目录（路径打印到 logcat，可 `adb pull`）。**id 是 entity id**（坑 2：asset.getName 恒 null），人工修成 §4.1 格式时对照场景节点表改人类可读名、删地毯类、填 floorY（坑 6 必填）后放 `assets/scene/<场景>.colliders.json` 重打包 |
+| `colliders_debug` | `ai_x` `ai_z`（省略=角色脚下） | **命中查询调试**：该点 XZ 圆（r=0.20m，身体带 [feet+step, feet+1.5m]）会撞上哪些棱柱与穿透深度。坑 5 观测口：手柄 lookahead 目标点 clamp 进 bounds 后仍可能落在床里——用本命令探 target 命中集合可提前发现「目标在碰撞体内」（引擎朝不可达点持续推进，靠 blocked 停步兜底）；贴墙手感（死区/制动）真机 A/B 时对照 hits 深度调参 |
 | `zoom` | `ai_x` | 相机推拉，取值为「双指张开距离」像素：正数放大、负数缩小 |
 | `pan` | `ai_x` `ai_y` | 相机平移（屏幕像素，等效双指拖动） |
 | `orbit` | `ai_x` `ai_y` | 相机环绕（屏幕像素，等效单指拖动） |
@@ -157,6 +160,13 @@ adb shell am start -n $PKG/.MainActivity --es ai_cmd fx --es ai_arg "stop all"
 # 移动人物：向右 0.2m、向下 0.1m
 adb shell am start -n $PKG/.MainActivity --es ai_cmd move --ef ai_x 0.2 --ef ai_y -0.1
 
+# 防穿模碰撞调试族（docs/collision-feasibility.md §6）：开关+清单 / 候选导出 / 命中探针
+adb shell am start -n $PKG/.MainActivity --es ai_cmd colliders            # state：挂载棱柱清单
+adb shell am start -n $PKG/.MainActivity --es ai_cmd colliders --es ai_arg off   # A/B 关掉推离
+adb shell am start -n $PKG/.MainActivity --es ai_cmd colliders_scan       # 导出候选 JSON（logcat 取路径 adb pull）
+adb shell am start -n $PKG/.MainActivity --es ai_cmd colliders_debug --ef ai_x -0.65 --ef ai_z -4.65
+adb shell am start -n $PKG/.MainActivity --es ai_cmd colliders_debug      # 角色脚下位置探针
+
 # 相机：放大（等效双指张开 300px）、平移、环绕、复位
 adb shell am start -n $PKG/.MainActivity --es ai_cmd zoom --ef ai_x 300
 adb shell am start -n $PKG/.MainActivity --es ai_cmd pan --ef ai_x -150 --ef ai_y 50
@@ -226,6 +236,52 @@ adb shell am start -n $PKG/.MainActivity --es ai_cmd help
 
 运行中的重复 `am start` 由 `launchMode="singleTask"` 保证路由到已存在的
 MainActivity（触发 `onNewIntent`），不会重建界面。
+
+## 楼梯调参台（step_test 场景，期 P1）
+
+`assets/scene/step_test.*` 四件套由 `tools/scene/build_step_test.py` 纯 python
+生成（本机无 blender：手写 glTF 2.0，`--validate` 自检盒体几何 + colliders↔GLB
+节点 AABB 对拍 + §4.3 地面场重放，改布局后重跑再生成）；场景面板扫
+`scene/*.glb` 自动发现，零 Kotlin 改动。楼梯作者端表达 = 3 个 `kind:"step"`
+棱柱逐级排开（§8.1，零新碰撞数学零新动画），顶层/底层由 wall 围栏表达
+（§8.3）。布局（世界系米，placement 恒等）：
+
+- 出生 `spawn=(0, 0, -2.2)` 面向相机（+Z 即台阶方向）；三面实墙（南/东/西），
+  相机侧开放由 bounds 兜底；
+- 台阶走廊 x∈[-0.7, 0.7]：STEP_1/2/3 顶面 0.16/0.32/0.48（单级 h=0.16m、
+  进深 0.3m、宽 1.4m，colliders `stepHeight` 0.25 默认档）；
+- 顶层平台 y=0.48（z∈[0, 2.5]，kind furniture=栅格绕行走台阶走廊），台沿东西
+  护栏；**台阶宽度之外的平台前缘（z=0, x∉[-0.7,0.7]）= 0.48m 悬崖测试面**；
+- 锚点 8 个（spawn / floor_south/west/east / stairs_base / stairs_top /
+  platform_top / platform_edge），`anchors` 命令看词表。
+
+### 真机调参项（三个旋钮，均为 corelib 常量，改后重打包）
+
+| 旋钮 | 现值与位置 | 现象与调法 |
+|------|-----------|-----------|
+| 登阶吸附频率 | 9Hz（坑 10：8-10Hz 起步），`SceneCollisionMath.kt` 的 `GroundSnapFollower.DEFAULT_NATURAL_FREQ_HZ` | 台阶上下往返（`pad move 0 1` 顶着走）：阶梯感生硬/顿挫 → 降；发飘/拖步滞后 → 升；视觉高频抖动 = 太高。判据看 `walk_state` 的 pos y——每级 ~0.1s 落定、无过冲 |
+| 楼梯限速斜率阈值 | `STAIR_SLOPE=0.4`（台阶 0.16/0.28≈0.57、常规坡道 ≤0.3 取中），同文件 | 跑步冲台阶（`pad run on` 后顶摇杆 / ≥1.9 m/s 的 walk_to）应被压回 walk 档速度（walk_state speed ≤ ~1.2；手柄通道逐帧 retarget 会换回 walk 剪辑，单发 AI 跑步 walk_to 为跑步剪辑慢放——T1 已知边界）；平地跑步不受影响；缓坡被误限速 → 降阈 |
+| 下行吸附窗 | `SNAP_DOWN_M=0.35`（≈两级+余量），同文件 | 平台前缘悬崖角（锚点 `platform_edge`=(1.1, 0.5)）朝 -Z 手柄顶：0.48 落差应挡住不坠落（该帧水平归零、dy=0）；台阶下行 0.16 应平滑吸附。台阶被误判悬崖 → 升窗 |
+
+### 走查命令（walk_state 的 pos y 是数值判据，截图为辅）
+
+```bash
+PKG=com.neethu.aiavatar_sdk
+adb shell am start -n $PKG/.MainActivity --es ai_cmd load_scene --es ai_arg step_test.glb
+adb shell am start -n $PKG/.MainActivity --es ai_cmd colliders      # 9 条：step×3 + wall×5 + furniture×1
+adb shell am start -n $PKG/.MainActivity --es ai_cmd anchors        # 8 锚点词表
+# 登顶直线（目标在平台内、x=0 恰对台阶走廊）：y 应 0→0.16→0.32→0.48 逐级吸附
+adb shell am start -n $PKG/.MainActivity --es ai_cmd walk_to --ef ai_x 0 --ef ai_z 0.9
+adb shell am start -n $PKG/.MainActivity --es ai_cmd walk_state
+# 台阶顶 → 平台 → 下行往返（无滑步无抖动）；跑步冲台阶看限速；悬崖角手柄顶边看 blocked
+```
+
+- 对齐走廊的 walk_to 平台目标恰好连登三级（x=0 直线全程踩在 step 棱柱上）；
+  偏轴平台目标（如从 floor_east 走 platform_top）在台脸 blocked 归因
+  （WalkInterrupted(BLOCKED)）——设计语义：栅格不为「登阶越不过的面」广告
+  可达，平台标 furniture、寻路绕行走台阶走廊；绕行联验：spawn → (2.2, 1.5)
+  回显 via waypoints 拐点。标定与栅格语义由 `StepTestSceneCalibrationTest`
+  锁死（JVM 侧镜像 build 脚本 `--validate`）。
 
 ## 推荐的调试循环
 

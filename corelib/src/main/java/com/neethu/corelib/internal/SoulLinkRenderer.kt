@@ -46,6 +46,7 @@ import com.neethu.corelib.AvatarConfig
 import com.neethu.corelib.AvatarRenderSettings
 import com.neethu.corelib.BreathInfo
 import com.neethu.corelib.CameraShot
+import com.neethu.corelib.CollisionField
 import com.neethu.corelib.ContactPoseRequest
 import com.neethu.corelib.ContactPoseResult
 import com.neethu.corelib.ContactPoseSnapshot
@@ -54,6 +55,11 @@ import com.neethu.corelib.LookAtInfo
 import com.neethu.corelib.MimicInfo
 import com.neethu.corelib.MimicPose
 import com.neethu.corelib.RenderMode
+import com.neethu.corelib.SceneColliderCandidate
+import com.neethu.corelib.SceneColliderHit
+import com.neethu.corelib.SceneColliderKind
+import com.neethu.corelib.SceneColliderSpec
+import com.neethu.corelib.SceneCollidersSpec
 import com.neethu.corelib.ScenePlacement
 import com.neethu.corelib.ToneMappingMode
 import com.neethu.corelib.WalkStartResult
@@ -309,6 +315,28 @@ internal class SoulLinkRenderer(
     private val sceneOcclusion: SceneOcclusionController by lazy {
         SceneOcclusionController(modelViewer.engine)
     }
+
+    // 防穿模碰撞（docs/collision-feasibility.md §4.2，纯数据注入）：sidecar
+    // <场景>.colliders.json 经 [loadScene] attach（app 侧 SceneMetaParser 解析，
+    // 缺省 = 禁用），updateLocomotion 双写入点（引擎产出 + 方案 C 提取回灌）
+    // 经共用过滤组件逐帧 resolve，定姿/hips 拖拽豁免喂入（坑 3/坑 4）。
+    // 数学在 SceneCollisionMath。
+    private val collisionFilter = SceneCollisionFilter()
+
+    /** 数据/调试半（attach/invalidate/hitsAt/快照族按 world 口径，坑 12 抽取后别名）。 */
+    private val sceneCollision: SceneCollisionWorld get() = collisionFilter.world
+
+    /** 碰撞推离日志节流（照 driveRefusalLogNanos 惯例，摇杆贴墙不刷屏）。 */
+    private var collisionBlockedLogNanos = 0L
+
+    /**
+     * §4.3 步骤 3 的 N 帧位移比窗口（数学在 [SceneCollisionMath.BlockedWalkWindow]）：
+     * WALKING 中实际位移/指令位移连续 20 帧 < 0.1 = 被场景棱柱顶死 → stopWalk，
+     * WalkFinished(arrived=false, blockerId) 走既有事件流，AvatarSession 转
+     * WalkInterrupted(BLOCKED)。坑 8 的正解：就位链 awaitStandstill（轮询
+     * walkState IDLE，45s 超时）收到停步即提前返回，不再整链静默 abort。
+     */
+    private val blockedWalkWindow = BlockedWalkWindow()
     // 遮挡更新的抓拍缓冲（每帧零分配）
     private val occlusionEye = FloatArray(3)
     private val occlusionTarget = FloatArray(3)
@@ -1932,9 +1960,18 @@ internal class SoulLinkRenderer(
      * root transform, and carries the walkable bounds used by locomotion.
      * `null` keeps the previous behavior (scene loaded as-is).
      *
+     * [colliders] is the parsed `<场景>.colliders.json` sidecar（防穿模 P0，
+     * §4.2；app 侧 SceneMetaParser.parseSceneColliders 读取+解析后传入，与
+     * meta.json 同款读法）——`null` = 缺 sidecar/坏文件，碰撞禁用（空世界，
+     * 位移原样通过）。数值是世界系（已含 placement）。
+     *
      * @param assetsPath Path to the .glb scene file in assets.
      */
-    fun loadScene(assetsPath: String, placement: ScenePlacement? = null) {
+    fun loadScene(
+        assetsPath: String,
+        placement: ScenePlacement? = null,
+        colliders: SceneCollidersSpec? = null,
+    ) {
         // Remove any existing scene first
         removeScene()
         scenePlacement = placement
@@ -1970,10 +2007,21 @@ internal class SoulLinkRenderer(
                         ).use { it.readBytes().toString(Charsets.UTF_8) }
                     }.getOrNull()
                     sceneOcclusion.attach(asset, cutaway)
+                    // 防穿模碰撞体（坑 3 前置）：app 解析好的 sidecar 挂进碰撞
+                    // 世界；null = 缺文件/坏文件 → 禁用（碰撞世界保持 removeScene
+                    // 清空后的空态，resolve 恒等）。
+                    if (colliders != null) {
+                        sceneCollision.attach(
+                            colliders.colliders.map { it.toSceneCollider() },
+                            colliders.floorY,
+                            colliders.stepHeightM,
+                        )
+                    }
                     applyScenePlacement()
                     android.util.Log.i("SoulLinkRenderer",
                         "Scene loaded: $assetsPath (${asset.entities.size} entities)" +
                             ", occluders=${sceneOcclusion.occluderCount}" +
+                            ", colliders=${sceneCollision.colliderCount}" +
                             (placement?.let { ", placement(yaw=${it.yawDeg}, off=${it.offsetX}/${it.offsetY}/${it.offsetZ})" } ?: "")
                     )
                 } else {
@@ -2030,6 +2078,10 @@ internal class SoulLinkRenderer(
         tm.setTransform(instance, mat)
         // 场景根动了 → 遮挡候选的世界 AABB 缓存全部失效
         sceneOcclusion.invalidateWorldAabbs()
+        // 碰撞派生缓存同步失效（照 occlusion 模式，T1 世界层头注）。⚠collider
+        // 数值是世界系标定数据、不随 placement 重投影——运行时 scene_offset/
+        // scene_rot 重标定 placement 后，colliders.json 要按新对位重标。
+        sceneCollision.invalidate()
     }
 
     /**
@@ -2039,6 +2091,8 @@ internal class SoulLinkRenderer(
         sceneAsset?.let { asset ->
             // 先还原仍被隐藏的墙（layerMask/阴影），再摘实体销毁资产
             sceneOcclusion.detach()
+            // 旧房间的碰撞体不许泄漏进下一个场景（换场景 = 摘干净等新 sidecar）
+            sceneCollision.attach(emptyList(), floorY = 0f)
             sceneResourceLoader?.asyncCancelLoad()
             sceneResourceLoader?.evictResourceData()
             modelViewer.scene.removeEntities(asset.entities)
@@ -2654,19 +2708,24 @@ internal class SoulLinkRenderer(
      * P2：speed ≥ [RUN_SPEED_MPS] 且配置了跑步步态时自动换跑步步态；起步
      * crossfade（[walkFadeSeconds] > 0 且有剪辑在播）把 idle→步态的硬切变
      * 淡入淡出；带烘焙位移的步态（方案 C）由提取回灌驱动位移（externalGait）。
+     *
+     * P1 楼梯限速（§8.2-2）：入口速度先钳到引擎 speedCap（updateLocomotion
+     * 按地面斜率逐帧刷新，超阈 = walk 档）——≥[RUN_SPEED_MPS] 的跑步步态在
+     * 楼梯上选不中（禁跑步），引擎逐帧 commanded 同样被钳。
      */
     fun startWalk(targetX: Float, targetZ: Float, speed: Float): WalkStartResult {
         if (modelViewer.asset == null) return WalkStartResult.NO_MODEL
         if (sceneAsset == null) return WalkStartResult.NO_SCENE
         if (mimicInfo()?.engaged == true) return WalkStartResult.MIMIC_ACTIVE
         if (contactPose.isActive) return WalkStartResult.POSE_ACTIVE
-        val gait = (if (speed >= RUN_SPEED_MPS) walkRunGait else null) ?: walkGait
+        val effective = speed.coerceAtMost(locomotionEngine.speedCapMps)
+        val gait = (if (effective >= RUN_SPEED_MPS) walkRunGait else null) ?: walkGait
         ?: return WalkStartResult.NO_GAIT
         val prevGait = activeGait
         val prevSpeed = walkSpeed
         val wasIdle = locomotionEngine.snapshot().phase == com.neethu.corelib.WalkPhase.IDLE
         clearHipsDragOffset()
-        walkSpeed = speed
+        walkSpeed = effective
         activeGait = gait
         val external = gait.extractor != null && extractionEnabled
         // 起步剪辑只在「从静止起步」时播：走动中改目标 = 步态循环继续，不重播。
@@ -2681,7 +2740,7 @@ internal class SoulLinkRenderer(
             playVrmaAnimationInternal(loop = false, speed = 1f, fadeSeconds = 0f,
                 extractor = if (extractionEnabled) startClip.extractor else null)
             startClipDeadlineNanos = System.nanoTime() + (startClip.durationSeconds * 1_000_000_000L).toLong()
-            locomotionEngine.startWalk(targetX, targetZ, speed, scenePlacement?.bounds, startClip.durationSeconds)
+            locomotionEngine.startWalk(targetX, targetZ, effective, scenePlacement?.bounds, startClip.durationSeconds)
         } else {
             startClipDeadlineNanos = 0L
             // 走动中 retarget 且就是当前步态：步态循环继续，不重载不重播
@@ -2697,15 +2756,15 @@ internal class SoulLinkRenderer(
                 if (!loadVrmaAnimation(gait.clipAssetPath)) return WalkStartResult.LOAD_FAILED
                 playVrmaAnimationInternal(
                     loop = true,
-                    speed = speed / gait.baseSpeed,
+                    speed = effective / gait.baseSpeed,
                     fadeSeconds = walkFadeSeconds,
                     extractor = if (extractionEnabled) gait.extractor else null,
                 )
-            } else if (speed != prevSpeed && gait.extractor == null) {
+            } else if (effective != prevSpeed && gait.extractor == null) {
                 // 程序位移步态的播速只在播放时设定——retarget 变速要补
-                vrmaEngine?.setPlaybackSpeed(speed / gait.baseSpeed)
+                vrmaEngine?.setPlaybackSpeed(effective / gait.baseSpeed)
             }
-            locomotionEngine.startWalk(targetX, targetZ, speed, scenePlacement?.bounds)
+            locomotionEngine.startWalk(targetX, targetZ, effective, scenePlacement?.bounds)
         }
         // 从静止起步必打日志（新走动事件）；走动中 retarget 摇杆会逐帧刷，
         // 500ms 节流（正常单发 walk_to 不受影响——那是新起步）。
@@ -2715,7 +2774,7 @@ internal class SoulLinkRenderer(
             android.util.Log.i(
                 "SoulLinkRenderer",
                 "startWalk target=(%.2f, %.2f) speed=%.2f gait=%s%s startClip=%s fade=%.2f bounds=%s".format(
-                    targetX, targetZ, speed,
+                    targetX, targetZ, effective,
                     gait.kind, if (external) "/extract" else "",
                     if (startClipDeadlineNanos != 0L) "on" else "off",
                     walkFadeSeconds,
@@ -2787,8 +2846,13 @@ internal class SoulLinkRenderer(
         return WalkStartResult.STARTED
     }
 
-    /** Stop walking and return to the idle loop (optionally via the stop clip). */
-    fun stopWalk() {
+    /**
+     * Stop walking and return to the idle loop (optionally via the stop clip).
+     * [blockerId] 非空 = blocked 检测（§4.3 步骤 3）判定的碰撞挡路强制停步，
+     * 归因随 WalkFinished(arrived=false) 外流；外部主动停步（AvatarController
+     * .stopWalk / 摇杆归零 / 停步剪辑）不传，保持无归因。
+     */
+    fun stopWalk(blockerId: String? = null) {
         val s = locomotionEngine.snapshot()
         val wasWalking = s.phase != com.neethu.corelib.WalkPhase.IDLE
         if (wasWalking) {
@@ -2814,7 +2878,9 @@ internal class SoulLinkRenderer(
             playVrmaAnimationInternal(loop = false, speed = 1f, fadeSeconds = 0f, extractor = null)
         }
         if (wasWalking) {
-            onWalkFinished?.invoke(com.neethu.corelib.WalkFinished(arrived = false, x = s.x, z = s.z))
+            onWalkFinished?.invoke(
+                com.neethu.corelib.WalkFinished(arrived = false, x = s.x, z = s.z, blockerId = blockerId),
+            )
         }
     }
 
@@ -3030,6 +3096,108 @@ internal class SoulLinkRenderer(
         )
     }
 
+    // ── 防穿模碰撞（开关/调试族,§6 T4）──────────────────────────────
+
+    fun setSceneCollisionEnabled(enabled: Boolean) {
+        sceneCollision.enabled = enabled
+        android.util.Log.i("SoulLinkRenderer", "scene collision = $enabled")
+    }
+
+    fun isSceneCollisionEnabled(): Boolean = sceneCollision.enabled
+
+    /** Attached sidecar's floorY（colliders_scan 导出的标定提示）；未挂载 = null。 */
+    fun sceneCollisionFloorY(): Float? =
+        if (sceneCollision.colliderCount == 0) null else sceneCollision.floorY
+
+    /**
+     * 纯数据碰撞场快照（期 P1《楼梯+寻路》跨模块缝，AvatarController.
+     * getCollisionField 门面的落点）：bounds 取当前场景 placement 的标定值。
+     * 未挂 colliders sidecar（缺文件/坏文件/场景未载）= null——寻路层据此
+     * 回落两点直线走。主线程读（与 facade 其余方法同契约），渲染线程不消费
+     * 本快照（坑 7：寻路在调用方算，渲染线程只读 startWalk 指令）。
+     */
+    fun collisionFieldSnapshot(): CollisionField? {
+        if (sceneCollision.colliderCount == 0) return null
+        return sceneCollision.collisionFieldSnapshot(scenePlacement?.bounds)
+    }
+
+    /**
+     * ai_cmd colliders 列表行：开关/floorY/stepHeight + 逐棱柱
+     * `id [kind] x,z hx,hz h yaw`。无碰撞体挂载返回 null（缺 sidecar/场景未载）。
+     */
+    fun sceneCollisionDebugString(): String? {
+        if (sceneCollision.colliderCount == 0) return null
+        return buildString {
+            append(
+                "collision=%s colliders=%d floorY=%.2f stepH=%.2f".format(
+                    if (sceneCollision.enabled) "on" else "off",
+                    sceneCollision.colliderCount, sceneCollision.floorY, sceneCollision.stepHeightM,
+                ),
+            )
+            for (c in sceneCollision.colliderSnapshot()) {
+                append(
+                    "\n  %s [%s] x=%.2f z=%.2f hx=%.2f hz=%.2f h=%.2f yaw=%.0f°".format(
+                        c.id, c.kind.name.lowercase(), c.x, c.z, c.hx, c.hz, c.h, c.yawDeg,
+                    ),
+                )
+            }
+        }
+    }
+
+    /**
+     * T4 autogen（§4.2 路线 B）：当前场景全部渲染实体 → 世界 AABB（复用
+     * occlusion 的 [SceneOcclusionController.scanRenderableWorldAabbs] 机器）
+     * → 竖直棱柱化 → 启发式过滤（SceneCollisionMath 豁免规则：房间级大板/
+     * 微体积）。坑 2：id 用 entity id（getName 恒 null），人类可读名靠人工修。
+     */
+    fun scanSceneColliderCandidates(): List<SceneColliderCandidate> {
+        val asset = sceneAsset ?: return emptyList()
+        val scanned = sceneOcclusion.scanRenderableWorldAabbs(asset)
+        val out = mutableListOf<SceneColliderCandidate>()
+        for (s in scanned) {
+            val hx = (s.wMax[0] - s.wMin[0]) / 2f
+            val hz = (s.wMax[2] - s.wMin[2]) / 2f
+            val h = s.wMax[1] - s.wMin[1]
+            if (!SceneCollisionMath.isColliderCandidate(hx, hz, h)) continue
+            out.add(
+                SceneColliderCandidate(
+                    id = "entity_${s.entity}",
+                    x = s.wMin[0] + hx,
+                    y = s.wMin[1],
+                    z = s.wMin[2] + hz,
+                    hx = hx, hz = hz, h = h,
+                    yawDeg = 0f,
+                    sourceEntity = s.entity,
+                ),
+            )
+        }
+        android.util.Log.i(
+            "SoulLinkRenderer",
+            "colliders_scan: ${scanned.size} renderables → ${out.size} candidates " +
+                "(slab/backdrop/tiny filtered, §4.2 route B)",
+        )
+        return out
+    }
+
+    /**
+     * colliders_debug 命中查询：默认点 = 角色当前位置（feetY 取 root 矩阵读数,
+     * 与逐帧 resolve 同源）。返回 null = 无模型/无碰撞体挂载；空列表 = 挂载了
+     * 但这点不碰任何棱柱。
+     */
+    fun sceneCollisionHitsAt(x: Float?, z: Float?): List<SceneColliderHit>? {
+        if (sceneCollision.colliderCount == 0) return null
+        val asset = modelViewer.asset ?: return null
+        val tm = modelViewer.engine.transformManager
+        val instance = tm.getInstance(asset.root)
+        if (instance == 0) return null
+        val mat = tm.getTransform(instance, FloatArray(16))
+        val px = x ?: mat[12]
+        val pz = z ?: mat[14]
+        return sceneCollision.hitsAt(px, pz, mat[13], collisionFilter.bodyHeightM).map {
+            SceneColliderHit(it.colliderId, it.depthM)
+        }
+    }
+
     /** 方案 C 提取总开关（ai_cmd `walk_extract` A/B 用）。 */
     fun isExtractionEnabled(): Boolean = extractionEnabled
 
@@ -3077,6 +3245,16 @@ internal class SoulLinkRenderer(
 
         val mat = FloatArray(16)
         tm.getTransform(instance, mat)
+        // §8.2-2 楼梯限速：地面斜率（沿朝向前方 STAIR_PROBE_M 两点采样高度差）
+        // 超阈 → speed cap 到 walk 档、禁跑步（跑步上楼滑步露馅）；平地/未挂
+        // sidecar 不限。逐帧刷新且先于驱动通道消费——同帧 startWalk 即按钳后
+        // 速度选步态（walk/run 档位切换随斜率自动跟手）。
+        locomotionEngine.speedCapMps =
+            if (sceneCollision.isOnStairs(mat[12], mat[14], rootHeadingRad(mat), mat[13])) {
+                DriveMath.WALK_MAX_MPS
+            } else {
+                Float.MAX_VALUE
+            }
         // 模拟量通道（手柄/ai_cmd pad）：先消费轴（可能 retarget/停步，
         // 改写 engine 目标），再做本帧状态机更新——同帧生效
         updateLookAxis(dtSeconds)
@@ -3107,11 +3285,40 @@ internal class SoulLinkRenderer(
         val motion = locomotionEngine.update(
             dtSeconds, mat[12], mat[13], mat[14], external, rootHeadingRad(mat),
         )
+        // 坑 4 豁免：定姿/hips 拖拽是合法瞬移，resolve 挂起——否则会把躺平在
+        // 床上的人推下床。判定源与 startWalk/applyContactPose 的拒绝条件同源
+        // （contactPose.isActive）；hips 拖拽中（起步会清账，offset 非零 = 走动
+        // 中正在拖）。spawn 落点（setAvatarWorldPosition）与根拖拽直写 root、
+        // 不经过下面两个写入点，天然豁免。
+        val collisionSuspended = contactPose.isActive || hipsDragOffset.any { it != 0f }
+        // §4.3 步骤 3 blocked 检测的本帧账本：两个写入点的指令/实际水平位移
+        // 各记一份（外部 gait 模式指令全在写入点②，程序位移模式全在①，合起来
+        // 才是全量），提取回灌后一次性喂 blocked 窗口（updateBlockedWalkDetection）。
+        var commandedX = 0f
+        var commandedZ = 0f
+        var actualX = 0f
+        var actualZ = 0f
+        var frameBlockerId: String? = null
         if (motion != null) {
             rotateRootAroundY(mat, motion.dHeadingRad)
-            mat[12] += motion.dx
-            mat[13] += motion.dy
-            mat[14] += motion.dz
+            // ★写入点①（引擎产出位移，坑 3）：setTransform 前过共用过滤组件
+            // （坑 12 抽出，多人 AvatarRuntime 同一份）——水平推离+墙滑改写位
+            // 移；P1 起同缝产出地面吸附 dy（§4.3 步骤 2/3a/3b，采样点 = 水平
+            // 修正后 XZ，feetY 用回灌 dy 后的提议高度）。引擎每帧从 root 矩阵
+            // 权威回读（§3.1），修正后下一帧无 desync。
+            commandedX = motion.dx
+            commandedZ = motion.dz
+            val filtered = collisionFilter.filterRootMotion(
+                mat, motion.dx, motion.dy, motion.dz,
+                suspended = collisionSuspended, grounded = true, dtSeconds = dtSeconds,
+            )
+            mat[12] = filtered.x
+            mat[13] = filtered.y
+            mat[14] = filtered.z
+            actualX = filtered.actualDx
+            actualZ = filtered.actualDz
+            if (filtered.blocked) frameBlockerId = filtered.colliderId
+            logCollisionBlocked(filtered.blocked, filtered.colliderId, filtered.x, filtered.z)
             tm.setTransform(instance, mat)
             // mode C：起步剪辑播完后步态变速跟随指令速度（提取步长随之缩放）
             if (external && startClipDeadlineNanos == 0L) {
@@ -3137,11 +3344,31 @@ internal class SoulLinkRenderer(
                 val l2 = kotlin.math.sqrt(c2x * c2x + c2z * c2z).coerceAtLeast(1e-6f)
                 val wx = (c0x / l0) * dir[0] * step + (c2x / l2) * dir[2] * step
                 val wz = (c0z / l0) * dir[0] * step + (c2z / l2) * dir[2] * step
-                mat[12] += wx
-                mat[14] += wz
+                // ★写入点②（方案 C 提取回灌，坑 3 原文物化）：跑步/默认步态就是
+                // 提取模式，只滤写入点①的话提取位移照样穿模——必须同样过坑 12
+                // 共用过滤组件。P1 地面吸附只走写入点①：本写入点 grounded=false
+                // 只动 x/z 不动 y——提取步进的落点 y 由下一帧①在同点采样补齐
+                // （一帧滞后，被 9Hz 吸附平滑吸收）；悬崖归零同理只护程序位移
+                // 路径（现行场景无悬崖，楼梯级差 0.16 ≪ snapDown 0.35 恒在吸附窗内）。
+                commandedX += wx
+                commandedZ += wz
+                val filtered = collisionFilter.filterRootMotion(
+                    mat, wx, 0f, wz,
+                    suspended = collisionSuspended, grounded = false,
+                )
+                mat[12] = filtered.x
+                mat[14] = filtered.z
+                actualX += filtered.actualDx
+                actualZ += filtered.actualDz
+                if (filtered.blocked) frameBlockerId = filtered.colliderId
+                logCollisionBlocked(filtered.blocked, filtered.colliderId, filtered.x, filtered.z)
                 tm.setTransform(instance, mat)
             }
         }
+        // §4.3 步骤 3（坑 8）：WALKING 中实际位移/指令位移连续 N 帧 < 0.1 =
+        // 被场景棱柱顶死 → stopWalk + BLOCKED 归因。碰撞全发生在上面两个
+        // 写入点的 resolve 里，账本到齐此刻已完整。
+        updateBlockedWalkDetection(commandedX, commandedZ, actualX, actualZ, frameBlockerId)
         // 相机自护：静态机位下角色走近到脸前 → 自动切 FOLLOW 跟拍
         if (motion != null && activeShot != null && activeShot != CameraShot.FOLLOW) {
             cameraManipulator.getLookAt(shotEye, shotTarget, shotUp)
@@ -3166,6 +3393,30 @@ internal class SoulLinkRenderer(
             }
             onWalkFinished?.invoke(com.neethu.corelib.WalkFinished(arrived = true, x = s.x, z = s.z))
         }
+    }
+
+    /** 公共 sidecar 条目 → 碰撞世界内部模型（字段一一对应，§4.1 schema）。 */
+    private fun SceneColliderSpec.toSceneCollider() = SceneCollider(
+        id = id,
+        kind = when (kind) {
+            SceneColliderKind.WALL -> ColliderKind.WALL
+            SceneColliderKind.FURNITURE -> ColliderKind.FURNITURE
+            SceneColliderKind.STEP -> ColliderKind.STEP
+            SceneColliderKind.PROP -> ColliderKind.PROP
+        },
+        x = x, y = y, z = z, hx = hx, hz = hz, h = h, yawDeg = yawDeg,
+    )
+
+    /** 推离发生时打点（2s 节流）：真机验收「撞床/桌/墙零穿模」的观测缝。 */
+    private fun logCollisionBlocked(blocked: Boolean, colliderId: String?, x: Float, z: Float) {
+        if (!blocked) return
+        val now = System.nanoTime()
+        if (now - collisionBlockedLogNanos < 2_000_000_000L) return
+        collisionBlockedLogNanos = now
+        android.util.Log.i(
+            "SoulLinkRenderer",
+            "collision blocked by $colliderId at (%.2f, %.2f)".format(x, z),
+        )
     }
 
     /**
@@ -3242,8 +3493,14 @@ internal class SoulLinkRenderer(
     // WALKING 相位而净位移≈0（蛇形极限环/提取回灌失效的兜底）：5s 无进展
     // 重发同腿起步（重新对齐朝向 + ease 重爬，即「重发即可」的自动化），
     // 两次重发仍停滞 = 强制到步（walk_state 恢复 IDLE，交互链的
-    // awaitStandstill 30s 超时不再整链静默 abort）。位移每帧以 root 矩阵
+    // awaitStandstill 45s 超时不再整链静默 abort）。位移每帧以 root 矩阵
     // 为权威，看门狗只读不动矩阵，force-arrive 走引擎的 stopWalk 语义。
+    //
+    // 与 blocked 检测（updateBlockedWalkDetection）的协同（坑 8）：碰撞挡路
+    // 走 blocked 的 N 帧位移比，~0.33s 内触发并归因 BLOCKED——远快于本看门狗
+    // 的 5s 停滞超时，碰撞场景 gait reload 重试（假重试）恒轮不到；blocked
+    // 停步即 walk 结束，本看门狗状态随下一帧 IDLE 自然重置。双重停步不存在：
+    // 两路各自只调一次 stopWalk，谁先触发谁停。
 
     private var stallCheckX = Float.NaN
     private var stallCheckZ = Float.NaN
@@ -3331,6 +3588,42 @@ internal class SoulLinkRenderer(
         // 相位离场重挂断路器：下一轮 WALKING 首帧经目标比对重新起算（同目标
         // 立即再走不会秒杀——breakerSinceMs=0 视为未武装）
         breakerSinceMs = 0L
+    }
+
+    // ── blocked 检测（§4.3 步骤 3，坑 8）──────────────────────────────
+
+    /**
+     * 逐帧喂 blocked 窗口（账本来自本帧两个写入点，见 updateLocomotion）：
+     * 非 WALKING（TURNING 起步对齐/到达/被门狗重试重启）或手柄/ai_cmd pad
+     * 持有走动（driveWalking）都不判定并清窗。触发即 stopWalk(blockerId)——
+     * 归因外流走 stopWalk 的 WalkFinished，这里不再另发事件。
+     */
+    private fun updateBlockedWalkDetection(
+        commandedX: Float,
+        commandedZ: Float,
+        actualX: Float,
+        actualZ: Float,
+        frameBlockerId: String?,
+    ) {
+        val snap = locomotionEngine.snapshot()
+        // 手柄/ai_cmd pad 豁免（§7.2「玩家就要顶着墙走」）：轴还顶着时 blocked
+        // 停步会造成停-走抖动，AI/ai_cmd walk_to 通道才归因。摇杆接管瞬间清窗，
+        // 松手 stopWalk 走主动停步语义，无残留误触发。
+        if (snap.phase != com.neethu.corelib.WalkPhase.WALKING || driveWalking) {
+            blockedWalkWindow.reset()
+            return
+        }
+        blockedWalkWindow.feed(
+            kotlin.math.hypot(commandedX, commandedZ),
+            kotlin.math.hypot(actualX, actualZ),
+            frameBlockerId,
+        )?.let { blockerId ->
+            android.util.Log.i(
+                "SoulLinkRenderer",
+                "walk blocked by $blockerId (N-frame displacement ratio) — stop + BLOCKED attribution",
+            )
+            stopWalk(blockerId = blockerId)
+        }
     }
 
     /**

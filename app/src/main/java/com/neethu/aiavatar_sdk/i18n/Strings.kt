@@ -138,6 +138,13 @@ class Strings(val lang: Lang) {
 
     /** 聊天面板的元信息行：走动被中断（用户/模型停步）。 */
     val transcriptWalkInterrupted: String get() = zh("🚶 走动已停止", "🚶 Walk stopped")
+
+    /**
+     * 聊天面板的元信息行：走动被场景碰撞体挡住（防穿模 P0 归因文案，
+     * docs/collision-feasibility.md §4.3 步骤 3）——WalkInterrupted reason=BLOCKED
+     * 时与主动停步分流显示。
+     */
+    val transcriptWalkBlocked: String get() = zh("🚶 被家具挡住,已停在附近", "🚶 Blocked by furniture, stopped nearby")
     val sendA11y: String get() = zh("发送", "Send")
     val interruptA11y: String get() = zh("打断", "Interrupt")
     val toggleInputModeA11y: String get() = zh("切换输入模式", "Switch input mode")

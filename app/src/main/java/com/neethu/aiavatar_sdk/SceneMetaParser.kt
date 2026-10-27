@@ -6,8 +6,14 @@ import com.neethu.corelib.WalkBounds
 import com.neethu.orchestrator.autonomy.AutonomySchedule
 import com.neethu.orchestrator.locomotion.MoveAnchor
 import com.neethu.orchestrator.locomotion.parseMoveAnchors
+import com.neethu.corelib.SceneColliderKind
+import com.neethu.corelib.SceneColliderSpec
+import com.neethu.corelib.SceneCollidersSpec
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -60,6 +66,55 @@ internal fun parseSceneSpawn(json: String): SceneSpawn? = runCatching {
     fun num(key: String): Float = s[key]?.jsonPrimitive?.floatOrNull ?: 0f
     SceneSpawn(x = num("x"), y = num("y"), z = num("z"), yawDeg = num("yawDeg"))
 }.getOrNull()
+
+// ── 防穿模碰撞体 sidecar(docs/collision-feasibility.md §4.1/§4.2,P0)────────
+
+/** 碰撞体 sidecar 资产路径(与 cutaway/meta 同款:场景同名换后缀,§4.2)。 */
+internal fun sceneCollidersAssetName(sceneFile: String): String =
+    "scene/" + sceneFile.substringBeforeLast('.') + ".colliders.json"
+
+/** kind 字符串 → 枚举;缺失/未知回落 furniture(通用障碍,算法不区分 §4.1)。 */
+private fun parseColliderKind(raw: String?): SceneColliderKind = when (raw?.trim()?.lowercase()) {
+    "wall" -> SceneColliderKind.WALL
+    "step" -> SceneColliderKind.STEP
+    "prop" -> SceneColliderKind.PROP
+    else -> SceneColliderKind.FURNITURE
+}
+
+/**
+ * 解析 `<场景名>.colliders.json`(防穿模 P0,docs/collision-feasibility.md §4.2)。
+ * 返回 null = 碰撞禁用(空世界,位移原样通过):
+ * - [json] 为 null(缺文件——资产读取侧 runCatching getOrNull)→ null;
+ * - 坏 JSON → null;
+ * - `floorY` 缺失/非数值 → null(必填,坑 6:地板世界高显式标定,禁从 meta
+ *   offsetY 推算——场景将来可能抬高;缺了就不启用,不猜)。
+ *
+ * 其余字段缺失/坏值回落默认(与 [parseSceneMeta] 的宽松风格一致):数值 0f
+ * (hx/hz/h=0 的退化棱柱几何上不参与阻挡),kind 缺省 furniture,id 缺省用
+ * 条目序号兜底(归因/调试要名字),stepHeight 缺省 0.25。
+ */
+internal fun parseSceneColliders(json: String?): SceneCollidersSpec? {
+    if (json == null) return null
+    return runCatching {
+        val o = Json.parseToJsonElement(json).jsonObject
+        val floorY = o["floorY"]?.jsonPrimitive?.floatOrNull ?: return@runCatching null
+        val stepHeightM = o["stepHeight"]?.jsonPrimitive?.floatOrNull
+            ?: SceneCollidersSpec.DEFAULT_STEP_HEIGHT_M
+        val colliders = o["colliders"]?.jsonArray
+            ?.mapIndexedNotNull { i, e ->
+                val c = e as? JsonObject ?: return@mapIndexedNotNull null
+                fun num(key: String): Float = c[key]?.jsonPrimitive?.floatOrNull ?: 0f
+                SceneColliderSpec(
+                    id = c["id"]?.jsonPrimitive?.contentOrNull ?: "collider_$i",
+                    kind = parseColliderKind(c["kind"]?.jsonPrimitive?.contentOrNull),
+                    x = num("x"), y = num("y"), z = num("z"),
+                    hx = num("hx"), hz = num("hz"), h = num("h"),
+                    yawDeg = num("yawDeg"),
+                )
+            } ?: emptyList()
+        SceneCollidersSpec(floorY = floorY, stepHeightM = stepHeightM, colliders = colliders)
+    }.getOrNull()
+}
 
 // ── 自由走动 AI 通道（P1，docs/locomotion-feasibility.md §7.2/§7.3）────────
 

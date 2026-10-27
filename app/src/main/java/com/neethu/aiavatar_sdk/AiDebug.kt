@@ -173,6 +173,24 @@ fun aiDebugHelp(): String = """
     |  pose_clear               Stand up (leave the sit/lie pose)
     |  occlusion <arg>          Wall auto-hide toggle (on | off | state) —
     |                           hides walls blocking the camera sight line
+    |  colliders <arg>          Scene collision toggle (on | off | state) —
+    |                           state lists attached prisms (id/kind/footprint
+    |                           + floorY/stepHeight from the sidecar)
+    |  colliders_scan           Autogen collider candidates (§4.2 route B):
+    |                           scan every scene renderable's world AABB →
+    |                           vertical prisms → heuristic filter (room-scale
+    |                           slabs / tiny props dropped) → JSON file (path
+    |                           logged; adb pull it). Hand-tune into
+    |                           assets/scene/<scene>.colliders.json
+    |                           (docs/collision-feasibility.md §4.1; ids are
+    |                           entity ids — rename by hand)
+    |  colliders_debug          Hit query at ai_x/ai_z (default = avatar
+    |                           position): which colliders block that point +
+    |                           penetration depth. 坑5 probe: a gamepad
+    |                           lookahead target may land inside furniture —
+    |                           the engine keeps pushing until blocked-walk
+    |                           detection stops it; wall-hug feel is a
+    |                           on-device A/B item
     |  walk_transit             Walk transition clips (P1 tier-1): none=dump |
     |                           off | start <assets/*.vrma> | stop <assets/*.vrma>
     |                           (one-shot clips; program motion held while the

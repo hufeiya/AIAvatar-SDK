@@ -35,6 +35,16 @@ interface StageFloorRelay {
 
     /** 槽位是否仍在途中（走动中或有 waypoint 续腿排队）——多段腿的到达要过滤。 */
     fun isEnRoute(slotId: String): Boolean
+
+    /**
+     * 槽位的碰撞场纯数据快照（P1.5 多人走位寻路，docs/collision-feasibility.md
+     * §7.2「各自寻路」）：非 null = [RoundtableSession] 开题编排起步前注入该槽
+     * LocomotionDriver.collisionField，走动路径（换位/对走）即走栅格 A* 寻路
+     * （P1-T2 PathPlanner 复用，输入经 T2-P1 公开快照缝）+ 运行时圆-圆分离；
+     * null = 该槽未接寻路，直线兜底（V1 行为，P0 语义不变）。app 用
+     * AvatarHandle.getCollisionField() 实现；默认 null = 未接寻路的集成方零改动。
+     */
+    fun collisionFieldOf(slotId: String): com.neethu.corelib.CollisionField? = null
 }
 
 /**

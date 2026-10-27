@@ -2,6 +2,8 @@ package com.neethu.orchestrator.roundtable
 
 import com.neethu.corelib.AvatarActor
 import com.neethu.corelib.CameraShot
+import com.neethu.corelib.CollisionField
+import com.neethu.corelib.WalkBounds
 import com.neethu.corelib.WalkFinished
 import com.neethu.corelib.WalkSnapshot
 import com.neethu.corelib.WalkStartResult
@@ -99,6 +101,9 @@ class RoundtableSessionFormationTest {
         override val walkFinished: SharedFlow<WalkFinished> = walkFlow
         override fun getWalkState(): WalkSnapshot? = null
         override fun startWalk(targetX: Float, targetZ: Float, speed: Float) = WalkStartResult.STARTED
+
+        // getWalkState 恒 null → 驱动器腿间过渡缝不会走到转向(无快照不判转角)
+        override fun turnTo(targetX: Float, targetZ: Float) = false
         override fun stopWalk() = Unit
         override fun getActiveCameraShot(): CameraShot? = null
         override fun setCameraShot(shot: CameraShot) = Unit
@@ -127,6 +132,13 @@ class RoundtableSessionFormationTest {
 
         fun abort() {
             walkFlow.tryEmit(WalkFinished(arrived = false, x = 0f, z = 0f, avatarId = "fake"))
+        }
+
+        /** P1.5：碰撞挡路强制停步（stage blocked 检测/分离互顶）——带归因的停步。 */
+        fun abortBlocked(blockerId: String) {
+            walkFlow.tryEmit(
+                WalkFinished(arrived = false, x = 0f, z = 0f, avatarId = "fake", blockerId = blockerId),
+            )
         }
     }
 
@@ -179,6 +191,11 @@ class RoundtableSessionFormationTest {
         override fun cameraXZ(): Pair<Float, Float> = 0f to 0f
 
         override fun isEnRoute(slotId: String): Boolean = enRoute
+
+        /** P1.5：逐槽碰撞场快照（null = 该槽未接寻路）。 */
+        var fieldFor: (String) -> CollisionField? = { null }
+
+        override fun collisionFieldOf(slotId: String): CollisionField? = fieldFor(slotId)
     }
 
     private class Fixture(
@@ -386,5 +403,43 @@ class RoundtableSessionFormationTest {
         // 无编排：立即开轮（规则档开题=最后对话对象优先，此处空→A）
         assertEquals(1, f.llmA.requests.size)
         assertTrue(f.floor.faces.isEmpty())
+    }
+
+    @Test
+    fun `开题编排逐槽注入碰撞场 各自寻路`() = runTest {
+        // P1.5 多人走位寻路（§7.2「各自寻路」）：编排走位起步前逐槽刷新碰撞场
+        // 快照——A 有场（走栅格 A*），B 无场（直线兜底）；摆位/间距不经此路径
+        val f = newFixture(this)
+        val fieldA = CollisionField(
+            bounds = WalkBounds(-3f, 3f, -6f, 0f),
+            floorY = 0f,
+            stepHeightM = 0.25f,
+            rects = emptyList(),
+        )
+        f.floor.fieldFor = { if (it == "A") fieldA else null }
+        assertTrue(f.stage.startRoundtable("聊旅行"))
+        runCurrent()
+        assertEquals(fieldA, f.stage.sessionOf("A")?.locomotionDriver?.collisionField)
+        assertEquals(null, f.stage.sessionOf("B")?.locomotionDriver?.collisionField)
+        // 走位指令照常下发（寻路只换「怎么走」，锚点/落点语义不变）
+        assertEquals(listOf("A" to "stage_a", "B" to "stage_b"), f.floor.anchorWalks)
+    }
+
+    @Test
+    fun `BLOCKED 归因的中断同样放弃对位 其余照常收队`() = runTest {
+        // P1.5 分离互顶（stage blocked 检测把「被别人顶住」的停滞强制停步）：
+        // WalkFinished 带 blockerId → WalkInterrupted(BLOCKED) → onFormationAbort
+        // 按槽位归属消费，FSM 观望解除与无归因中断同形——BLOCKED 语义不破坏编排
+        val f = newFixture(this)
+        assertTrue(f.stage.startRoundtable("聊电影"))
+        runCurrent()
+        f.actorA.abortBlocked("avatar:B") // A 被顶住，blocked 检测强制停步
+        runCurrent()
+        assertEquals(0, f.llmA.requests.size)
+        f.actorB.arrive() // B 到 → pending 空 → 收队
+        runCurrent()
+        assertEquals(1, f.llmA.requests.size)
+        assertEquals(listOf("B"), f.floor.faces.map { it.first })
+        assertEquals(-0.8f, f.floor.faces[0].second, 1e-4f)
     }
 }

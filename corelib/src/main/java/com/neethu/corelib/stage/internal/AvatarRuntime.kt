@@ -6,6 +6,7 @@ import com.google.android.filament.gltfio.Animator
 import com.google.android.filament.gltfio.FilamentAsset
 import com.neethu.corelib.BreathInfo
 import com.neethu.corelib.CameraShot
+import com.neethu.corelib.CollisionField
 import com.neethu.corelib.LookAtInfo
 import com.neethu.corelib.MimicInfo
 import com.neethu.corelib.MimicPose
@@ -14,9 +15,14 @@ import com.neethu.corelib.WalkFinished
 import com.neethu.corelib.WalkStartResult
 import com.neethu.corelib.WalkSnapshot
 import com.neethu.corelib.accessory.AccessoryManager
+import com.neethu.corelib.internal.BlockedWalkWindow
 import com.neethu.corelib.internal.HipsDragOffsetSolver
 import com.neethu.corelib.internal.LocomotionEngine
 import com.neethu.corelib.internal.LocomotionExtractor
+import com.neethu.corelib.internal.SceneCollider
+import com.neethu.corelib.internal.SceneCollisionFilter
+import com.neethu.corelib.internal.SceneCollisionMath
+import com.neethu.corelib.internal.SceneCollisionWorld
 import com.neethu.corelib.internal.MToonApplier
 import com.neethu.corelib.internal.VrmBreathEngine
 import com.neethu.corelib.internal.VrmExpressionManager
@@ -198,6 +204,10 @@ internal class AvatarRuntime(
         stage.avatarAssetLoader?.let { loader ->
             // 先清旧（重载路径）：in-use 顺序见 [destroy]
             destroyAsset()
+
+            // P1.5 圆-圆分离：舞台共享的动态圆注册表进本演员的过滤 world
+            // （Stage 持有一份全体共用；上报/读取同在帧泵线程，§6 无锁）。
+            collisionFilter.world.avatarCircles = stage.avatarCircles
 
             val asset = loader.createAsset(prepared.finalBuffer)
                 ?: throw IllegalStateException("createAsset failed for avatar $id")
@@ -785,7 +795,13 @@ internal class AvatarRuntime(
         return WalkStartResult.STARTED
     }
 
-    fun stopWalk() {
+    /**
+     * 停步（[blockerId] = 碰撞挡路归因，坑 8：blocked 检测强制停步时填挡路者
+     * id——棱柱用 sidecar collider id、别人用 avatarBlockerId 前缀形态；null =
+     * 用户/模型主动停步或看门狗强停）。归因经 WalkFinished.blockerId 外流，
+     * AvatarSession 升级成 WalkInterrupted(BLOCKED)——站位编排/调试通道消费。
+     */
+    fun stopWalk(blockerId: String? = null) {
         val s = locomotionEngine.snapshot()
         val wasWalking = s.phase != com.neethu.corelib.WalkPhase.IDLE
         val skippedStartClip = startClipDeadlineNanos != 0L
@@ -795,6 +811,7 @@ internal class AvatarRuntime(
             vrmaEngine?.setPlaybackSpeed(0f)
         }
         activeGait = null
+        blockedWalkWindow.reset()
         locomotionEngine.stopWalk()
         stopVrmaAnimation(walkFadeSeconds)
         val stopClip = walkStopClip
@@ -804,8 +821,11 @@ internal class AvatarRuntime(
             playVrmaAnimationInternal(loop = false, speed = 1f, fadeSeconds = 0f, extractor = null)
         }
         if (wasWalking) {
-            Log.i(TAG, "avatar $id stopWalk at (%.2f, %.2f)".format(s.x, s.z))
-            onWalkFinished?.invoke(WalkFinished(arrived = false, x = s.x, z = s.z, avatarId = id))
+            Log.i(TAG, "avatar $id stopWalk at (%.2f, %.2f)%s".format(
+                s.x, s.z, blockerId?.let { " blocked by $it" } ?: ""))
+            onWalkFinished?.invoke(
+                WalkFinished(arrived = false, x = s.x, z = s.z, avatarId = id, blockerId = blockerId),
+            )
         }
     }
 
@@ -874,15 +894,47 @@ internal class AvatarRuntime(
         val motion = locomotionEngine.update(
             dtSeconds, mat[12], mat[13], mat[14], external, rootHeadingRad(mat),
         )
+        // 坑 4 豁免（与单人 SoulLinkRenderer 的挂起条件逐条对齐，镜像核对
+        // 结论）：定姿（POSE_ACTIVE）stage 无此机制（ContactPose 是单人渲染
+        // 器/交互链的，结构性不存在）；hips 拖拽中同款（起步 startWalk 清账，
+        // 非 0 = 走动中正在拖，合法瞬移不 resolve）；spawn 落点（bind 时）/
+        // 程序位移 moveAvatar/根直写拖拽（addDragDelta 根路径）不经下面两个
+        // 写入点，天然豁免。
+        val collisionSuspended = hipsDragOffset.any { it != 0f }
+        // §4.3 步骤 3 blocked 账本（SoulLinkRenderer 同源镜像）：两个写入点的
+        // 指令/实际水平位移各记一份（外部 gait 模式指令全在写入点②，程序位移
+        // 模式全在①），提取回灌后一次性喂 blocked 窗口（updateBlockedWalkDetection）。
+        var commandedX = 0f
+        var commandedZ = 0f
+        var actualX = 0f
+        var actualZ = 0f
+        var frameBlockerId: String? = null
         if (motion != null) {
             rotateRootAroundY(mat, motion.dHeadingRad)
-            mat[12] += motion.dx
-            mat[13] += motion.dy
-            mat[14] += motion.dz
+            // ★写入点①（引擎产出位移，坑 3）——单人 SoulLinkRenderer 同缝，
+            // 过坑 12 共用过滤组件（水平推离+墙滑+地面吸附+P1.5 圆-圆分离；
+            // 纯 stage 无场景挂接 = 空世界恒等，位移原样通过）。selfId = 本演员
+            // id：动态圆注册表含全体演员，自己的圆不参与自推。
+            commandedX = motion.dx
+            commandedZ = motion.dz
+            val filtered = collisionFilter.filterRootMotion(
+                mat, motion.dx, motion.dy, motion.dz,
+                suspended = collisionSuspended, grounded = true, dtSeconds = dtSeconds,
+                selfId = id,
+            )
+            mat[12] = filtered.x
+            mat[13] = filtered.y
+            mat[14] = filtered.z
             tm.setTransform(instance, mat)
+            actualX = filtered.actualDx
+            actualZ = filtered.actualDz
+            if (filtered.blocked) frameBlockerId = filtered.colliderId
             if (external && startClipDeadlineNanos == 0L) {
                 vrmaEngine?.setPlaybackSpeed(motion.commandedSpeedMps / (activeGait?.baseSpeed ?: 1f))
             }
+            updateWalkStallWatchdog(mat)
+        } else {
+            resetWalkStallWatchdog()
         }
         // 方案 C 提取回灌（骨骼写入位移被 root→hips 链路放大，补回同倍数）
         val extracted = vrmaEngine?.consumeExtractedForwardDelta() ?: 0f
@@ -896,11 +948,30 @@ internal class AvatarRuntime(
                 val l2 = kotlin.math.sqrt(c2x * c2x + c2z * c2z).coerceAtLeast(1e-6f)
                 val wx = (c0x / l0) * dir[0] * step + (c2x / l2) * dir[2] * step
                 val wz = (c0z / l0) * dir[0] * step + (c2z / l2) * dir[2] * step
-                mat[12] += wx
-                mat[14] += wz
+                // ★写入点②（方案 C 提取回灌，坑 3）：跑步/默认步态就是提取模式，
+                // 只滤写入点①的话提取位移照样穿模——同样过坑 12 共用过滤组件
+                // （grounded=false 只动 x/z，落点 y 由下一帧写入点①在同点采样
+                // 补齐，一帧滞后被吸附平滑吸收）。
+                commandedX += wx
+                commandedZ += wz
+                val filtered = collisionFilter.filterRootMotion(
+                    mat, wx, 0f, wz,
+                    suspended = collisionSuspended, grounded = false,
+                    selfId = id,
+                )
+                mat[12] = filtered.x
+                mat[14] = filtered.z
                 tm.setTransform(instance, mat)
+                actualX += filtered.actualDx
+                actualZ += filtered.actualDz
+                if (filtered.blocked) frameBlockerId = filtered.colliderId
             }
         }
+        // §4.3 步骤 3（坑 8，SoulLinkRenderer 同源镜像）：WALKING 中实际位移/
+        // 指令位移连续 N 帧 < 0.1 = 被棱柱或别人顶死 → stopWalk + BLOCKED 归因
+        // （分离导致的停滞同样走 blocked 归因，站位编排的 WalkInterrupted
+        // 消费不受影响）。
+        updateBlockedWalkDetection(commandedX, commandedZ, actualX, actualZ, frameBlockerId)
         // 相机自护：静态机位下走近镜头 → 切 FOLLOW（目标=自己）
         if (motion != null && stage.cameraApproachGuard(mat[12], mat[13], mat[14])) {
             stage.setCameraShot(CameraShot.FOLLOW, this)
@@ -921,6 +992,10 @@ internal class AvatarRuntime(
             }
             onWalkFinished?.invoke(WalkFinished(arrived = true, x = s.x, z = s.z, avatarId = id))
         }
+        // P1.5 圆-圆上报：本帧写入点结算后的最终位置进共享注册表（函数末尾的
+        // 先后序即同步点——后写者的 resolve 本帧即读到刚结算的新位置，先写者
+        // 读到上一帧值，一帧滞后在推离深度量级内、被对走收敛证明无害）。
+        stage.avatarCircles.report(id, mat[12], mat[14], SceneCollisionMath.DEFAULT_BODY_RADIUS_M)
     }
 
     /** 世界 Y 旋转左乘到根矩阵（保留 unit-cube 缩放；单虚拟人同款）。 */
@@ -941,6 +1016,165 @@ internal class AvatarRuntime(
     private fun rootHeadingRad(mat: FloatArray): Float {
         val sign = if (isVrm0) -1f else 1f
         return kotlin.math.atan2(sign * mat[8], sign * mat[10])
+    }
+
+    // ── 场景碰撞过滤（坑 12 镜像接入，组件与单人同一份）─────────────────
+
+    /**
+     * 逐帧碰撞过滤（坑 12：与单人 SoulLinkRenderer 共用 [SceneCollisionFilter]，
+     * 别复制第二份——坑 41「session 重建僵尸 collector」同族教训，复制品各自
+     * 演化修一处漏一处）。world 的数据半由 [attachSceneCollision]（场景 sidecar，
+     * Stage.loadScene 装配喂入）与 [bind]（舞台共享动态圆注册表）喂入；都未挂 =
+     * 空 world 恒等直通，走动行为与 P0 逐字节一致。
+     */
+    private val collisionFilter = SceneCollisionFilter()
+
+    /**
+     * 坑 12 镜像挂接缝（单人 = loadScene 处 attach）：场景 colliders sidecar
+     * （世界系标定）进本演员的过滤 world。同一舞台的演员共享同一份标定数据，
+     * 由 [Stage.loadScene]（P1.5 接线落点）逐演员喂入；未挂接 = 空世界
+     * 恒等（空 world=直通，见 [SceneCollisionFilter]）。placement 重标定后
+     * 标定数据须按新对位重标（collider 数值是世界系，见 SceneCollisionWorld 头注）。
+     */
+    internal fun attachSceneCollision(
+        colliders: List<SceneCollider>,
+        floorY: Float,
+        stepHeightM: Float = SceneCollisionWorld.DEFAULT_STEP_HEIGHT_M,
+    ) {
+        collisionFilter.world.attach(colliders, floorY, stepHeightM)
+    }
+
+    // ── blocked 检测 + 走动停滞看门狗（SoulLinkRenderer 同源逻辑镜像，坑 8）──
+    // 单人版在 SoulLinkRenderer（stall watchdog + 非收敛断路器 + blocked 窗口），
+    // stage 侧 updateLocomotion 是它的逐行镜像实现——本组字段/方法保持两边同源
+    // 同参（提取回灌自愈/重试/断路的常量与阈值一致），改动须两边同改（坑 41
+    // 同族教训；抽成共享组件待后续，与 SceneCollisionFilter 的抽出同思路）。
+
+    private val blockedWalkWindow = BlockedWalkWindow()
+    private var stallCheckX = Float.NaN
+    private var stallCheckZ = Float.NaN
+    private var stallSinceMs = 0L
+    private var stallRetries = 0
+
+    /** 非收敛断路器（围目标振荡抓停滞看门狗的漏）：同目标 WALKING 超时强停。 */
+    private var breakerTargetX = Float.NaN
+    private var breakerTargetZ = Float.NaN
+    private var breakerSinceMs = 0L
+
+    private fun updateWalkStallWatchdog(mat: FloatArray) {
+        val snap = locomotionEngine.snapshot()
+        if (snap.phase != com.neethu.corelib.WalkPhase.WALKING) {
+            resetWalkStallWatchdog()
+            return
+        }
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        // 断路器先于停滞判定：目标没变且超时 → 强停（arrived=false 走
+        // walkFinished，driver 清腿/站位编排观望解除——分离互顶等非收敛态自愈）
+        if (breakerSinceMs == 0L || snap.targetX != breakerTargetX || snap.targetZ != breakerTargetZ) {
+            breakerTargetX = snap.targetX; breakerTargetZ = snap.targetZ
+            breakerSinceMs = nowMs
+        } else if (nowMs - breakerSinceMs > WALK_NON_CONVERGENCE_MS) {
+            Log.w(
+                TAG,
+                "avatar $id walk to (%.2f, %.2f) not converged in %dms — force stop (breaker)"
+                    .format(snap.targetX, snap.targetZ, WALK_NON_CONVERGENCE_MS),
+            )
+            stallCheckX = mat[12]; stallCheckZ = mat[14]; stallSinceMs = nowMs
+            stopWalk()
+            return
+        }
+        if (stallCheckX.isNaN()) {
+            stallCheckX = mat[12]; stallCheckZ = mat[14]; stallSinceMs = nowMs
+            return
+        }
+        val moved = kotlin.math.hypot((mat[12] - stallCheckX).toDouble(), (mat[14] - stallCheckZ).toDouble())
+        if (moved >= 0.15) {
+            stallCheckX = mat[12]; stallCheckZ = mat[14]; stallSinceMs = nowMs
+            return
+        }
+        if (nowMs - stallSinceMs < WALK_STALL_TIMEOUT_MS) return
+        val target = kotlin.math.hypot(
+            (snap.targetX - snap.x).toDouble(), (snap.targetZ - snap.z).toDouble(),
+        )
+        if (stallRetries < WALK_STALL_MAX_RETRIES && target > LocomotionEngine.ARRIVE_EPS * 2) {
+            stallRetries++
+            Log.w(
+                TAG,
+                "avatar $id walk stalled %.2fm from target for %dms — forcing gait reload (retry %d)"
+                    .format(target, WALK_STALL_TIMEOUT_MS, stallRetries),
+            )
+            // 确定性重载（不走 startWalk——它的 sameGaitPlaying 短路会跳过重载）：
+            // 直载步态挂回提取器 + 引擎级重起步（重对齐朝向）
+            val gait = activeGait ?: walkGait
+            if (gait != null && loadVrmaAnimation(gait.clipAssetPath)) {
+                playVrmaAnimationInternal(
+                    loop = true,
+                    speed = walkSpeed / gait.baseSpeed,
+                    fadeSeconds = 0f,
+                    extractor = gait.extractor,
+                )
+            }
+            locomotionEngine.startWalk(snap.targetX, snap.targetZ, walkSpeed, stage.activeScenePlacement?.bounds)
+        } else {
+            Log.w(
+                TAG,
+                "avatar $id walk stalled %.2fm from target after %d retries — forcing stop"
+                    .format(target, stallRetries),
+            )
+            stopWalk()
+        }
+        stallCheckX = mat[12]; stallCheckZ = mat[14]; stallSinceMs = nowMs
+    }
+
+    private fun resetWalkStallWatchdog() {
+        stallCheckX = Float.NaN
+        stallCheckZ = Float.NaN
+        stallRetries = 0
+        breakerSinceMs = 0L
+    }
+
+    /**
+     * 逐帧喂 blocked 窗口（账本来自本帧两个写入点）：非 WALKING（TURNING 起步
+     * 对齐/到达/被门狗重试重启）不判定并清窗。stage 无手柄模拟量通道（单人版的
+     * driveWalking 豁免在 stage 结构性不存在）。触发即 [stopWalk] 带归因。
+     */
+    private fun updateBlockedWalkDetection(
+        commandedX: Float,
+        commandedZ: Float,
+        actualX: Float,
+        actualZ: Float,
+        frameBlockerId: String?,
+    ) {
+        val snap = locomotionEngine.snapshot()
+        if (snap.phase != com.neethu.corelib.WalkPhase.WALKING) {
+            blockedWalkWindow.reset()
+            return
+        }
+        blockedWalkWindow.feed(
+            kotlin.math.hypot(commandedX, commandedZ),
+            kotlin.math.hypot(actualX, actualZ),
+            frameBlockerId,
+        )?.let { blockerId ->
+            Log.i(
+                TAG,
+                "avatar $id walk blocked by $blockerId (N-frame displacement ratio) — stop + BLOCKED attribution",
+            )
+            stopWalk(blockerId = blockerId)
+        }
+    }
+
+    /**
+     * 纯数据碰撞场快照（P1.5 多人走位寻路，照 AvatarController.getCollisionField
+     * 同款公开缝的多虚拟人一站）：本演员过滤 world 的 collider 清单 + 场景 bounds
+     * 投影成公开 [CollisionField]，经 AvatarHandle.getCollisionField 出模块——
+     * 编排层（LocomotionDriver 的栅格寻路）只消费这份数据。未挂 colliders
+     * sidecar = null（寻路无场地，调用方回落两点直线走）。主线程读（坑 7：
+     * 寻路在调用方算，渲染线程只读 startWalk 指令）。
+     */
+    internal fun collisionFieldSnapshot(): CollisionField? {
+        val world = collisionFilter.world
+        if (world.colliderCount == 0) return null
+        return world.collisionFieldSnapshot(stage.activeScenePlacement?.bounds)
     }
 
     // ── 内置动画 API ─────────────────────────────────────────────────────
@@ -1255,6 +1489,8 @@ internal class AvatarRuntime(
     fun destroyAsset() {
         // 配饰先走：其 transform 父链引用本演员骨骼实体，先摘先毁
         accessories.destroyAll()
+        // P1.5：动态圆同步摘除（坑 41 同族——僵尸圆会拿陈旧位置把活人推着走）
+        stage.avatarCircles.remove(id)
         val asset = asset ?: return
         val loader = stage.avatarAssetLoader
         stage.scene.removeEntities(asset.entities)
@@ -1282,6 +1518,11 @@ internal class AvatarRuntime(
 
     companion object {
         private const val TAG = "AvatarRuntime"
+
+        // 走动停滞看门狗/非收敛断路器常量（SoulLinkRenderer 同源同值，两边同改）
+        private const val WALK_STALL_TIMEOUT_MS = 5_000L
+        private const val WALK_STALL_MAX_RETRIES = 2
+        private const val WALK_NON_CONVERGENCE_MS = 40_000L
 
         // 比例兜底锚高（unit-cube 归一：脚 ≈ −1、头顶 ≈ +1）
         internal const val STAGE_HEAD_FALLBACK_Y = 0.8f

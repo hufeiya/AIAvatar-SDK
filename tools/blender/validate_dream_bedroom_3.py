@@ -247,6 +247,72 @@ def validate(folder):
     expect(not endpoint_collisions, f'Walk targets overlap expanded obstacles: {endpoint_collisions}', 'walkTargetClearance')
     expect(not collisions, f'Walking edges intersect expanded obstacles: {collisions}', 'edgeClearance')
 
+    # Optional sixth sidecar: <scene>.colliders.json (防穿模 P0, collision-feasibility §4.1).
+    # SDK-world vertical prisms; consistency only — the runtime simulation itself lives in the app.
+    colliders_report = {'present': False}
+    colliders_path = folder / (BASENAME + '.colliders.json')
+    if colliders_path.is_file():
+        colliders_report['present'] = True
+        cd = json.loads(colliders_path.read_text())
+        entries = cd.get('colliders', [])
+        expect(isinstance(cd.get('floorY'), (int, float)), 'Colliders sidecar missing numeric floorY (坑 6: never derive from meta offsetY)', 'collidersSchema')
+        if isinstance(cd.get('floorY'), (int, float)):
+            # This asset keeps its floor top at glTF Y=0, so the SDK floor equals offsetY.
+            expect(abs(cd['floorY'] - offset[1]) <= .05, f"Colliders floorY {cd['floorY']} is not the meta-derived floor (offsetY={offset[1]}±0.05)", 'collidersFloorY')
+        expect(isinstance(entries, list), 'Colliders sidecar "colliders" must be an array', 'collidersSchema')
+        b = meta['bounds']
+        for i, c in enumerate(entries if isinstance(entries, list) else []):
+            cid = c.get('id', f'#{i}') if isinstance(c, dict) else f'#{i}'
+            expect(isinstance(c, dict), f'Collider entry {cid} is not an object', 'collidersSchema')
+            if not isinstance(c, dict):
+                continue
+            for key in ('x', 'y', 'z', 'hx', 'hz', 'h'):
+                expect(isinstance(c.get(key), (int, float)), f'Collider {cid} missing numeric field {key}', 'collidersSchema')
+            expect(c.get('kind') in (None, 'wall', 'furniture', 'step', 'prop'), f'Collider {cid} has invalid kind: {c.get("kind")!r}', 'collidersSchema')
+            if all(isinstance(c.get(key), (int, float)) for key in ('x', 'z')):
+                # SDK-world coordinates; a gross error here usually means GLTF coords were pasted.
+                margin = 1.0
+                expect(b['minX'] - margin <= c['x'] <= b['maxX'] + margin and b['minZ'] - margin <= c['z'] <= b['maxZ'] + margin, f'Collider {cid} center far outside walkable bounds — check coordinate space', 'collidersSpace')
+        # Walk-target clearance: no navigable point inside a collider footprint (+agent radius).
+        # Yawed prisms are checked as their axis-aligned envelope (conservative over-cover).
+        collider_hits = []
+        for name, w in walking.items():
+            for c in entries if isinstance(entries, list) else []:
+                if not isinstance(c, dict) or not all(isinstance(c.get(key), (int, float)) for key in ('x', 'z', 'hx', 'hz')):
+                    continue
+                yaw = math.radians(c.get('yawDeg', 0))
+                ex = abs(math.cos(yaw)) * c['hx'] + abs(math.sin(yaw)) * c['hz']
+                ez = abs(math.sin(yaw)) * c['hx'] + abs(math.cos(yaw)) * c['hz']
+                box = {'min': [c['x'] - ex - radius, 0, c['z'] - ez - radius], 'max': [c['x'] + ex + radius, 0, c['z'] + ez + radius]}
+                p = [w['x'], 0, w['z']]
+                if segment_hits_expanded_aabb(p, p, box, 0):
+                    collider_hits.append({'anchor': name, 'collider': c.get('id', '?')})
+        expect(not collider_hits, f'Walk targets blocked by colliders (sit/lie contacts are exempt by design — only navigable points listed): {collider_hits}', 'collidersWalkClearance')
+        # Coverage report (informational): obstacles with no covering collider footprint.
+        gaps = []
+        for obstacle in manifest['navigation']['obstacles']:
+            box = obstacle['gltfBounds']
+            gx = (box['min'][0] + box['max'][0]) / 2 + offset[0]
+            gz = (box['min'][2] + box['max'][2]) / 2 + offset[2]
+            gex = (box['max'][0] - box['min'][0]) / 2
+            gez = (box['max'][2] - box['min'][2]) / 2
+            covered = False
+            for c in entries if isinstance(entries, list) else []:
+                if not isinstance(c, dict) or not all(isinstance(c.get(key), (int, float)) for key in ('x', 'z', 'hx', 'hz')):
+                    continue
+                yaw = math.radians(c.get('yawDeg', 0))
+                ex = abs(math.cos(yaw)) * c['hx'] + abs(math.sin(yaw)) * c['hz'] + .05
+                ez = abs(math.sin(yaw)) * c['hx'] + abs(math.cos(yaw)) * c['hz'] + .05
+                if abs(gx - c['x']) <= ex + gex and abs(gz - c['z']) <= ez + gez:
+                    covered = True
+                    break
+            if not covered:
+                gaps.append(obstacle['node'])
+        colliders_report.update({'count': len(entries) if isinstance(entries, list) else 0, 'floorY': cd.get('floorY'), 'obstaclesWithoutCollider': gaps})
+        if gaps:
+            print(f"NOTE: navigation obstacles without a covering collider (人工确认:地毯/低矮面可不标): {gaps}")
+
+
     # Validate the Chinese pavilion contract: timber roof and open boundaries.
     expect('DREAM_BEDROOM_3' in glb.names, 'Missing asset root DREAM_BEDROOM_3', 'assetRoot')
     glass_nodes = [n for n in glb.names if n.startswith('GLASS_')]
@@ -280,7 +346,7 @@ def validate(folder):
     primitives = [p for m in glb.doc.get('meshes', []) for p in m['primitives']]
     triangles = sum(glb.doc['accessors'][p['indices']]['count']//3 for p in primitives if p.get('mode', 4) == 4 and 'indices' in p)
     counts = {'sceneNodes': len(glb.world), 'meshes': len(glb.doc.get('meshes', [])), 'primitives': len(primitives), 'triangles': triangles, 'vertices': sum(glb.doc['accessors'][p['attributes']['POSITION']]['count'] for p in primitives), 'materials': len(glb.doc.get('materials', [])), 'embeddedImages': len(glb.doc.get('images', [])), 'furnitureRoots': len(manifest['objects']), 'interactionAnchors': len(anchors), 'navigableAnchors': len(walking), 'undirectedEdges': len(edges)}
-    return {'status': 'PASS' if not errors else 'FAIL', 'asset': BASENAME + '.glb', 'sha256': hashlib.sha256(glb.raw).hexdigest(), 'byteLength': len(glb.raw), 'actualSceneBounds': glb.bounds('DREAM_BEDROOM_3'), 'counts': counts, 'toleranceMeters': EPS, 'agentRadiusMeters': radius, 'checks': dict(checks), 'navigationCollisions': collisions, 'navigationEndpointCollisions': endpoint_collisions, 'roofMaterialIndices': sorted(i for i in roof_materials if i is not None), 'cutawayGroups': cutaway, 'furnitureBounds': bounds_report, 'poseSurfaceContacts': contact_report, 'feetSurfaceContacts': feet_report, 'errors': list(dict.fromkeys(errors)), 'limitations': ['Static graph paths checked against listed furniture AABBs expanded by agent radius; arbitrary entry paths and dynamic avoidance need host logic.', 'GLB coordinates and pose contact targets were verified; Android/Filament rendering and a specific VRM sitting/lying fit were not tested.', 'SDK walking sidecar contains XZ only. Arrival yaw, ground height, gaze, animations and contact IK need host logic.']}
+    return {'status': 'PASS' if not errors else 'FAIL', 'asset': BASENAME + '.glb', 'sha256': hashlib.sha256(glb.raw).hexdigest(), 'byteLength': len(glb.raw), 'actualSceneBounds': glb.bounds('DREAM_BEDROOM_3'), 'counts': counts, 'toleranceMeters': EPS, 'agentRadiusMeters': radius, 'checks': dict(checks), 'navigationCollisions': collisions, 'navigationEndpointCollisions': endpoint_collisions, 'colliders': colliders_report, 'roofMaterialIndices': sorted(i for i in roof_materials if i is not None), 'cutawayGroups': cutaway, 'furnitureBounds': bounds_report, 'poseSurfaceContacts': contact_report, 'feetSurfaceContacts': feet_report, 'errors': list(dict.fromkeys(errors)), 'limitations': ['Static graph paths checked against listed furniture AABBs expanded by agent radius; arbitrary entry paths and dynamic avoidance need host logic.', 'GLB coordinates and pose contact targets were verified; Android/Filament rendering and a specific VRM sitting/lying fit were not tested.', 'SDK walking sidecar contains XZ only. Arrival yaw, ground height, gaze, animations and contact IK need host logic.']}
 
 
 def main():

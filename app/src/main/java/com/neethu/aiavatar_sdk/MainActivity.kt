@@ -1168,7 +1168,13 @@ private fun DemoScreen(
                 context.assets.open(sceneMetaAssetName(scene)).use { it.readBytes().toString(Charsets.UTF_8) }
             }.getOrNull()
             val placement = metaJson?.let { parseSceneMeta(it) }
-            controller.loadScene("scene/$scene", placement)
+            // 防穿模碰撞体 sidecar（docs/collision-feasibility.md §4.2）：与 meta
+            // 同款可选读法，缺文件/坏文件传 null = 碰撞禁用（floorY 必填，坑 6）。
+            val colliders = runCatching {
+                context.assets.open(sceneCollidersAssetName(scene))
+                    .use { it.readBytes().toString(Charsets.UTF_8) }
+            }.getOrNull()?.let { parseSceneColliders(it) }
+            controller.loadScene("scene/$scene", placement, colliders)
         } else {
             spawnedForScene = null
             controller.removeScene()
@@ -1457,14 +1463,20 @@ private fun DemoScreen(
                         chatLog("WalkArrived (${ev.x}, ${ev.z})")
                     }
                     is AvatarEvent.WalkInterrupted -> {
+                        // 归因分流（collision-feasibility §4.3 步骤 3）：BLOCKED =
+                        // 被家具挡住，其余（用户/模型停步、看门狗强停）走原文案
                         val next = ChatTranscript.append(
                             chatLines.toList(),
                             ChatRole.SYSTEM,
-                            uiState.strings().transcriptWalkInterrupted,
+                            if (ev.reason == AvatarEvent.WalkInterruptReason.BLOCKED) {
+                                uiState.strings().transcriptWalkBlocked
+                            } else {
+                                uiState.strings().transcriptWalkInterrupted
+                            },
                         )
                         chatLines.clear()
                         chatLines.addAll(next)
-                        chatLog("WalkInterrupted (${ev.x}, ${ev.z})")
+                        chatLog("WalkInterrupted (${ev.x}, ${ev.z}) reason=${ev.reason} blocker=${ev.blockerId}")
                     }
                     is AvatarEvent.ToolCallsIssued ->
                         chatLog("ToolCallsIssued ${ev.names}")

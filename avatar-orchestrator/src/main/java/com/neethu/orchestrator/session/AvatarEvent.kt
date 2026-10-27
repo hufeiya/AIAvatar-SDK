@@ -80,5 +80,26 @@ sealed interface AvatarEvent {
     data class WalkArrived(val x: Float, val z: Float) : AvatarEvent
 
     /** 行走被中断（stopWalk：用户打断/模型主动停步），坐标为停下位置。 */
-    data class WalkInterrupted(val x: Float, val z: Float) : AvatarEvent
+    data class WalkInterrupted(
+        val x: Float,
+        val z: Float,
+        /**
+         * 中断归因（防穿模 P0，docs/collision-feasibility.md §4.3 步骤 3）：
+         * [WalkInterruptReason.BLOCKED] = 被场景碰撞体挡住、渲染层强制停步，
+         * UI/LLM 通道据此区分「被挡住」与「主动停步」；null = 无特别归因。
+         */
+        val reason: WalkInterruptReason? = null,
+        /**
+         * 挡路 collider id（§4.1 colliders.json 条目，如 "bed"）——
+         * [WalkInterruptReason.BLOCKED] 时的归因细节（调试/遥测）。
+         */
+        val blockerId: String? = null,
+    ) : AvatarEvent
+
+    /**
+     * 行走中断原因（collision P0）：[BLOCKED] = 引擎持续推进而实际位移连续
+     * N 帧不足指令位移的 10%，渲染层碰撞层强制停步（§4.3 步骤 3 的 N 帧
+     * 位移比判定）。
+     */
+    enum class WalkInterruptReason { BLOCKED }
 }

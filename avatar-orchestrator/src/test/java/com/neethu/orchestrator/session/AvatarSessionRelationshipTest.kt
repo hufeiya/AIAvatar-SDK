@@ -14,6 +14,7 @@ import com.neethu.orchestrator.audio.PlaybackItem
 import com.neethu.orchestrator.audio.PlaybackQueue
 import com.neethu.orchestrator.history.InMemoryConversationStore
 import com.neethu.orchestrator.memory.InMemoryRelationshipStore
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -48,7 +49,11 @@ class AvatarSessionRelationshipTest {
     }
 
     private class ScriptedLlm(vararg val replies: String) : LlmAdapter {
-        val requests = mutableListOf<List<ChatMessage>>()
+        // 关系判定（tracker.onTurnCompleted）是 fire-and-forget 独立协程，其
+        // streamChat 与本测试线程并发写本列表（本文件是全测试套件唯一注入
+        // relationshipStore 的会话测试，也就唯一存在第二个写入方）——写时
+        // 复制保读侧迭代/取尾安全（普通 ArrayList 并发读写会 CME）。
+        val requests = CopyOnWriteArrayList<List<ChatMessage>>()
         private var i = 0
 
         override fun streamChat(messages: List<ChatMessage>, config: LlmConfig): Flow<LlmStreamEvent> {
@@ -122,7 +127,14 @@ class AvatarSessionRelationshipTest {
         tracker.awaitJudgeForTest()
         assertEquals(22, tracker.snapshots.value!!.record.favorability)
         session.sendAndAwait("第二问,继续聊天")
-        val system = llm.requests.last().first { it.role == ChatRole.SYSTEM }
+        // 判定 judge 是 fire-and-forget（onTurnCompleted 起独立协程），其请求与
+        // 主请求共用本 llm，且「第二轮判定是否已在本断言前发出」时序不定——
+        // 绝对末尾可能已是判定请求（SYSTEM=判定指令，无【关系状态】）。只认带
+        // 本轮用户原文的主请求：判定请求的 USER 文本带「用户：」前缀，永不相等，
+        // 断言与判定协程的调度时序解耦。
+        val system = llm.requests
+            .last { req -> req.any { it.role == ChatRole.USER && it.content == "第二问,继续聊天" } }
+            .first { it.role == ChatRole.SYSTEM }
         assertTrue(system.content.contains("【关系状态】"))
         assertTrue(system.content.contains("阿岚"))
     }

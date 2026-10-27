@@ -193,8 +193,19 @@ class AvatarStage internal constructor(
 
     // ── 场景 ─────────────────────────────────────────────────────────────
 
-    fun loadScene(assetPath: String, placement: ScenePlacement? = null) {
-        impl?.loadScene(assetPath, placement)
+    /**
+     * Load the environment scene. [placement] carries the walkable bounds
+     * calibration; [colliders] is the parsed `<scene>.colliders.json` sidecar
+     * (防穿模 P1.5 多人接线，docs/collision-feasibility.md §4.2——逐演员喂入
+     * 同一份世界系标定，走动推离/寻路快照共用)。`null` = 缺 sidecar/坏文件，
+     * 碰撞禁用（各演员空 world 恒等，P0 语义）。
+     */
+    fun loadScene(
+        assetPath: String,
+        placement: ScenePlacement? = null,
+        colliders: com.neethu.corelib.SceneCollidersSpec? = null,
+    ) {
+        impl?.loadScene(assetPath, placement, colliders)
         _scenePath.value = assetPath
     }
 

@@ -67,6 +67,9 @@ internal class SceneOcclusionController(private val engine: Engine) {
         var clearFor: Float = 0f
     }
 
+    /** One renderable entity's world AABB（[scanRenderableWorldAabbs] 的行）。 */
+    internal class ScannedAabb(val entity: Int, val wMin: FloatArray, val wMax: FloatArray)
+
     private val groups = mutableListOf<OccluderGroup>()
     private var worldAabbsDirty = true
 
@@ -210,24 +213,10 @@ internal class SceneOcclusionController(private val engine: Engine) {
         var max = FloatArray(3) { Float.NEGATIVE_INFINITY }
         val world = FloatArray(16)
         for (entity in g.entities) {
-            val inst = tm.getInstance(entity)
-            if (inst == 0) continue
-            val rmi = rm.getInstance(entity)
-            if (rmi == 0) continue
-            // ⚠filament RenderableManager 的 @EntityInstance 参数收的是
-            // getInstance(entity) 的 instance，不是 entity 本体（弹簧骨骼
-            // getParent 同类坑）：传错 = 调用静默落空，墙永远隐藏不掉。
-            val box = rm.getAxisAlignedBoundingBox(rmi, Box())
-            val center = box.center
-            val half = box.halfExtent
-            // filament Box 只暴露 center/halfExtent——还原 min/max 角
-            val localMin = floatArrayOf(center[0] - half[0], center[1] - half[1], center[2] - half[2])
-            val localMax = floatArrayOf(center[0] + half[0], center[1] + half[1], center[2] + half[2])
-            tm.getWorldTransform(inst, world)
-            val (wMin, wMax) = OcclusionMath.transformAabb(localMin, localMax, world)
+            val aabb = worldAabbOfEntity(entity, tm, rm, world) ?: continue
             for (axis in 0..2) {
-                if (wMin[axis] < min[axis]) min[axis] = wMin[axis]
-                if (wMax[axis] > max[axis]) max[axis] = wMax[axis]
+                if (aabb.first[axis] < min[axis]) min[axis] = aabb.first[axis]
+                if (aabb.second[axis] > max[axis]) max[axis] = aabb.second[axis]
             }
             valid = true
         }
@@ -237,6 +226,55 @@ internal class SceneOcclusionController(private val engine: Engine) {
         }
         g.aabbValid = valid
         return valid
+    }
+
+    /**
+     * Per-entity world AABB = mesh-local box × accumulated world transform.
+     * Shared by [computeGroupAabb]（剖切候选）与 [scanRenderableWorldAabbs]
+     * （T4 autogen colliders_scan 的数据源，§4.2 路线 B）——同一台 AABB 机器。
+     */
+    private fun worldAabbOfEntity(
+        entity: Int,
+        tm: com.google.android.filament.TransformManager,
+        rm: com.google.android.filament.RenderableManager,
+        world: FloatArray,
+    ): Pair<FloatArray, FloatArray>? {
+        val inst = tm.getInstance(entity)
+        if (inst == 0) return null
+        val rmi = rm.getInstance(entity)
+        if (rmi == 0) return null
+        // ⚠filament RenderableManager 的 @EntityInstance 参数收的是
+        // getInstance(entity) 的 instance，不是 entity 本体（弹簧骨骼
+        // getParent 同类坑）：传错 = 调用静默落空，墙永远隐藏不掉。
+        val box = rm.getAxisAlignedBoundingBox(rmi, Box())
+        val center = box.center
+        val half = box.halfExtent
+        // filament Box 只暴露 center/halfExtent——还原 min/max 角
+        val localMin = floatArrayOf(center[0] - half[0], center[1] - half[1], center[2] - half[2])
+        val localMax = floatArrayOf(center[0] + half[0], center[1] + half[1], center[2] + half[2])
+        tm.getWorldTransform(inst, world)
+        return OcclusionMath.transformAabb(localMin, localMax, world)
+    }
+
+    /**
+     * 全场景渲染实体世界 AABB 扫描（T4 autogen colliders_scan，§4.2 路线 B）：
+     * 逐实体走 [worldAabbOfEntity] 的 AABB 机器，产出候选棱柱的原料。
+     *
+     * 坑 2：场景 asset.getName 恒 null（gltfio 的 AssetLoader 未挂 NameManager）
+     * ——本扫描只带 entity id，人类可读名靠 colliders.json 人工修（对照
+     * Blender 侧节点表）；候选 → 棱柱化与启发式过滤在 SoulLinkRenderer +
+     * SceneCollisionMath（房间级大板剔除/微体积忽略，§4.1 豁免规则）。
+     */
+    fun scanRenderableWorldAabbs(asset: com.google.android.filament.gltfio.FilamentAsset): List<ScannedAabb> {
+        val tm = engine.transformManager
+        val rm = engine.renderableManager
+        val out = mutableListOf<ScannedAabb>()
+        val world = FloatArray(16)
+        for (entity in asset.entities) {
+            val (wMin, wMax) = worldAabbOfEntity(entity, tm, rm, world) ?: continue
+            out.add(ScannedAabb(entity, wMin.copyOf(), wMax.copyOf()))
+        }
+        return out
     }
 
     private fun hide(g: OccluderGroup, rm: com.google.android.filament.RenderableManager) {

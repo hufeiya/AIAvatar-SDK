@@ -152,6 +152,10 @@ internal class InteractionCoordinator(
         // 4. 接触定姿（corelib：转身→过渡剪辑→hips 吸附接触面→循环剪辑）
         if (anchor.isContactPose) {
             val kind = if (anchor.kind == "lie") ContactKind.LIE else ContactKind.SIT
+            // 下床落点（§9.1）：齐 [x,y,z] 三轴才透传（look 消费端同款 size
+            // 门槛），缺字段/残缺 → 三轴全 null → 定姿层按「无 dismount」
+            // 回落 standMatrix（向后兼容硬要求）。
+            val dismount = anchor.dismount?.takeIf { it.size >= 3 }
             val result = controller.applyContactPose(
                 ContactPoseRequest(
                     kind = kind,
@@ -163,6 +167,9 @@ internal class InteractionCoordinator(
                     sitLoopClipAssetPath = anchor.sitLoopClip,
                     standUpClipAssetPath = anchor.standUpClip,
                     hipsLiftMeters = anchor.hipsLift ?: 0.09f,
+                    dismountX = dismount?.get(0),
+                    dismountY = dismount?.get(1),
+                    dismountZ = dismount?.get(2),
                 ),
             )
             if (result != ContactPoseResult.STARTED) {

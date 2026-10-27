@@ -40,6 +40,11 @@ enum class ContactKind {
  *   while the root returns to the captured stand matrix on [AvatarController.clearContactPose].
  * @param hipsLiftMeters Vertical offset from the contact surface to the hips
  *   bone center (buttock/back thickness); small positive value.
+ * @param dismountX/dismountY/dismountZ Optional stand-up landing point (bed
+ *   edge floor, SDK world meters; collision-feasibility §9.1 下床落点) the
+ *   exit should land the body at — standing up mid-bed must not drop the body
+ *   back onto the mattress. All three null = exit to the captured stand
+ *   matrix exactly as before (anchors without the field are unaffected).
  */
 data class ContactPoseRequest(
     val kind: ContactKind,
@@ -51,6 +56,16 @@ data class ContactPoseRequest(
     val sitLoopClipAssetPath: String? = null,
     val standUpClipAssetPath: String? = null,
     val hipsLiftMeters: Float = 0.09f,
+    /**
+     * Stand-up landing point X (with [dismountY]/[dismountZ], SDK world
+     * meters; §9.1 下床落点). All three null = the pose exit returns to the
+     * captured stand matrix, unchanged.
+     */
+    val dismountX: Float? = null,
+    /** Stand-up landing point, see [dismountX]; null = stand matrix fallback. */
+    val dismountY: Float? = null,
+    /** Stand-up landing point, see [dismountX]; null = stand matrix fallback. */
+    val dismountZ: Float? = null,
 )
 
 /** Result of [AvatarController.applyContactPose]. */

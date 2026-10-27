@@ -231,10 +231,11 @@ class AvatarHandle internal constructor(
         runtime.startWalk(targetX, targetZ, speed)
 
     /**
-     * 原地转向世界点（P3 对谈位互相对着）：只转不挪、无步态要求；转到位
-     * 照常发 [walkFinished]（arrived=true）。走动中/mimic 中返回 false。
+     * 原地转向世界点（P3 对谈位互对着；[AvatarActor.turnTo] 舞台路径实现）：
+     * 只转不挪、无步态要求；转到位照常发 [walkFinished]（arrived=true）。
+     * 走动中/mimic 中返回 false。
      */
-    fun turnTo(x: Float, z: Float): Boolean = runtime.turnTo(x, z)
+    override fun turnTo(x: Float, z: Float): Boolean = runtime.turnTo(x, z)
 
     fun startStrafe(left: Boolean, meters: Float, speed: Float = 1.0f): WalkStartResult =
         runtime.startStrafe(left, meters, speed)
@@ -243,6 +244,14 @@ class AvatarHandle internal constructor(
 
     override fun getWalkState(): WalkSnapshot? =
         if (runtime.asset != null) runtime.walkSnapshot() else null
+
+    /**
+     * 纯数据碰撞场快照（P1.5 多人走位寻路缝，照 [getWalkState] 同款一站）：
+     * 本演员所在场景的 collider 清单 + bounds 投影成公开 [CollisionField]，
+     * 编排层（LocomotionDriver 栅格寻路）据此绕行。未挂 colliders sidecar =
+     * null（寻路无场地，调用方回落两点直线走）。主线程读。
+     */
+    fun getCollisionField(): com.neethu.corelib.CollisionField? = runtime.collisionFieldSnapshot()
 
     // ── 配饰（docs/accessory-feasibility.md P0 最小闭环）─────────────────
 

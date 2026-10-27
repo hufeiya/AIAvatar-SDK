@@ -550,7 +550,20 @@ class AvatarSession(
                     if (finished.arrived) {
                         emit(AvatarEvent.WalkArrived(finished.x, finished.z))
                     } else {
-                        emit(AvatarEvent.WalkInterrupted(finished.x, finished.z))
+                        // 碰撞挡路归因（collision-feasibility §4.3 步骤 3，坑 8）：
+                        // blockerId 非 null = 渲染层 blocked 检测强制停步，事件带
+                        // BLOCKED 让 UI（「被家具挡住」）与主动停步（「走动已停止」）
+                        // 分流；其余停步保持无归因。
+                        emit(
+                            AvatarEvent.WalkInterrupted(
+                                finished.x,
+                                finished.z,
+                                reason = finished.blockerId?.let {
+                                    AvatarEvent.WalkInterruptReason.BLOCKED
+                                },
+                                blockerId = finished.blockerId,
+                            ),
+                        )
                     }
                 }
             }

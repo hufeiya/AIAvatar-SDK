@@ -209,6 +209,13 @@ interface PromptTexts {
     /** 停步成功的确认文案。 */
     val toolStopMovingDone: String
 
+    /**
+     * 走动被场景碰撞体挡住的中断归因文案（collision-feasibility.md §4.3 步骤
+     * 3/§6）：blocked 经 WalkInterrupted(BLOCKED) 走既有事件流，LLM 通道的
+     * 消费方按会话语言取用（app 面板灰字另有 Strings.transcriptWalkBlocked）。
+     */
+    val walkBlockedNotice: String
+
     // ── 智能体工具（场景交互：家具就位，dream_bedroom 交互点）──────────
     val toolInteractWithDescription: String
     val toolInteractWithHint: String
@@ -675,6 +682,9 @@ object PromptTextsZh : PromptTexts {
 
     override val toolStopMovingDone: String =
         "已经停下脚步。请自然地继续对话。"
+
+    override val walkBlockedNotice: String =
+        "被家具挡住,已停在附近。"
 
     // ── 场景交互：家具就位 ──
     override val toolInteractWithDescription: String =
@@ -1229,6 +1239,9 @@ object PromptTextsEn : PromptTexts {
 
     override val toolStopMovingDone: String =
         "Stopped. Continue the conversation naturally."
+
+    override val walkBlockedNotice: String =
+        "Blocked by furniture, stopped nearby."
 
     // ── Scene interaction: furniture poses ──
     override val toolInteractWithDescription: String =

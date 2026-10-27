@@ -1,6 +1,6 @@
 ---
 name: add-scene
-description: 把 assets/ 下新建的 Blender 场景资产包(如 dream_bedroom_3,含 glb/meta/cutaway/anchors/interactions 五件套)一键接入 demo 应用:格式校验+GLB 节点名对拍+拷贝到 app/src/main/assets/scene+meta 补 spawn+重投影交互点表+旧场景回归守卫,全程零 Kotlin 改动。当用户说「加场景」「接入新场景」「新场景包」「把 xxx 接入 app」「dream_bedroom_N 接入」时使用;已接入场景的体检用 --check-only。
+description: 把 assets/ 下新建的 Blender 场景资产包(如 dream_bedroom_3,含 glb/meta/cutaway/anchors/interactions 五件套+可选 colliders 第六件)一键接入 demo 应用:格式校验+GLB 节点名对拍+拷贝到 app/src/main/assets/scene+meta 补 spawn+重投影交互点表+旧场景回归守卫,全程零 Kotlin 改动。当用户说「加场景」「接入新场景」「新场景包」「把 xxx 接入 app」「dream_bedroom_N 接入」时使用;已接入场景的体检用 --check-only。
 ---
 
 # add-scene:场景资产包 → app 一键接入
@@ -27,6 +27,7 @@ python3 .agents/skills/add-scene/scripts/integrate_scene.py <场景名> [--check
 | `<场景名>.cutaway.json` | `groups[].node + renderableNodes`(防遮挡剖切组) |
 | `<场景名>.anchors.json` | `anchors[].name/x/z/links`(MoveAnchor 导航图) |
 | `interactions.json` | authoring 文档,GLB 坐标(坐标换算脚本做) |
+| `<场景名>.colliders.json` | **可选第六件**(防穿模,§4.1 竖直棱柱):`floorY`(必填,SDK 世界系地板高)+`colliders[]`(id/kind/x/y/z/hx/hz/h/yawDeg);缺件只提示不拦(碰撞禁用=历史行为),标定可后补 |
 
 ## 流程
 
@@ -44,6 +45,12 @@ python3 .agents/skills/add-scene/scripts/integrate_scene.py <场景名> [--check
    重投影没有改动其他场景的 interactions.json。
 4. **真机验证**(脚本结束打印六步清单:场景面板出现/开局面向相机/走位/
    坐下起身/剖切/帧率)。
+5. **防穿模标定**(缺第六件时后补):真机 `ai_cmd colliders_scan` 导出候选
+   (全场景 AABB→启发式过滤,id 是 entity id)→ 人工修成 §4.1 格式
+   (`docs/collision-feasibility.md`:floorY 必填、id 改人类可读名、地毯类删掉)
+   → 放回 `app/src/main/assets/scene/<场景名>.colliders.json` 重打包。
+   `validate_dream_bedroom_3.py` 一族会在第六件存在时校验 schema/floorY/
+   行走点净空(路线 A 导出的一致性守卫)。
 
 ## 行为约定(固化自两次接入的教训)
 

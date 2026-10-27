@@ -7,6 +7,7 @@ import com.neethu.aiavatar_sdk.ui.GuideVariant
 import com.neethu.corelib.AvatarController
 import com.neethu.corelib.CameraShot
 import com.neethu.corelib.RenderMode
+import com.neethu.corelib.SceneColliderCandidate
 import com.neethu.corelib.ScenePlacement
 import com.neethu.corelib.WalkStartResult
 import com.neethu.orchestrator.locomotion.LocomotionDriver
@@ -14,6 +15,11 @@ import com.neethu.orchestrator.session.AvatarSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
@@ -261,6 +267,9 @@ internal suspend fun executeAiCommand(
             "pose_state" -> poseStateCommand(controller, chat)
             "pose_clear" -> poseClearCommand(chat)
             "occlusion" -> occlusionCommand(controller, command.arg)
+            "colliders" -> collidersCommand(controller, command.arg)
+            "colliders_scan" -> collidersScanCommand(context, controller, uiState)
+            "colliders_debug" -> collidersDebugCommand(controller, command)
             "walk_transit" -> walkTransitCommand(controller, command.arg)
             "scene_offset" -> scenePlacementCommand(controller, uiState, command, rotate = false)
             "scene_rot" -> scenePlacementCommand(controller, uiState, command, rotate = true)
@@ -891,6 +900,27 @@ private fun walkToCommand(
     if (!controller.isWalkGaitConfigured()) {
         ensureWalkGaits(controller)
     }
+    // 坐标走动优先走 driver（期 P1《楼梯+寻路》坐标通道）：刷新碰撞场快照 →
+    // 栅格 A*+视线拉直 → pendingLegs 逐段（回显 via waypoints）。无 session
+    // （AI 屏未接线）回退既有 controller.startWalk 直线：bounds clamp + P0
+    // 碰撞层兜底，行为不变。
+    val driver = chat?.session?.invoke()?.locomotionDriver
+    if (driver != null) {
+        driver.collisionField = controller.getCollisionField()
+        val outcome = driver.walkToCoords(tx, tz, speed)
+        return when (outcome) {
+            LocomotionDriver.Outcome.STARTED -> buildString {
+                append(String.format(Locale.US, "walking to (%.2f, %.2f)", tx, tz))
+                val legs = driver.pendingLegsSnapshot()
+                if (legs.isNotEmpty()) append(" via waypoints: ${legs.joinToString(" → ")}")
+                else append(" (direct line)")
+                append("; pair with `camera_shot follow` for a tracking camera")
+            }
+            LocomotionDriver.Outcome.ALREADY_WALKING ->
+                "already walking — new move cue ignored (debounce)"
+            else -> "walk rejected: $outcome"
+        }
+    }
     val placement = controller.getScenePlacement()
     val result = if (speed != null) controller.startWalk(tx, tz, speed) else controller.startWalk(tx, tz)
     return when (result) {
@@ -1084,6 +1114,128 @@ private fun occlusionCommand(controller: AvatarController, arg: String?): String
         (controller.getOcclusionDebugInfo() ?: "no scene")
 }
 
+// ── 防穿模碰撞调试族（docs/collision-feasibility.md §6,T4）────────────────
+
+/**
+ * ai_cmd colliders on|off|state：碰撞层主开关（关=双写入点推离退化为恒等）
+ * + 当前挂载棱柱清单（id/kind/足迹/floorY/stepHeight,标定核对用）。
+ */
+private fun collidersCommand(controller: AvatarController, arg: String?): String {
+    when (arg?.lowercase()) {
+        null, "state", "status" -> {}
+        "on", "true", "1" -> controller.setSceneCollisionEnabled(true)
+        "off", "false", "0" -> controller.setSceneCollisionEnabled(false)
+        else -> throw IllegalArgumentException("colliders expects on|off|state")
+    }
+    return "colliders ${if (controller.isSceneCollisionEnabled()) "on" else "off"} — " +
+        (controller.getSceneCollisionDebugInfo()
+            ?: "no colliders attached (assets/scene/<场景>.colliders.json 缺失/floorY 缺失 = 碰撞禁用)")
+}
+
+/**
+ * ai_cmd colliders_scan：autogen 碰撞体候选导出（§4.2 路线 B）——全场景渲染
+ * 实体世界 AABB → 竖直棱柱化 → 启发式过滤（房间级大板/微体积剔除），落盘
+ * JSON 供人工修成 §4.1 格式。id 是 entity id（坑 2:asset.getName 恒 null）,
+ * 人类可读名对照场景节点表人工改;地板/天花板/大背景板已被过滤,地毯类低矮
+ * 面要人工删（运行时 stepHeight 域天然不挡,但候选里仍会出现）。
+ */
+private suspend fun collidersScanCommand(
+    context: Context,
+    controller: AvatarController,
+    uiState: DemoUiState,
+): String {
+    val scene = uiState.selectedScene
+        ?: throw IllegalStateException("no scene loaded — run load_scene first (scan walks the scene's renderables)")
+    val candidates = controller.scanSceneColliderCandidates()
+    if (candidates.isEmpty()) {
+        throw IllegalStateException(
+            "scan produced 0 candidates — every renderable was filtered (slab/backdrop/tiny) or the scene has none",
+        )
+    }
+    val json = buildColliderCandidatesJson(
+        scene = scene,
+        floorYHint = controller.getSceneCollisionFloorY(),
+        candidates = candidates,
+    )
+    val dir = File(context.getExternalFilesDir(null), "ai_debug").apply { mkdirs() }
+    val file = File(dir, "colliders_scan_${scene.substringBeforeLast('.')}_${System.currentTimeMillis()}.json")
+    withContext(Dispatchers.IO) {
+        FileOutputStream(file).use { it.write(json.toByteArray(Charsets.UTF_8)) }
+    }
+    return buildString {
+        append("${candidates.size} candidates → ${file.absolutePath}")
+        append("\npull with: adb pull ${file.absolutePath}")
+        append("\n人工修成 §4.1 格式后存 assets/scene/<场景>.colliders.json（floorY 必填,坑 6;" +
+            "id 是 entity id,对照场景节点改人类可读名）— docs/collision-feasibility.md §4.2")
+    }
+}
+
+/**
+ * ai_cmd colliders_debug：命中查询调试（§6）——点 XZ 圆会撞上哪些棱柱与穿透
+ * 深度。ai_x/ai_z = 世界坐标探针（缺省 = 角色脚下）。
+ *
+ * 坑 5 的观测口:手柄 lookahead 目标点 clamp 进 bounds 后仍可能落在床里——
+ * 引擎朝不可达点持续推进,靠 blocked 停步兜底（WalkInterrupted BLOCKED）。
+ * 用本命令探 target 点的命中集合可提前发现「目标在碰撞体内」;贴墙手感
+ * （死区/制动）真机 A/B 时对照 hits 深度调参。
+ */
+private fun collidersDebugCommand(controller: AvatarController, command: AiDebugCommand): String {
+    val walk = controller.getWalkState()
+    val px = command.x ?: walk?.x
+    val pz = command.z ?: walk?.z
+    val label = if (px != null && pz != null) "(%.2f, %.2f)".format(Locale.US, px, pz)
+    else "avatar position"
+    val hits = controller.getSceneCollisionHitsAt(command.x, command.z)
+        ?: throw IllegalStateException(
+            "colliders_debug unavailable — no model or no colliders sidecar attached " +
+                "(ai_cmd colliders 先看挂载状态)",
+        )
+    if (hits.isEmpty()) return "no hits at $label (radius 0.20m, body band [feet+step, feet+1.5m])"
+    return "hits at $label: " + hits.joinToString(", ") {
+        String.format(Locale.US, "%s(d=%.2fm)", it.colliderId, it.depthM)
+    }
+}
+
+/**
+ * colliders_scan 导出 JSON 的纯构造（JVM 可对拍）:候选棱柱逐条 + 场景名 +
+ * floorY 提示（坑 6:floorY 要人工显式标定,这里只是省一步查表的提示）。
+ */
+internal fun buildColliderCandidatesJson(
+    scene: String?,
+    floorYHint: Float?,
+    candidates: List<SceneColliderCandidate>,
+    scannedAtEpochMs: Long = System.currentTimeMillis(),
+): String {
+    val root = buildJsonObject {
+        put(
+            "note",
+            "colliders_scan autogen 候选(§4.2 路线 B)——人工修成 §4.1 格式后存 " +
+                "assets/scene/<场景>.colliders.json。id 是 entity id(坑 2:asset.getName 恒 null)," +
+                "对照场景节点表改人类可读名;地毯/装饰类人工删(运行时 stepHeight 域天然不挡但候选会列出)。",
+        )
+        scene?.let { put("scene", it) }
+        put("scannedAtEpochMs", scannedAtEpochMs)
+        floorYHint?.let { put("floorYHint", it) }
+        put("candidates", buildJsonArray {
+            for (c in candidates) {
+                add(buildJsonObject {
+                    put("id", c.id)
+                    put("kind", c.kind.name.lowercase())
+                    put("x", c.x)
+                    put("y", c.y)
+                    put("z", c.z)
+                    put("hx", c.hx)
+                    put("hz", c.hz)
+                    put("h", c.h)
+                    put("yawDeg", c.yawDeg)
+                    put("sourceEntity", c.sourceEntity)
+                })
+            }
+        })
+    }
+    return Json.encodeToString(JsonObject.serializer(), root)
+}
+
 /**
  * ai_cmd walk_transit：起步/停步过渡剪辑配置（P1 档 1 真机 A/B 入口）。
  * `walk_transit start <assets路径>` / `walk_transit stop <assets路径>` /
@@ -1131,8 +1283,8 @@ private fun walkStateCommand(controller: AvatarController): String {
     val placement = controller.getScenePlacement()
     return String.format(
         Locale.US,
-        "walk: phase=%s pos=(%.2f, %.2f) heading=%.0f° target=(%.2f, %.2f) speed=%.2f m/s | gait: %s | fade=%.2fs overlay=%s extract=%s | placement: %s",
-        s.phase, s.x, s.z, s.headingDeg, s.targetX, s.targetZ, s.speed,
+        "walk: phase=%s pos=(%.2f, %.2f, %.2f) heading=%.0f° target=(%.2f, %.2f) speed=%.2f m/s | gait: %s | fade=%.2fs overlay=%s extract=%s | placement: %s",
+        s.phase, s.x, s.y, s.z, s.headingDeg, s.targetX, s.targetZ, s.speed,
         gait,
         controller.getWalkFadeSeconds(),
         controller.isGestureOverlayEnabled(),

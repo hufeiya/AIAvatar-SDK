@@ -1,0 +1,19 @@
+{
+  "_note": "由 tools/scene/build_step_test.py 生成;placement 恒等(GLB 顶点即世界坐标),bounds=舞台三面墙+相机侧开放缘。",
+  "offsetX": 0,
+  "offsetY": 0,
+  "offsetZ": 0,
+  "yawDeg": 0,
+  "bounds": {
+    "minX": -3.0,
+    "maxX": 3.0,
+    "minZ": -4.0,
+    "maxZ": 2.5
+  },
+  "spawn": {
+    "x": 0.0,
+    "y": 0.0,
+    "z": -2.2,
+    "yawDeg": 0.0
+  }
+}
