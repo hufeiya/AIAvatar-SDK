@@ -1,0 +1,48 @@
+{
+  "status": "PASS",
+  "asset": "talkshow.glb",
+  "sha256": "a84a63b317db9fdf609f817035e81df33bba99081d0bb4ceed3d99b37e4b0ee8",
+  "byteLength": 1218860,
+  "counts": {
+    "sceneNodes": 34,
+    "meshes": 14,
+    "primitives": 29,
+    "triangles": 28848,
+    "materials": 10,
+    "interactionAnchors": 3,
+    "navigableAnchors": 3,
+    "edges": 2
+  },
+  "toleranceMeters": 2e-05,
+  "agentRadiusMeters": 0.22,
+  "checks": {
+    "uniqueNodeNames": 1,
+    "sdkPlacement": 4,
+    "nodeExists": 10,
+    "worldPosition": 7,
+    "sdkWorldPosition": 7,
+    "declaredForward": 7,
+    "nodeForward": 7,
+    "objectBounds": 8,
+    "facingDirection": 3,
+    "facingDistance": 3,
+    "anchorExtras": 9,
+    "anchorIDs": 1,
+    "walkingSidecar": 5,
+    "walkingBounds": 3,
+    "walkingLinks": 9,
+    "graphConnectivity": 2,
+    "navigationBounds": 24,
+    "edgeClearance": 1,
+    "cutawaySidecar": 2,
+    "cutawayNodes": 2,
+    "cutawayRenderables": 1,
+    "cutawayDisjoint": 2
+  },
+  "navigationCollisions": [],
+  "errors": [],
+  "limitations": [
+    "Static graph paths are checked only against declared obstacle meshes; arbitrary movement and dynamic collision are not simulated.",
+    "No Android/Filament device rendering or avatar-specific pose fitting was performed."
+  ]
+}

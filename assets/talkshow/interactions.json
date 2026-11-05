@@ -1,0 +1,392 @@
+{
+  "schemaVersion": 1,
+  "title": "Two Voices / 双人脱口秀舞台",
+  "units": "meters",
+  "coordinateSystem": {
+    "handedness": "right",
+    "up": "+Y",
+    "defaultAvatarForward": "+Z",
+    "yaw": "degrees about +Y, positive turns +Z toward +X",
+    "blenderToGltf": "[x,y,z] -> [x,z,-y]",
+    "floorGltfY": 0
+  },
+  "sdkPlacement": {
+    "offsetX": 0,
+    "offsetY": -1,
+    "offsetZ": -4,
+    "yawDeg": 0,
+    "formula": "sdkWorld = gltfPosition + [0,-1,-4]"
+  },
+  "poseContract": {
+    "feet": "Foot sole contact, not avatar root; align to the actual avatar and pose."
+  },
+  "objects": [
+    {
+      "node": "FURN_TABLE_LEFT",
+      "label": "左侧桌子",
+      "gltfOrigin": [
+        -1.45,
+        0.0,
+        0.35
+      ],
+      "sdkWorldOrigin": [
+        -1.45,
+        -1.0,
+        -3.65
+      ],
+      "yawDeg": 0,
+      "forward": [
+        0,
+        0,
+        1
+      ],
+      "gltfBounds": {
+        "min": [
+          -2.15,
+          0.0,
+          0.05
+        ],
+        "max": [
+          -0.75,
+          1.02,
+          0.65
+        ]
+      }
+    },
+    {
+      "node": "FURN_TABLE_RIGHT",
+      "label": "右侧桌子",
+      "gltfOrigin": [
+        1.45,
+        0.0,
+        0.35
+      ],
+      "sdkWorldOrigin": [
+        1.45,
+        -1.0,
+        -3.65
+      ],
+      "yawDeg": 0,
+      "forward": [
+        0,
+        0,
+        1
+      ],
+      "gltfBounds": {
+        "min": [
+          0.75,
+          0.0,
+          0.05
+        ],
+        "max": [
+          2.15,
+          1.02,
+          0.65
+        ]
+      }
+    },
+    {
+      "node": "PROP_MIC_LEFT",
+      "label": "左侧麦克风",
+      "gltfOrigin": [
+        -1.07,
+        1.027,
+        0.35
+      ],
+      "sdkWorldOrigin": [
+        -1.07,
+        0.027,
+        -3.65
+      ],
+      "yawDeg": 0,
+      "forward": [
+        0,
+        0,
+        1
+      ],
+      "gltfBounds": {
+        "min": [
+          -1.17,
+          1.018,
+          0.047478
+        ],
+        "max": [
+          -0.97,
+          1.405044,
+          0.45
+        ]
+      }
+    },
+    {
+      "node": "PROP_MIC_RIGHT",
+      "label": "右侧麦克风",
+      "gltfOrigin": [
+        1.83,
+        1.027,
+        0.35
+      ],
+      "sdkWorldOrigin": [
+        1.83,
+        0.027,
+        -3.65
+      ],
+      "yawDeg": 0,
+      "forward": [
+        0,
+        0,
+        1
+      ],
+      "gltfBounds": {
+        "min": [
+          1.73,
+          1.018,
+          0.047478
+        ],
+        "max": [
+          1.93,
+          1.405044,
+          0.45
+        ]
+      }
+    }
+  ],
+  "anchors": [
+    {
+      "id": "SPAWN",
+      "node": "ANCHOR_SPAWN",
+      "label": "中央站立点",
+      "kind": "stand",
+      "contact": "feet",
+      "gltfPosition": [
+        0,
+        0,
+        -0.9
+      ],
+      "sdkWorldPosition": [
+        0,
+        -1,
+        -4.9
+      ],
+      "yawDeg": 0,
+      "forward": [
+        0,
+        0,
+        1
+      ],
+      "navigable": true,
+      "facingNode": "FACING_SPAWN"
+    },
+    {
+      "id": "LEFT_PERFORMER",
+      "node": "ANCHOR_LEFT_PERFORMER",
+      "label": "左侧表演位",
+      "kind": "stand",
+      "contact": "feet",
+      "gltfPosition": [
+        -1.45,
+        0,
+        -0.45
+      ],
+      "sdkWorldPosition": [
+        -1.45,
+        -1,
+        -4.45
+      ],
+      "yawDeg": 0,
+      "forward": [
+        0,
+        0,
+        1
+      ],
+      "navigable": true,
+      "facingNode": "FACING_LEFT_PERFORMER"
+    },
+    {
+      "id": "RIGHT_PERFORMER",
+      "node": "ANCHOR_RIGHT_PERFORMER",
+      "label": "右侧表演位",
+      "kind": "stand",
+      "contact": "feet",
+      "gltfPosition": [
+        1.45,
+        0,
+        -0.45
+      ],
+      "sdkWorldPosition": [
+        1.45,
+        -1,
+        -4.45
+      ],
+      "yawDeg": 0,
+      "forward": [
+        0,
+        0,
+        1
+      ],
+      "navigable": true,
+      "facingNode": "FACING_RIGHT_PERFORMER"
+    }
+  ],
+  "navigation": {
+    "agentRadius": 0.22,
+    "edges": [
+      [
+        "SPAWN",
+        "LEFT_PERFORMER"
+      ],
+      [
+        "SPAWN",
+        "RIGHT_PERFORMER"
+      ]
+    ],
+    "obstacles": [
+      {
+        "node": "TABLE_LEFT_LEG_0",
+        "gltfBounds": {
+          "min": [
+            -2.0775,
+            0.0,
+            0.0825
+          ],
+          "max": [
+            -2.0425,
+            0.956,
+            0.1175
+          ]
+        }
+      },
+      {
+        "node": "TABLE_LEFT_LEG_1",
+        "gltfBounds": {
+          "min": [
+            -2.0775,
+            0.0,
+            0.5825
+          ],
+          "max": [
+            -2.0425,
+            0.956,
+            0.6175
+          ]
+        }
+      },
+      {
+        "node": "TABLE_LEFT_LEG_2",
+        "gltfBounds": {
+          "min": [
+            -0.8575,
+            0.0,
+            0.0825
+          ],
+          "max": [
+            -0.8225,
+            0.956,
+            0.1175
+          ]
+        }
+      },
+      {
+        "node": "TABLE_LEFT_LEG_3",
+        "gltfBounds": {
+          "min": [
+            -0.8575,
+            0.0,
+            0.5825
+          ],
+          "max": [
+            -0.8225,
+            0.956,
+            0.6175
+          ]
+        }
+      },
+      {
+        "node": "TABLE_RIGHT_LEG_0",
+        "gltfBounds": {
+          "min": [
+            0.8225,
+            0.0,
+            0.0825
+          ],
+          "max": [
+            0.8575,
+            0.956,
+            0.1175
+          ]
+        }
+      },
+      {
+        "node": "TABLE_RIGHT_LEG_1",
+        "gltfBounds": {
+          "min": [
+            0.8225,
+            0.0,
+            0.5825
+          ],
+          "max": [
+            0.8575,
+            0.956,
+            0.6175
+          ]
+        }
+      },
+      {
+        "node": "TABLE_RIGHT_LEG_2",
+        "gltfBounds": {
+          "min": [
+            2.0425,
+            0.0,
+            0.0825
+          ],
+          "max": [
+            2.0775,
+            0.956,
+            0.1175
+          ]
+        }
+      },
+      {
+        "node": "TABLE_RIGHT_LEG_3",
+        "gltfBounds": {
+          "min": [
+            2.0425,
+            0.0,
+            0.5825
+          ],
+          "max": [
+            2.0775,
+            0.956,
+            0.6175
+          ]
+        }
+      }
+    ],
+    "limitations": "Static graph only; no runtime collision or dynamic avoidance."
+  },
+  "rendering": {
+    "cutawayGroups": [
+      {
+        "node": "WALL_NORTH",
+        "label": "舞台后景",
+        "role": "wall",
+        "renderableNodes": [
+          "WALL_NORTH_GEOMETRY"
+        ],
+        "planePointGltf": [
+          0,
+          0,
+          -2.2
+        ],
+        "outwardNormalGltf": [
+          0,
+          0,
+          -1
+        ]
+      }
+    ],
+    "alwaysVisibleNodes": [
+      "FLOOR"
+    ],
+    "previewOnly": "Preview lights and camera are not exported."
+  }
+}

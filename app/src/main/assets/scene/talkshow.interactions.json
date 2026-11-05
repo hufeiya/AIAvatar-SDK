@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "scene": "talkshow.glb",
+  "title": "Two Voices / 双人脱口秀舞台",
+  "anchorCount": 3,
+  "anchors": [
+    {
+      "id": "spawn",
+      "label": "中央站立点",
+      "labelEn": "spawn",
+      "kind": "stand",
+      "x": 0.0,
+      "y": -1.0,
+      "z": -4.9,
+      "yawDeg": 0
+    },
+    {
+      "id": "left_performer",
+      "label": "左侧表演位",
+      "labelEn": "left performer",
+      "kind": "stand",
+      "x": -1.45,
+      "y": -1.0,
+      "z": -4.45,
+      "yawDeg": 0
+    },
+    {
+      "id": "right_performer",
+      "label": "右侧表演位",
+      "labelEn": "right performer",
+      "kind": "stand",
+      "x": 1.45,
+      "y": -1.0,
+      "z": -4.45,
+      "yawDeg": 0
+    }
+  ]
+}

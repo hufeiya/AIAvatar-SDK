@@ -1,0 +1,6 @@
+Talkshow validation: PASS
+GLB SHA-256: a84a63b317db9fdf609f817035e81df33bba99081d0bb4ceed3d99b37e4b0ee8
+Counts: {"sceneNodes": 34, "meshes": 14, "primitives": 29, "triangles": 28848, "materials": 10, "interactionAnchors": 3, "navigableAnchors": 3, "edges": 2}
+Coordinate tolerance: 2e-05 m; navigation radius: 0.22 m
+LIMITATION: Static graph paths are checked only against declared obstacle meshes; arbitrary movement and dynamic collision are not simulated.
+LIMITATION: No Android/Filament device rendering or avatar-specific pose fitting was performed.

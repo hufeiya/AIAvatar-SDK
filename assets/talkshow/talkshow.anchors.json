@@ -1,0 +1,35 @@
+{
+  "anchors": [
+    {
+      "name": "spawn",
+      "x": 0,
+      "z": -4.9,
+      "label": "中央站立点",
+      "labelEn": "spawn",
+      "links": [
+        "left_performer",
+        "right_performer"
+      ]
+    },
+    {
+      "name": "left_performer",
+      "x": -1.45,
+      "z": -4.45,
+      "label": "左侧表演位",
+      "labelEn": "left performer",
+      "links": [
+        "spawn"
+      ]
+    },
+    {
+      "name": "right_performer",
+      "x": 1.45,
+      "z": -4.45,
+      "label": "右侧表演位",
+      "labelEn": "right performer",
+      "links": [
+        "spawn"
+      ]
+    }
+  ]
+}

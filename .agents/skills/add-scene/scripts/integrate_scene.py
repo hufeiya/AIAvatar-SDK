@@ -296,7 +296,7 @@ def main():
     print(r.stdout.strip())
     if r.returncode != 0:
         print(r.stderr)
-        fail("gen_dream_interactions.py 运行失败")
+        print("✗ gen_dream_interactions.py 运行失败")
         sys.exit(1)
 
     # ── 10. 回归守卫：旧场景投影必须字节不变 ────────────────────────
@@ -306,7 +306,8 @@ def main():
     ).stdout.split()
     drifted = [d for d in diff if d.endswith(".interactions.json") and scene not in d]
     if drifted:
-        fail(f"重投影改变了其他场景的 interactions.json（gen 脚本被误改或投影 JSON 曾被手改）: {drifted}")
+        print(f"✗ 重投影改变了其他场景的 interactions.json（gen 脚本被误改或投影 JSON 曾被手改；"
+              f"手改的标定须回写进 gen 脚本 ANCHOR_PATCHES/EXTRA_ANCHORS）: {drifted}")
         sys.exit(1)
 
     # ── 11. 落地后校验：approach ⊆ 导航图 ──────────────────────────
@@ -314,7 +315,7 @@ def main():
     approaches = {a["approach"] for a in doc["anchors"] if a.get("approach")}
     miss = sorted(approaches - nav_names)
     if miss:
-        fail(f"交互表的 approach 点不在导航图内（走位会找不到路由）: {miss}")
+        print(f"✗ 交互表的 approach 点不在导航图内（走位会找不到路由）: {miss}")
         sys.exit(1)
     print(f"✓ {scene}.interactions.json {doc['anchorCount']} 锚点，approach 全在导航图内")
 

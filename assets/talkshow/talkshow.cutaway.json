@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "units": "meters",
+  "coordinateSystem": {
+    "handedness": "right",
+    "up": "+Y",
+    "defaultAvatarForward": "+Z",
+    "blenderToGltf": "[x,y,z] -> [x,z,-y]",
+    "floorGltfY": 0
+  },
+  "sdkPlacement": {
+    "offsetX": 0,
+    "offsetY": -1,
+    "offsetZ": -4,
+    "yawDeg": 0
+  },
+  "groups": [
+    {
+      "node": "WALL_NORTH",
+      "label": "舞台后景",
+      "role": "wall",
+      "renderableNodes": [
+        "WALL_NORTH_GEOMETRY"
+      ],
+      "planePointGltf": [
+        0,
+        0,
+        -2.2
+      ],
+      "outwardNormalGltf": [
+        0,
+        0,
+        -1
+      ]
+    }
+  ],
+  "alwaysVisibleNodes": [
+    "FLOOR"
+  ]
+}

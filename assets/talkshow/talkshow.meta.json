@@ -1,0 +1,18 @@
+{
+  "offsetX": 0,
+  "offsetY": -1,
+  "offsetZ": -4,
+  "yawDeg": 0,
+  "bounds": {
+    "minX": -3.65,
+    "maxX": 3.65,
+    "minZ": -5.85,
+    "maxZ": -2.0
+  },
+  "spawn": {
+    "x": 0,
+    "y": -1,
+    "z": -4.9,
+    "yawDeg": 0
+  }
+}
