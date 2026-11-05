@@ -1837,13 +1837,15 @@ private fun DemoScreen(
             interactionAnchors, loadAutonomySchedule(context), uiState.lang, activityCatalog,
         )
     }
-    // 挂载：会话就绪 + 设置开关（默认开）；子开关变化只同步 flags 不重挂
+    // 挂载：会话就绪 + 设置开关（默认开）；子开关变化只同步 flags 不重挂。
+    // FeatureFlags.AUTONOMY=false（自主走动暂下线，2026-11-05）：整层硬关，
+    // 无视已存储偏好——setMounted(false) 内部停 FSM/卸问候/清气泡。
     LaunchedEffect(
         uiState.aiPrefs.autonomy, uiState.aiPrefs.greetings, uiState.aiPrefs.thoughtBubble,
         session != null,
     ) {
         autonomyRig.setMounted(
-            enabled = uiState.aiPrefs.autonomy && session != null,
+            enabled = uiState.aiPrefs.autonomy && FeatureFlags.AUTONOMY && session != null,
             greeting = uiState.aiPrefs.greetings,
             bubble = uiState.aiPrefs.thoughtBubble,
         )
@@ -3202,7 +3204,8 @@ private fun DemoScreen(
 
         // 思考气泡（docs/autonomy-feasibility.md §6）：头顶云朵逐帧跟随，
         // 状态转移/问候前奏时由 AutonomyRig 触发；开关关 = 整层不进组合
-        if (uiState.aiPrefs.thoughtBubble) {
+        // （自主走动暂下线时随 FeatureFlags.AUTONOMY 一起不进组合）
+        if (uiState.aiPrefs.thoughtBubble && FeatureFlags.AUTONOMY) {
             ThoughtBubbleOverlay(
                 controller = controller,
                 state = autonomyRig.bubble,

@@ -53,6 +53,7 @@ import com.neethu.companion.AiChatController
 import com.neethu.companion.ChatLine
 import com.neethu.companion.ChatRole
 import com.neethu.companion.ChatTranscript
+import com.neethu.companion.FeatureFlags
 import com.neethu.companion.builtinAnimationPaths
 import com.neethu.companion.relationshipStatusLine
 import com.neethu.companion.spokenGreetingText
@@ -283,9 +284,11 @@ internal fun CompanionScreen(
     LaunchedEffect(interactionAnchors, ui.lang) {
         autonomyRig.setVocabulary(interactionAnchors, loadAutonomySchedule(context), ui.lang)
     }
+    // FeatureFlags.AUTONOMY=false（自主走动暂下线，2026-11-05）：整层硬关，
+    // 无视已存储偏好——setMounted(false) 内部停 FSM/卸问候/清气泡。
     LaunchedEffect(ui.aiPrefs.autonomy, ui.aiPrefs.greetings, ui.aiPrefs.thoughtBubble, session != null) {
         autonomyRig.setMounted(
-            enabled = ui.aiPrefs.autonomy && session != null,
+            enabled = ui.aiPrefs.autonomy && FeatureFlags.AUTONOMY && session != null,
             greeting = ui.aiPrefs.greetings,
             bubble = ui.aiPrefs.thoughtBubble,
         )
@@ -644,7 +647,8 @@ internal fun CompanionScreen(
                 controller = controller,
                 config = AvatarConfig(iblPath = "default_env.ktx"),
             )
-            if (ui.aiPrefs.thoughtBubble) {
+            // 思考气泡随自主走动暂下线一起不进组合（FeatureFlags.AUTONOMY）
+            if (ui.aiPrefs.thoughtBubble && FeatureFlags.AUTONOMY) {
                 ThoughtBubbleOverlay(controller = controller, state = autonomyRig.bubble)
             }
             Row(

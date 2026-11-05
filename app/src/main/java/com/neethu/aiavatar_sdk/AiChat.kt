@@ -218,7 +218,10 @@ data class AiChatPrefs(
             voice = voice,
             historySummaryEnabled = historySummary,
             lang = lang,
-            enableLlmCamera = llmCamera,
+            // 实时运镜暂下线（FeatureFlags.CINEMATIC_CAMERA，2026-11-05）：协议块
+            // 不宣传镜头段，session 拒 `<cam:>` 标签，镜头主权归用户。手动视角
+            // （拖动/视角 FAB/ai_cmd camera_shot）不走会话协议，不受影响。
+            enableLlmCamera = llmCamera && FeatureFlags.CINEMATIC_CAMERA,
             enableLlmMove = llmMove,
             contextId = contextId,
             characterId = characterId,

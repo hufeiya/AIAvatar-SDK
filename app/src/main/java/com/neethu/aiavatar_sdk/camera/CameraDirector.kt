@@ -1,6 +1,7 @@
 package com.neethu.aiavatar_sdk.camera
 
 import android.util.Log
+import com.neethu.aiavatar_sdk.FeatureFlags
 import com.neethu.corelib.AvatarController
 import com.neethu.corelib.CameraShot
 import com.neethu.corelib.camera.ShotSupervision
@@ -76,7 +77,9 @@ class CameraDirector(
     init {
         // 相机监督 tick（§5：0.5s 三查 + 2-tick hysteresis）。导演生命周期
         // = 组合作用域；tick 内部自兜底（采样不可用/异常一律跳过不累积）。
-        scope.launch {
+        // FeatureFlags.CINEMATIC_CAMERA=false（实时运镜暂下线）：监督循环不启，
+        // 事件表入口同旗标短路——手动镜头（MANUAL 态）不受影响。
+        if (FeatureFlags.CINEMATIC_CAMERA) scope.launch {
             while (kotlinx.coroutines.currentCoroutineContext().isActive) {
                 delay(SUPERVISION_TICK_MS)
                 runCatching { tickSupervision() }
@@ -159,6 +162,7 @@ class CameraDirector(
      * 升级为面向 CU（见类注「说话特写 = 产品底线」）；特写标签照常尊重。
      */
     fun onLlmCameraTag(shot: CameraShot) {
+        if (!FeatureFlags.CINEMATIC_CAMERA) return // 实时运镜暂下线（session 侧协议块已同旗标关闭，双保险）
         llmTagThisTurn = true
         if (manualLocked()) {
             Log.i(TAG, "llm tag $shot dropped: manual lock active")
@@ -182,6 +186,7 @@ class CameraDirector(
 
     /** WalkStarted：无锁定且 LLM 本回合未发标签 → FOLLOW（Solver 速度档定距）；撤销挂起的 FS 落定确认。 */
     fun onWalkStarted() {
+        if (!FeatureFlags.CINEMATIC_CAMERA) return // 实时运镜暂下线
         pendingSettleJob?.cancel()
         pendingSettleJob = null
         if (manualLocked() || llmTagThisTurn) return
@@ -195,6 +200,7 @@ class CameraDirector(
      * 的新 WalkStarted 即取消）。
      */
     fun onWalkSettled(arrived: Boolean) {
+        if (!FeatureFlags.CINEMATIC_CAMERA) return // 实时运镜暂下线
         if (manualLocked() || autoHoldActive()) return
         if (sessionPhase() == ConversationPhase.SPEAKING) {
             applyAuto(CameraShot.CLOSE_UP, "walk settled while speaking", holdMs = SPEAKING_CU_HOLD_MS)
@@ -219,6 +225,7 @@ class CameraDirector(
      * 类注；manual 锁存仍最优先，minHold 4s 防断句抖动）。
      */
     fun onSentenceStarted() {
+        if (!FeatureFlags.CINEMATIC_CAMERA) return // 实时运镜暂下线
         if (manualLocked() || autoHoldActive()) return
         val distance = distanceToHeadMeters()
         val threshold = cuTierFarThresholdMeters()
@@ -238,6 +245,7 @@ class CameraDirector(
      * - 普通模式：延时 1.5s 回 MS（对齐视频模式既有体验，推广到普通模式）。
      */
     fun onTurnCompleted() {
+        if (!FeatureFlags.CINEMATIC_CAMERA) return // 实时运镜暂下线
         llmTagThisTurn = false
         if (manualLocked()) return
         pendingTurnJob?.cancel()

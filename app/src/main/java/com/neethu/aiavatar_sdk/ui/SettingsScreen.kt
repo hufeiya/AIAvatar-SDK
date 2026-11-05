@@ -85,6 +85,7 @@ import com.neethu.aiavatar_sdk.ModelCatalogCache
 import com.neethu.aiavatar_sdk.ModelOption
 import com.neethu.aiavatar_sdk.chatModelOptions
 import com.neethu.aiavatar_sdk.EdgeTtsCatalog
+import com.neethu.aiavatar_sdk.FeatureFlags
 import com.neethu.aiavatar_sdk.FreeSpeechSettings
 import com.neethu.aiavatar_sdk.LorebookLibrary
 import com.neethu.aiavatar_sdk.TtsEngine
@@ -609,11 +610,15 @@ internal fun SettingsScreen(
                                 checked = voicePrefs.autoSend
                             ) { onVoicePrefsChange(voicePrefs.copy(autoSend = it)) }
 
-                            SettingsSwitchRow(
-                                title = s.llmCameraTitle,
-                                subtitle = s.llmCameraSubtitle,
-                                checked = aiPrefs.llmCamera
-                            ) { onAiPrefsChange(aiPrefs.copy(llmCamera = it)) }
+                            // 实时运镜暂下线（FeatureFlags.CINEMATIC_CAMERA）：入口隐藏，存储偏好原样保留，
+                            // 恢复开关即整行回归。开关行隐藏 = 用户无法再打开一个无效开关。
+                            if (FeatureFlags.CINEMATIC_CAMERA) {
+                                SettingsSwitchRow(
+                                    title = s.llmCameraTitle,
+                                    subtitle = s.llmCameraSubtitle,
+                                    checked = aiPrefs.llmCamera
+                                ) { onAiPrefsChange(aiPrefs.copy(llmCamera = it)) }
+                            }
 
                             SettingsSwitchRow(
                                 title = s.agentToolsTitle,
@@ -654,21 +659,24 @@ internal fun SettingsScreen(
                             // ── 自主生命体（docs/autonomy-feasibility.md）──
                             // 三开关都刻意不进会话身份：只切 app 层 FSM 挂载/
                             // 问候调度/气泡显示，不重建会话（接线在 MainActivity）。
-                            SettingsSwitchRow(
-                                title = s.autonomyTitle,
-                                subtitle = s.autonomySubtitle,
-                                checked = aiPrefs.autonomy
-                            ) { onAiPrefsChange(aiPrefs.copy(autonomy = it)) }
-                            SettingsSwitchRow(
-                                title = s.greetingsTitle,
-                                subtitle = s.greetingsSubtitle,
-                                checked = aiPrefs.greetings
-                            ) { onAiPrefsChange(aiPrefs.copy(greetings = it)) }
-                            SettingsSwitchRow(
-                                title = s.thoughtBubbleTitle,
-                                subtitle = s.thoughtBubbleSubtitle,
-                                checked = aiPrefs.thoughtBubble
-                            ) { onAiPrefsChange(aiPrefs.copy(thoughtBubble = it)) }
+                            // 自主走动暂下线（FeatureFlags.AUTONOMY）：整组入口隐藏。
+                            if (FeatureFlags.AUTONOMY) {
+                                SettingsSwitchRow(
+                                    title = s.autonomyTitle,
+                                    subtitle = s.autonomySubtitle,
+                                    checked = aiPrefs.autonomy
+                                ) { onAiPrefsChange(aiPrefs.copy(autonomy = it)) }
+                                SettingsSwitchRow(
+                                    title = s.greetingsTitle,
+                                    subtitle = s.greetingsSubtitle,
+                                    checked = aiPrefs.greetings
+                                ) { onAiPrefsChange(aiPrefs.copy(greetings = it)) }
+                                SettingsSwitchRow(
+                                    title = s.thoughtBubbleTitle,
+                                    subtitle = s.thoughtBubbleSubtitle,
+                                    checked = aiPrefs.thoughtBubble
+                                ) { onAiPrefsChange(aiPrefs.copy(thoughtBubble = it)) }
+                            }
 
                             // ── 长期记忆（docs/memory-feasibility.md §4.7）──
                             // 两开关都刻意不进会话身份（observeCamera 先例）：
