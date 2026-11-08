@@ -4618,6 +4618,15 @@ private fun AppDrawerContent(
                 context.startActivity(Intent(context, com.neethu.aiavatar_sdk.debate.DebateActivity::class.java))
             },
         )
+        NavigationDrawerItem(
+            icon = { Icon(Icons.Default.Face, contentDescription = null) },
+            label = { Text(text = strings.drawerTalkshow) },
+            selected = false,
+            onClick = {
+                onClose()
+                context.startActivity(Intent(context, com.neethu.aiavatar_sdk.talkshow.TalkShowActivity::class.java))
+            },
+        )
     }
 }
 

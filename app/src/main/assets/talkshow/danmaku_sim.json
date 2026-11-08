@@ -1,0 +1,32 @@
+{
+  "_comment": "Mock 弹幕回放时间轴（docs/talkshow-feasibility.md §6.4 MockDanmakuSource 读 assets/talkshow/danmaku_sim.json 定时回放；事件契约同 §6.1 sealed DanmakuEvent）。delayMs=相对 start 的绝对偏移毫秒（DanmakuSource.kt §6.1 契约：与 MockDanmakuSource 的绝对偏移回放语义一致），总跨度约 90 秒；type ∈ chat/like/gift/follow/enter。节奏设计：开场 9~13 秒一条『AI 取代真人主播』同题弹幕簇（4 条）触发聚合窗口；35 秒小心心×3、77 秒嘉年华×1 两级礼物；44/81 秒两次关注；20 秒小额点赞、67 秒 count=600 里程碑。",
+  "events": [
+    {"delayMs": 1500, "type": "enter", "user": "奶茶三分糖"},
+    {"delayMs": 3700, "type": "chat", "user": "奶茶三分糖", "text": "来了来了，今天俩人准备聊什么？"},
+    {"delayMs": 6300, "type": "enter", "user": "coding到秃头"},
+    {"delayMs": 7700, "type": "chat", "user": "coding到秃头", "text": "前排围观，主播今天精神头不错"},
+    {"delayMs": 9400, "type": "chat", "user": "干饭人小王", "text": "AI 主播会不会取代真人主播？在线等，挺急的"},
+    {"delayMs": 10700, "type": "chat", "user": "摸鱼大师", "text": "同问会不会取代，我赌会，赌五毛"},
+    {"delayMs": 11900, "type": "chat", "user": "奶茶三分糖", "text": "我也觉得会取代，AI 不要工资还不请假"},
+    {"delayMs": 13300, "type": "chat", "user": "一颗西柚", "text": "不会吧，真人主播才有活人味，俩位快抬个杠"},
+    {"delayMs": 17600, "type": "chat", "user": "路过的大厨", "text": "刚进直播间，这俩声音一个比一个脆，怎么训练的"},
+    {"delayMs": 20500, "type": "like", "user": "摸鱼大师", "count": 15},
+    {"delayMs": 23600, "type": "chat", "user": "一颗西柚", "text": "有人刷屏问你们训练到底花了多少钱，敢不敢答"},
+    {"delayMs": 27400, "type": "chat", "user": "干饭人小王", "text": "楼上问钱的态度就很真实哈哈"},
+    {"delayMs": 32000, "type": "chat", "user": "coding到秃头", "text": "主播中午吃什么？也吃代餐吗"},
+    {"delayMs": 34800, "type": "gift", "user": "一颗西柚", "gift": "小心心", "count": 3},
+    {"delayMs": 39600, "type": "chat", "user": "奶茶三分糖", "text": "小心心都刷了，主播飞一个呗"},
+    {"delayMs": 43700, "type": "follow", "user": "路过的大厨"},
+    {"delayMs": 47000, "type": "chat", "user": "路过的大厨", "text": "关注了，看看你们还能整什么活"},
+    {"delayMs": 51500, "type": "enter", "user": "北方的雪"},
+    {"delayMs": 54100, "type": "chat", "user": "北方的雪", "text": "刚进来，现在聊到哪了？有人带带我吗"},
+    {"delayMs": 58400, "type": "chat", "user": "干饭人小王", "text": "火锅该不该涮香菜，你们俩必须站队"},
+    {"delayMs": 61500, "type": "chat", "user": "摸鱼大师", "text": "香菜必须涮，反对的都是异端"},
+    {"delayMs": 67100, "type": "like", "user": "北方的雪", "count": 600},
+    {"delayMs": 71400, "type": "chat", "user": "奶茶三分糖", "text": "六百赞了！主播是不是该说两句"},
+    {"delayMs": 76800, "type": "gift", "user": "coding到秃头", "gift": "嘉年华", "count": 1},
+    {"delayMs": 81400, "type": "follow", "user": "一颗西柚"},
+    {"delayMs": 84900, "type": "chat", "user": "一颗西柚", "text": "关注了，就冲你们这对活宝"},
+    {"delayMs": 89700, "type": "chat", "user": "北方的雪", "text": "嘉年华都刷上了，快上才艺！"}
+  ]
+}

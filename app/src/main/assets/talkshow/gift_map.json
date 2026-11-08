@@ -1,0 +1,99 @@
+{
+  "_comment": "礼物→才艺映射（docs/talkshow-feasibility.md §9）。匹配：礼物名精确/子串命中规则，未命中走 fallback 规则；priority=high 生成 PRIORITY_EVENT 插队，普通礼物当前轮完成后消费；bothReact=true 时搭档追加一句惊叹。台词模板占位符 {user}/{gift}/{count}。动画路径与 vfx/prop id 均已核对 assets 实际文件（animations/ 03/05/08 子目录、vfx/presets.json、accessories/accessory.json）。",
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "match": ["灯牌", "粉丝团灯牌"],
+      "performer": "recipient",
+      "animation": "animations/03_打招呼与礼仪/Waving.vrma",
+      "loop": false,
+      "vfx": "lightstick_spark",
+      "prop": "lightstick",
+      "lines": [
+        "谢谢 {user} 的{gift}，举灯牌应援给你们看！",
+        "{user} 的灯牌收到了，这排面必须给足！"
+      ],
+      "bothReact": false,
+      "fallback": false
+    },
+    {
+      "match": ["小心心"],
+      "performer": "recipient",
+      "animation": "animations/03_打招呼与礼仪/Blowing A Kiss.vrma",
+      "loop": false,
+      "vfx": "petals",
+      "lines": [
+        "mua~ 谢谢 {user} 的{count}个{gift}，接住了吗？",
+        "{user} 送的{gift}我数着呢，一颗都不能少！"
+      ],
+      "bothReact": false,
+      "fallback": false
+    },
+    {
+      "match": ["玫瑰"],
+      "performer": "recipient",
+      "animation": "animations/03_打招呼与礼仪/Blowing A Kiss.vrma",
+      "loop": false,
+      "vfx": "petals",
+      "prop": "flowers",
+      "lines": [
+        "哇 {user} 送了{count}支{gift}，直播间瞬间浪漫了！",
+        "谢谢 {user} 的{gift}，花我收下，心跳给你！"
+      ],
+      "bothReact": false,
+      "fallback": false
+    },
+    {
+      "match": ["嘉年华", "火箭", "抖音1号", "跑车", "游艇", "私人飞机"],
+      "performer": "recipient",
+      "animation": "animations/08_舞蹈与表演/The Popular K-Pop Dance.vrma",
+      "loop": false,
+      "vfx": "confetti",
+      "lines": [
+        "哇！{user} 太豪横了！{count}个{gift}，这波必须上才艺！",
+        "{user} 直接把排面拉满，全场起立，跳一段不过分吧！"
+      ],
+      "priority": "high",
+      "bothReact": true,
+      "fallback": false
+    },
+    {
+      "match": ["大啤酒"],
+      "performer": "recipient",
+      "animation": "animations/03_打招呼与礼仪/Greeting While Standing.vrma",
+      "loop": false,
+      "vfx": "stage_lights",
+      "prop": "cannedDrink",
+      "lines": [
+        "{user} 请的这杯我先干为敬，直播间干了！",
+        "谢谢 {user} 的{gift}，这杯替屏幕前的你干了！"
+      ],
+      "bothReact": false,
+      "fallback": false
+    },
+    {
+      "match": ["棒棒糖", "甜甜圈"],
+      "performer": "recipient",
+      "animation": "animations/05_情绪表达/Being Bashful While Standing.vrma",
+      "loop": false,
+      "vfx": "spark_burst",
+      "lines": [
+        "谢谢 {user} 的{gift}，被甜到了，稍微害羞一下下~",
+        "{user} 你这样我会不好意思的啦，人家只是个主播！"
+      ],
+      "bothReact": false,
+      "fallback": false
+    },
+    {
+      "performer": "recipient",
+      "animation": "animations/03_打招呼与礼仪/Being Thankful While Standing.vrma",
+      "loop": false,
+      "lines": [
+        "谢谢 {user} 的{gift}，爱你！",
+        "{user} 的心意收到了，{gift}太可了，抱拳！"
+      ],
+      "bothReact": false,
+      "fallback": true
+    }
+  ]
+}

@@ -27,6 +27,7 @@
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -65,6 +66,16 @@
             android:name=".debate.DebateActivity"
             android:exported="true"
             android:label="Debate Stage"
+            android:launchMode="singleTop"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" />
+
+        <!-- 双人脱口秀直播间（docs/talkshow-feasibility.md §11）；exported 供 adb
+             TALKSHOW_CONTROL 协议直达，singleTop 让 onNewIntent 收新命令（辩论同款） -->
+        <activity
+            android:name=".talkshow.TalkShowActivity"
+            android:exported="true"
+            android:label="TalkShow Stage"
             android:launchMode="singleTop"
             android:screenOrientation="landscape"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" />

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 双人脱口秀 sidecar 弹幕链路（docs/talkshow-feasibility.md §6.3）：app 的
+     SidecarDanmakuSource 用 ws:// 连 PC sidecar。Android targetSdk 28+ 默认禁
+     明文，这里保持全局禁明文（阿里云 OSS 明文链路的既有纪律不变），仅放行本机
+     回环——配合 `adb reverse tcp:19046 tcp:19046` 隧道，手机以 ws://127.0.0.1:19046
+     连 PC sidecar，零防火墙配置；局域网直连（ws://192.168.x.x）仍被本策略拦截，
+     需要时用户可在 domain-config 里自加 PC 的 IP。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>
