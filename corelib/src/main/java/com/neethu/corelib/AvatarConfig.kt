@@ -44,6 +44,10 @@ data class AvatarConfig(
     val backgroundColor: FloatArray = floatArrayOf(0.2f, 0.2f, 0.25f, 1.0f),
     val enableTouch: Boolean = true,
     val enableSpringBone: Boolean = true,
+    /** XR 调优(七轮b):弹簧子步目标 Hz(见 VrmSpringBoneManager.substepTargetHz)。 */
+    val springSubstepTargetHz: Float = 120f,
+    /** XR 调优(七轮b):弹簧碰撞体开关(失稳 A/B 用,见 VrmSpringBoneManager)。 */
+    val springCollidersEnabled: Boolean = true,
     val renderSettings: AvatarRenderSettings = AvatarRenderSettings(),
 ) {
     companion object {

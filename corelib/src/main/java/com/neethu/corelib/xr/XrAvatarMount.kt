@@ -1,0 +1,232 @@
+package com.neethu.corelib.xr
+
+import android.content.Context
+import android.util.Log
+import android.view.SurfaceView
+import com.google.android.filament.Engine
+import com.google.android.filament.Renderer
+import com.google.android.filament.Scene
+import com.google.android.filament.View
+import com.google.android.filament.gltfio.FilamentAsset
+import com.neethu.corelib.AvatarConfig
+import com.neethu.corelib.internal.SoulLinkRenderer
+import kotlin.math.sqrt
+
+/**
+ * XR 模式真渲染器挂载缝（docs/xr-openxr-feasibility.md §6 S0.3、§4.2 C1/C2）。
+ *
+ * [SoulLinkRenderer]（internal）是手机端 AvatarController 背后的渲染引擎；
+ * XR 宿主（:xrapp）经本公共桥以 **XR 模式** 拉起它并把 VRM 挂进 OpenXR
+ * 双眼渲染:
+ * - C1:宿主把 `Engine.Builder().sharedContext(eglContext).build()` 的共享
+ *   上下文引擎注入进来；SoulLinkRenderer 的 ModelViewer 走 (engine, uiHelper)
+ *   主构造**不绑视图**（无 detach listener、无显示 SwapChain），渲染由 XR 渲染层
+ *   （[XrStereoRenderer]，传 [scene] 与 [renderer]）用 modelViewer.renderer 照常渲。
+ * - C2:帧驱动调 [tick]（= SoulLinkRenderer.tick，§3.2 主线程模拟位）;XR 模式
+ *   不再自投递 Choreographer，一帧只算一遍。
+ * - 等身（§3.4）:[loadAvatarFromAssets] 返回实测标定 k（hipsRenderScaleK，
+ *   s = 1/k），宿主据此构造 [XrWorldMapping]（近远平面 n=0.05/s、f=100/s 由
+ *   映射自算）。模型本体由 [loadAvatarFromAssets] 落地在 w₀=世界原点（包围盒
+ *   最低点 y=0、水平中心 x/z=0）、面朝 +Z（手机端管线原样），「出生点=STAGE
+ *   空间用户前方 1.5 m」由映射的放置点参数表达（a=(0,0,−1.5)、θ=0、
+ *   w₀=(0,0,0)），落地之外模型不需要自己的世界变换。
+ *
+ * 所有权与销毁序（§10 #9）:本桥拥有 SoulLinkRenderer 及其 ModelViewer 资产，
+ * **不拥有 engine**。[destroy] 只清 Filament 侧资产；宿主顺序 = 停 XR 循环 →
+ * [XrStereoRenderer.destroy] → [destroy] → engine.destroy() → xrDestroySwapchain。
+ *
+ * 生命周期注:XR 宿主**不要**把本桥挂进 Lifecycle（startRendering 的
+ * Choreographer 自投递在 XR 模式已被禁用，重复 start 也无副作用，但挂载无意义）。
+ */
+class XrAvatarMount private constructor(
+    /** SoulLinkRenderer 的 assets 上下文（VRM/VRMA/IBL 都从 APK assets 读）。 */
+    context: Context,
+    /** C1:共享 EGL 组引擎（宿主建，宿主毁）。 */
+    engine: Engine,
+    /** 头像配置;内部强制 enableTouch=false（XR 无触摸，且主构造 ModelViewer
+     *  的 gestureDetector 未初始化）。 */
+    private val config: AvatarConfig,
+) {
+
+    /**
+     * C3 正式化前的权宜:SoulLinkRenderer 构造签名要求 SurfaceView（手机端
+     * 触摸/尺寸载体），XR 模式只用到 `context.assets` 与无触摸路径。这里给
+     * 一个**永不挂窗**的空 SurfaceView——View 生命周期零参与（无 Surface、
+     * 无 UiHelper 绑定、无 detach listener）。
+     */
+    private val mountSurfaceView = SurfaceView(context)
+
+    private val soulLink = SoulLinkRenderer(
+        context,
+        mountSurfaceView,
+        config.copy(enableTouch = false),
+        engine,
+        xrMode = true,
+    )
+
+    init {
+        // §7 退路第 2 档(docs/xr-openxr-feasibility.md:278)。2026-11-09 五轮启用:
+        // 与 renderScale 0.8 合计把 endFrame 压回 vsync 窗口(转头抖动修复,
+        // 详见 xr_swapchain.cpp 注释)。当时对它的「弹簧爆轨」指控出自叠影时代,
+        // 已被清屏修复洗清。仅 XR 桥生效;手机端默认 1=每帧,行为不变。
+        soulLink.springStride = 2L
+        // 保留原有隔帧动画节拍以限制 CPU 开销；动画频率最多为渲染频率的一半。
+        // 恢复逐帧更新需要在真实 GPU 同步条件下重新测量。
+        soulLink.tickStride = 2L
+        Log.i("AvatarXR",
+            "springStride=2 + tickStride=2 substepHz=${config.springSubstepTargetHz} " +
+                "colliders=${config.springCollidersEnabled}")
+    }
+
+    /** 等身/落地实测结果（[loadAvatarFromAssets] 返回）。 */
+    class MountInfo(
+        /** 实测 k（transformToUnitCube 缩放系数，hips 链口径;世界单位/米）。 */
+        val hipsRenderScaleK: Float,
+        /** 实测 s = 1/k（米/世界单位）。 */
+        val metersPerWorldUnit: Float,
+        /** 落地抬升（世界单位）:把包围盒最低点抬到世界 y=0（STAGE 地面映射位）。 */
+        val rootLiftWorldUnits: Float,
+        /** 根变换缩放口径的 k（交叉验证 hips 链口径;两口径通常相等）。 */
+        val rootScaleK: Float,
+        /** MToon 材质换装是否生效（GlbMorphPatcher 权重补丁无条件先跑）。 */
+        val mtoonActive: Boolean,
+    )
+
+    /** FPS 上报（tick 驱动的滑动窗口，与手机端 onFpsUpdated 同源）。 */
+    var onFpsUpdated: ((Int) -> Unit)?
+        get() = soulLink.onFpsUpdated
+        set(value) { soulLink.onFpsUpdated = value }
+
+    /** ModelViewer 场景（喂 [XrStereoRenderer] 的 hostScene）。 */
+    val scene: Scene get() = soulLink.xrFilamentScene
+
+    /** ModelViewer renderer（喂 [XrStereoRenderer] 的 hostRenderer，§3.2）。 */
+    val renderer: Renderer get() = soulLink.xrFilamentRenderer
+
+    /**
+     * 加载 VRM（同步，手机端 loadModel 同一条管线:GlbMorphPatcher 权重补丁 →
+     * GlbBoneCuller → [autoRenderMode] 检出 MToon → GlbMToon.patchGlb +
+     * MToonApplier 换装 → transformToUnitCube → 表情/弹簧骨/视线/呼吸绑定 →
+     * VRM0 翻转）。随后落地:
+     * - 变换 commit（hipsRenderScaleK 的「运行帧」前提）;
+     * - 根变换 Y 抬升 = k·halfExtent.y，包围盒最低点落到世界 y=0（地面）;
+     * - 根变换 x/z 平移把包围盒水平中心归到 w₀=(0,0,0)——transformToUnitCube
+     *   用上游默认 centerPoint=(0,0,−4)（1.68.3 ModelViewer.kt:470
+     *   kDefaultObjectPosition）会把 bbox 中心放在世界 (0,0,−4)，不归零则
+     *   「出生点=用户前方 1.5 m」几何断裂（模型比放置点远 4 个世界单位）;
+     * - 实测 k 交叉对拍（hips 链 vs 根变换）。
+     *
+     * @throws IllegalStateException 加载失败（宿主决定降级/退出）。
+     */
+    fun loadAvatarFromAssets(assetsPath: String): MountInfo {
+        soulLink.loadModel(assetsPath, autoRenderMode = true)
+        // manager 在 loadModel 中创建；构造期设置会因 manager=null 被静默丢弃。
+        soulLink.springSubstepTargetHz = config.springSubstepTargetHz
+        soulLink.springCollidersEnabled = config.springCollidersEnabled
+        soulLink.commitXrLoadTransforms()
+
+        // ── 落地:Y 抬升到地面 + x/z 锚定到 w₀ ─────────────────────────────
+        // transformToUnitCube 后 world_p = T + k·p（绕 Y 旋转不改 Y；VRM0 的
+        // Y-180 翻转已含在根变换现值里）。世界最低点 = T.y + k·(centerY −
+        // halfExtentY)；要求其 = 0 → 抬升 L = −worldFeetY。同理 bbox 水平
+        // 中心 = T.x/z + k·center[x/z] → 归到 w₀ 的 x/z（0）：上游默认
+        // centerPoint=(0,0,−4) 使 bbox 中心落在世界 (0,0,−4)，只抬 Y 不锚
+        // x/z 会让模型比出生点远 4 个世界单位（出生点几何断裂）。
+        // 两步都直接读根变换现值反解平移（不假设 transformToUnitCube 的内部形式）。
+        val asset = soulLink.xrFilamentAsset
+            ?: error("loadModel 成功但 asset 为空: $assetsPath")
+        val tm = engine().transformManager
+        val rootInst = tm.getInstance(asset.root)
+        require(rootInst != 0) { "VRM root 无 TransformManager 组件: $assetsPath" }
+        val mat = FloatArray(16)
+        tm.getTransform(rootInst, mat)
+        val rootK = sqrt(mat[0] * mat[0] + mat[1] * mat[1] + mat[2] * mat[2])
+            .takeIf { it > 1e-6f } ?: 1f
+        val bbox = asset.boundingBox
+        val worldFeetY = mat[13] + rootK * (bbox.center[1] - bbox.halfExtent[1])
+        val lift = -worldFeetY
+        val anchorX = -(mat[12] + rootK * bbox.center[0])
+        val anchorZ = -(mat[14] + rootK * bbox.center[2])
+        if (lift != 0f || anchorX != 0f || anchorZ != 0f) {
+            mat[12] += anchorX
+            mat[13] += lift
+            mat[14] += anchorZ
+            tm.setTransform(rootInst, mat)
+        }
+
+        // ── 等身标定实测（§3.4 s=1/k）────────────────────────────────────
+        val hipsK = soulLink.hipsRenderScaleK()
+        val info = MountInfo(
+            hipsRenderScaleK = hipsK,
+            metersPerWorldUnit = if (hipsK > 1e-6f) 1f / hipsK else 1f,
+            rootLiftWorldUnits = lift,
+            rootScaleK = rootK,
+            mtoonActive = soulLink.isMtoonActive,
+        )
+        Log.i(TAG, (
+            "loadAvatar OK: $assetsPath k(hips)=%.4f k(root)=%.4f s=%.4f " +
+                "lift=%.4fu(=%.3fm) anchorXZ=(%.4f,%.4f)u mtoon=%s " +
+                "bboxHalfY=%.4f centerY=%.4f worldFeetY=%.4f"
+            ).format(
+                hipsK, rootK, info.metersPerWorldUnit, lift,
+                lift * info.metersPerWorldUnit, anchorX, anchorZ, info.mtoonActive,
+                bbox.halfExtent[1], bbox.center[1], worldFeetY))
+        return info
+    }
+
+    /** 挂 VRMA idle 循环（assets 路径;立即起播，见 VrmaAnimationEngine.setIdleAnimation）。 */
+    fun setIdleAnimationFromAssets(assetsPath: String): Boolean =
+        soulLink.setVrmaIdleAnimation(assetsPath).also { ok ->
+            Log.i(TAG, "setIdleAnimation($assetsPath): $ok")
+        }
+
+    /** 静态隔离实验同时关闭程序化呼吸，避免 idle=0 仍有骨骼运动。 */
+    fun setBreathEnabled(enabled: Boolean) = soulLink.setBreathEnabled(enabled)
+
+    /** idle 是否在播（真机日志判据）。 */
+    val idlePlaying: Boolean get() = soulLink.vrmaIdlePlaying
+
+    /**
+     * 诊断:当前 hips 世界平移（世界单位），写入 [out]（[x,y,z]）。装配期合成
+     * 帧探针用——两采样点位移 ≠ 0 = VRMA idle 真在驱动骨骼。采样前须 commit
+     * （本方法内部先 commit）。
+     *
+     * ⚠配套探针必须走「合成帧全管线」（渲染配对）:纯 tick 无渲染的循环对本
+     * 模型弹簧链会触发 Animator.updateBoneMatrices 的 native 段错误（2026-11-09
+     * 真机实证，10.vrm 61 链;交付管线 tick+render 配对不受影响）。
+     */
+    fun hipsWorldProbe(out: FloatArray) {
+        soulLink.commitXrLoadTransforms()
+        soulLink.hipsWorldTranslationForXr(out)
+    }
+
+    /** C5:双眼 View（左→右）写入并重推全套观感（路线 A 的关后处理由
+     *  XrStereoRenderer 置，本方法不改它）。 */
+    fun attachEyeViews(views: List<View>) = soulLink.attachXrEyeViews(views)
+
+    /** §3.3 透明背景:skybox (0,0,0,0)（View OPAQUE 清屏，层标志由宿主配置）。 */
+    fun applyTransparentSkybox() = soulLink.applyXrTransparentSkybox()
+
+    /** 帧模拟位（§3.2 C2）:XR 渲染层每帧调一次，随后由它自行渲双眼。
+     *  仅主线程;上一帧渲染完成后才允许进入（栅栏等待由渲染层保证）。 */
+    fun tick(frameTimeNanos: Long) = soulLink.tick(frameTimeNanos)
+
+    /**
+     * 销毁 Filament 侧资产（幂等）。**不销毁 engine**——宿主在本方法之后调
+     * engine.destroy()，再走 XR 侧 teardown（§10 #9 顺序）。
+     */
+    fun destroy() {
+        soulLink.destroyForXr()
+        Log.i(TAG, "destroy: SoulLinkRenderer XR 半场清理完成(engine 归宿主)")
+    }
+
+    private fun engine(): Engine = soulLink.engineForXr()
+
+    companion object {
+        private const val TAG = "AvatarXR"
+
+        /** 拉起 XR 模式 SoulLinkRenderer（C1 注入 + 主构造 ModelViewer 不绑视图）。 */
+        fun create(context: Context, engine: Engine, config: AvatarConfig = AvatarConfig()): XrAvatarMount =
+            XrAvatarMount(context, engine, config)
+    }
+}

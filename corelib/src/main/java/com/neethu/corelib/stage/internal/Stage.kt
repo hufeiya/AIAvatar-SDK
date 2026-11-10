@@ -72,6 +72,7 @@ import kotlin.math.tan
 internal class Stage(
     private val surfaceView: SurfaceView,
     val config: AvatarConfig,
+    injectedEngine: Engine? = null,
 ) : DefaultLifecycleObserverBridge,
     com.neethu.corelib.accessory.AccessoryHost {
 
@@ -85,9 +86,14 @@ internal class Stage(
         .farPlane(MANIP_FAR_PLANE)
         .build(Manipulator.Mode.ORBIT)
 
+    // ── XR 接缝 C1:引擎注入（docs/xr-openxr-feasibility.md §4.2）────────
+    // XR 模式传入 Engine.Builder().sharedContext(eglCtx).build() 的共享上下文
+    // 引擎；默认 null → Engine.create()，手机路径行为完全不变。所有权同默认
+    // 路径：ModelViewer 的视图 detach listener 在视图拆窗时 engine.destroy()
+    // （上游 1.68.3 ModelViewer.kt:392）。
     private val modelViewer: ModelViewer = ModelViewer(
         surfaceView,
-        Engine.create(),
+        injectedEngine ?: Engine.create(),
         UiHelper(UiHelper.ContextErrorPolicy.DONT_CHECK),
         cameraManipulator
     )

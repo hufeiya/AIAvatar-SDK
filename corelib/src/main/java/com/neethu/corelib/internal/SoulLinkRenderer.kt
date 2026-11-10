@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Handler
+import android.util.Log
 import android.os.Looper
 import android.os.SystemClock
 import android.view.SurfaceView
@@ -19,6 +20,7 @@ import com.google.android.filament.View
 import com.google.android.filament.android.UiHelper
 import com.google.android.filament.gltfio.AssetLoader
 import com.google.android.filament.gltfio.FilamentAsset
+import com.google.android.filament.gltfio.MaterialProvider
 import com.google.android.filament.gltfio.ResourceLoader
 import com.google.android.filament.gltfio.UbershaderProvider
 import com.google.android.filament.utils.KTX1Loader
@@ -96,7 +98,16 @@ import com.neethu.corelib.vfx.internal.VfxManager
 internal class SoulLinkRenderer(
     context: Context,
     private val surfaceView: SurfaceView,
-    private val config: AvatarConfig = AvatarConfig()
+    private val config: AvatarConfig = AvatarConfig(),
+    injectedEngine: Engine? = null,
+    /**
+     * XR 模式（docs/xr-openxr-feasibility.md §4.2 C1、§6 S0.3）：ModelViewer 走
+     * (engine, uiHelper) 主构造**不绑视图**（上游 1.68.3 ModelViewer.kt:65-68，
+     * 绕开 SurfaceView 的 detach listener 与 UiHelper 显示 SwapChain——引擎归
+     * 宿主共享组管理）；[tick] 不再由 Choreographer 自投递（§3.2，改由 XR 帧
+     * 驱动，见 XrAvatarMount）。手机端默认 false，路径逐位不变。
+     */
+    private val xrMode: Boolean = false,
 ) : DefaultLifecycleObserver {
 
     // Owned camera manipulator. Constructing it ourselves (instead of letting
@@ -119,12 +130,29 @@ internal class SoulLinkRenderer(
         .farPlane(MANIP_FAR_PLANE)
         .build(Manipulator.Mode.ORBIT)
 
-    private var modelViewer: ModelViewer = ModelViewer(
-        surfaceView,
-        Engine.create(),
-        UiHelper(UiHelper.ContextErrorPolicy.DONT_CHECK),
-        cameraManipulator
-    )
+    // ── XR 接缝 C1:引擎注入（docs/xr-openxr-feasibility.md §4.2）────────
+    // XR 模式传入 Engine.Builder().sharedContext(eglCtx).build() 的共享上下文
+    // 引擎（EGL 共享组，swapchain 图像才能导入为渲染目标）；默认 null →
+    // Engine.create()，手机路径行为完全不变。
+    // 所有权:手机路径 ModelViewer 的视图 detach listener 仍在 SurfaceView
+    // 拆窗时 engine.destroy()（上游 1.68.3 ModelViewer.kt:392）；XR 模式走
+    // (engine, uiHelper) 主构造**不绑视图**（无 detach listener、无显示
+    // SwapChain、cameraManipulator/gestureDetector 保持未初始化——render()/
+    // onTouchEvent 不可调，renderFrame 由 XR 渲染层用 modelViewer.renderer
+    // 照常渲），engine.destroy() 归 XR 宿主（XrAvatarMount 销毁序）。
+    private var modelViewer: ModelViewer = if (xrMode) {
+        ModelViewer(
+            injectedEngine ?: Engine.create(),
+            UiHelper(UiHelper.ContextErrorPolicy.DONT_CHECK),
+        )
+    } else {
+        ModelViewer(
+            surfaceView,
+            injectedEngine ?: Engine.create(),
+            UiHelper(UiHelper.ContextErrorPolicy.DONT_CHECK),
+            cameraManipulator
+        )
+    }
 
     private var animator: com.google.android.filament.gltfio.Animator? = null
     private var startTime = System.nanoTime()
@@ -686,142 +714,233 @@ internal class SoulLinkRenderer(
 
     private val choreoCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            // 拖拽位移的覆写检测基线：本帧动画分支若改写 hips 平移，写入值与
-            // 之不同（基线里还带着上一帧叠加的拖拽位移）
-            val hipsBefore = captureHipsTranslation()
-            // 呼吸层双信号判定的快照：必须在动画分支之前拍（BreathBaseResolver
-            // 用「动画前 vs 动画后」判定动画是否重写过，防 strip 误判锁死）
-            breathEngine?.capturePreAnimation()
-            // 视线层同款快照（头/颈被动画重写→全量写防顿挫；眼骨保留 strip）
-            lookAtEngine?.capturePreAnimation()
-            // VRMA animation takes priority over built-in animations
-            val vrma = vrmaEngine
-            if (vrma != null && vrma.isActive()) {
-                if (vrma.consumeIdleSwap()) pendingSpringReset = true
-                val elapsed = (frameTimeNanos - vrmaStartTime).toDouble() / 1_000_000_000.0
-                vrma.update(elapsed.toFloat())
-            } else {
-                animator?.let { anim ->
-                    if (currentAnimationIndex >= 0 && currentAnimationIndex < anim.animationCount) {
-                        val elapsedTimeSeconds = (frameTimeNanos - startTime).toDouble() / 1_000_000_000.0
-                        val animDuration = anim.getAnimationDuration(currentAnimationIndex)
+            tick(frameTimeNanos)
+            modelViewer.render(frameTimeNanos)
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
 
-                        val time = if (isAnimationLooping) {
-                            (elapsedTimeSeconds % animDuration).toFloat()
-                        } else {
-                            elapsedTimeSeconds.toFloat().coerceAtMost(animDuration)
-                        }
+    /**
+     * 一帧的模拟步：doFrame 中除渲染与 Choreographer 自投递之外的全部逻辑
+     * （docs/xr-openxr-feasibility.md §4.2 C2、§3.2）。顺序即原 doFrame 顺序：
+     * 动画/VRMA → hips 拖拽 → 走动/接触定姿/遮挡 → 呼吸/视线/模仿 → 变换提交
+     * → 表情/弹簧骨 → 运镜 → VFX → FPS/渐进进场。
+     *
+     * 手机端行为不变：doFrame = tick + render + 自投递。XR 模式（§3.2）不再
+     * 投递 Choreographer 回调，改由 XR 帧驱动调用本方法后自行渲染双眼，
+     * 免得一帧算两遍；重复进入前必须保证上一帧已渲染完（XR 线程栅栏等待）。
+     */
+    /**
+     * §7 退路第 2 档旋钮(docs/xr-openxr-feasibility.md:278):弹簧骨隔帧步进
+     * 节拍,1=每帧(默认,手机端行为不变);XR 桥(XrAvatarMount)设 2=每 2 帧
+     * 步进一次。机制与 Stage 泵同款(Stage.kt:508-530):步进帧 dt=自上次步进
+     * 累计的帧间隔(Verlet 一步≈两小步,视觉无损),轮空帧完全跳过弹簧工作。
+     */
+    @Volatile var springStride: Long = 1L
+    private var springFrameSeq = 0L
+    private var springAccumNanos = 0L
 
-                        anim.applyAnimation(currentAnimationIndex, time)
+    /**
+     * XR 帧预算旋钮(2026-11-09 六轮):tick 隔帧执行,1=每帧(默认,手机端不变)。
+     * 动机:Pico xrWaitFrame 不吸收渲染溢出(waitFrame 立即返回),帧相位对
+     * vsync 网格滑移=迟/准帧交替=ATW 基准横跳=转头剧烈抖动;主渲染须压进
+     * 「槽距 13.9ms − 相位余量 3ms」。skip 帧不更新 lastFrameTimeNanos,执行帧
+     * dt=两帧间隔(<0.05s 钳制上限)→ 动画速度正确、仅采样率 36Hz(待机动画
+     * 缓慢,不可感知)。XR 桥(XrAvatarMount)设 2。
+     */
+    @Volatile var tickStride: Long = 1L
+    private var tickFrameSeq = 0L
+
+    /** XR 调优透传(七轮b):弹簧子步目标 Hz 与碰撞体开关(详见 VrmSpringBoneManager)。 */
+    var springSubstepTargetHz: Float
+        get() = springBoneManager?.substepTargetHz ?: 120f
+        set(value) { springBoneManager?.substepTargetHz = value }
+    var springCollidersEnabled: Boolean
+        get() = springBoneManager?.collidersEnabled ?: true
+        set(value) { springBoneManager?.collidersEnabled = value }
+
+    // ── tick 分段剖析(七轮b):动画段/蒙皮传播/弹簧段 耗时累计,每 144 次执行
+    //    打一条 XR tick profile(定位 72Hz 动画预算缺口)。仅 XR 桥在用 tickStride,
+    //    手机端 stride=1 时剖析照跑但日志低频,开销可忽略。
+    private var profTotalNs = 0L
+    private var profAnimNs = 0L
+    private var profSkinNs = 0L
+    private var profSpringNs = 0L
+    private var profExprNs = 0L
+    private var profCount = 0L
+
+    internal fun tick(frameTimeNanos: Long) {
+        if (tickStride > 1L) {
+            tickFrameSeq++
+            if (tickFrameSeq % tickStride != 0L) return
+        }
+        val profT0 = System.nanoTime()
+        // 拖拽位移的覆写检测基线：本帧动画分支若改写 hips 平移，写入值与
+        // 之不同（基线里还带着上一帧叠加的拖拽位移）
+        val hipsBefore = captureHipsTranslation()
+        // 呼吸层双信号判定的快照：必须在动画分支之前拍（BreathBaseResolver
+        // 用「动画前 vs 动画后」判定动画是否重写过，防 strip 误判锁死）
+        breathEngine?.capturePreAnimation()
+        // 视线层同款快照（头/颈被动画重写→全量写防顿挫；眼骨保留 strip）
+        lookAtEngine?.capturePreAnimation()
+        // VRMA animation takes priority over built-in animations
+        val vrma = vrmaEngine
+        if (vrma != null && vrma.isActive()) {
+            if (vrma.consumeIdleSwap()) pendingSpringReset = true
+            val elapsed = (frameTimeNanos - vrmaStartTime).toDouble() / 1_000_000_000.0
+            vrma.update(elapsed.toFloat())
+        } else {
+            animator?.let { anim ->
+                if (currentAnimationIndex >= 0 && currentAnimationIndex < anim.animationCount) {
+                    val elapsedTimeSeconds = (frameTimeNanos - startTime).toDouble() / 1_000_000_000.0
+                    val animDuration = anim.getAnimationDuration(currentAnimationIndex)
+
+                    val time = if (isAnimationLooping) {
+                        (elapsedTimeSeconds % animDuration).toFloat()
+                    } else {
+                        elapsedTimeSeconds.toFloat().coerceAtMost(animDuration)
                     }
+
+                    anim.applyAnimation(currentAnimationIndex, time)
                 }
             }
+        }
 
-            // Hips drag offset re-application: runs after the animation pass
-            // (which rewrites the hips local transform every frame) and before
-            // the gaze overlay / bone matrices read the pose — see
-            // [applyHipsDragOffset].
-            applyHipsDragOffset(hipsBefore)
+        // Hips drag offset re-application: runs after the animation pass
+        // (which rewrites the hips local transform every frame) and before
+        // the gaze overlay / bone matrices read the pose — see
+        // [applyHipsDragOffset].
+        applyHipsDragOffset(hipsBefore)
 
-            val gazeDt = if (lastFrameTimeNanos == 0L) 0.016f
-            else ((frameTimeNanos - lastFrameTimeNanos).coerceAtLeast(0L)) / 1_000_000_000.0f
+        val gazeDt = if (lastFrameTimeNanos == 0L) 0.016f
+        else ((frameTimeNanos - lastFrameTimeNanos).coerceAtLeast(0L)) / 1_000_000_000.0f
 
-            // Locomotion root motion（自由走动）：root 是骨骼层级的父节点，
-            // 写 root 变换与骨骼局部写入正交；放在动画/drag 钉层之后、蒙皮
-            // 传播之前（程序化层的统一落点）。到达时由引擎切回 idle。
-            updateLocomotion(gazeDt.coerceIn(0.001f, 0.05f))
+        // Locomotion root motion（自由走动）：root 是骨骼层级的父节点，
+        // 写 root 变换与骨骼局部写入正交；放在动画/drag 钉层之后、蒙皮
+        // 传播之前（程序化层的统一落点）。到达时由引擎切回 idle。
+        updateLocomotion(gazeDt.coerceIn(0.001f, 0.05f))
 
-            // 场景交互定姿（坐/躺接触对齐）：root 动画与走动层互斥
-            // （applyContactPose 拒绝 WALKING），放在走动层之后的统一落点。
-            updateContactPose(gazeDt.coerceIn(0.001f, 0.05f))
+        // 场景交互定姿（坐/躺接触对齐）：root 动画与走动层互斥
+        // （applyContactPose 拒绝 WALKING），放在走动层之后的统一落点。
+        updateContactPose(gazeDt.coerceIn(0.001f, 0.05f))
 
-            // 防遮挡（墙体自动剖切）：相机→身体检测线，命中即隐藏（layerMask）。
-            // 放 updateCameraShot 之前——本帧运镜基向量刚写入 Manipulator，
-            // 遮挡判定用最新机位；TransformManager 已在本帧 commit。
-            updateSceneOcclusion(gazeDt.coerceIn(0.001f, 0.05f))
+        // 防遮挡（墙体自动剖切）：相机→身体检测线，命中即隐藏（layerMask）。
+        // 放 updateCameraShot 之前——本帧运镜基向量刚写入 Manipulator，
+        // 遮挡判定用最新机位；TransformManager 已在本帧 commit。
+        updateSceneOcclusion(gazeDt.coerceIn(0.001f, 0.05f))
 
-            // Breath overlay（呼吸）: spine/shoulder micro-rotation rides on
-            // the animated pose — runs after the animation wrote bone locals
-            // (its strip-and-overlay bookkeeping re-anchors on the fresh pose)
-            // and before the gaze overlay reads the head world pose, so the
-            // gaze follows the breath lift naturally. All bone-programmatic
-            // layers must land before updateBoneMatrices() propagates skin
-            // matrices.
-            breathEngine?.update(gazeDt.coerceIn(0.001f, 0.05f))
+        // Breath overlay（呼吸）: spine/shoulder micro-rotation rides on
+        // the animated pose — runs after the animation wrote bone locals
+        // (its strip-and-overlay bookkeeping re-anchors on the fresh pose)
+        // and before the gaze overlay reads the head world pose, so the
+        // gaze follows the breath lift naturally. All bone-programmatic
+        // layers must land before updateBoneMatrices() propagates skin
+        // matrices.
+        breathEngine?.update(gazeDt.coerceIn(0.001f, 0.05f))
 
-            // Gaze overlay: rides on top of the animated pose — reads the
-            // post-animation head world transform and adds clamped head/neck/
-            // eye rotation toward the look-at target — so it must run after
-            // the animation has written bone locals and before skin matrices
-            // propagate. (The single updateBoneMatrices below covers both
-            // animation branches; the spring-bone block re-runs it later.)
-            lookAtEngine?.update(gazeDt.coerceIn(0.001f, 0.05f))
+        // Gaze overlay: rides on top of the animated pose — reads the
+        // post-animation head world transform and adds clamped head/neck/
+        // eye rotation toward the look-at target — so it must run after
+        // the animation has written bone locals and before skin matrices
+        // propagate. (The single updateBoneMatrices below covers both
+        // animation branches; the spring-bone block re-runs it later.)
+        lookAtEngine?.update(gazeDt.coerceIn(0.001f, 0.05f))
 
-            // Mimic overlay（「模仿我」）：neck/head + 双臂的**绝对方向**驱动，
-            // 排在视线之后（头/颈 mimic 赢=跟用户转头，眼睛保持注视相机），
-            // 蒙皮传播之前（骨骼程序化层的统一落点）。一次性 VRMA 播放期间挂起
-            // （`<act:>` 手势完整播完，播完自动续上）；断供 >600ms 引擎自愈还原。
-            val animationWrote = (vrma != null && vrma.isActive()) ||
-                (animator != null && currentAnimationIndex >= 0)
-            val oneShotActive = (vrma?.isOneShotActive() == true) ||
-                (animator != null && currentAnimationIndex >= 0 && !isAnimationLooping)
-            mimicEngine?.update(
-                gazeDt.coerceIn(0.001f, 0.05f),
-                SystemClock.elapsedRealtime(),
-                animationWrote,
-                oneShotActive,
-            )
-            // VrmaFinished 边沿（one-shot 激活沿下降 = 播完/被打断/被顶替淡出）：
-            // 喂配饰状态机延迟隐藏（对齐团播 AvatarRuntime.postAnimation）
-            if (prevOneShotActive && !oneShotActive) {
-                currentVrmaPath?.let { accessoryManager?.onVrmaFinished(it) }
-            }
-            prevOneShotActive = oneShotActive
-            // 显式提交本帧全部局部变换写入（idle/呼吸/视线）：TransformManager
-            // 惰性求值，commit 前所有 getWorldTransform/蒙皮都读旧世界变换。
-            // gti 依赖 lookAt 内部的 commit——gaze off（target=null 提前 return）
-            // 时无人提交，本帧呼吸写入全部丢失（头部方波抽搐根因）。
-            modelViewer.engine.transformManager.commitLocalTransformTransaction()
-            animator?.updateBoneMatrices()
+        // Mimic overlay（「模仿我」）：neck/head + 双臂的**绝对方向**驱动，
+        // 排在视线之后（头/颈 mimic 赢=跟用户转头，眼睛保持注视相机），
+        // 蒙皮传播之前（骨骼程序化层的统一落点）。一次性 VRMA 播放期间挂起
+        // （`<act:>` 手势完整播完，播完自动续上）；断供 >600ms 引擎自愈还原。
+        val animationWrote = (vrma != null && vrma.isActive()) ||
+            (animator != null && currentAnimationIndex >= 0)
+        val oneShotActive = (vrma?.isOneShotActive() == true) ||
+            (animator != null && currentAnimationIndex >= 0 && !isAnimationLooping)
+        mimicEngine?.update(
+            gazeDt.coerceIn(0.001f, 0.05f),
+            SystemClock.elapsedRealtime(),
+            animationWrote,
+            oneShotActive,
+        )
+        // VrmaFinished 边沿（one-shot 激活沿下降 = 播完/被打断/被顶替淡出）：
+        // 喂配饰状态机延迟隐藏（对齐团播 AvatarRuntime.postAnimation）
+        if (prevOneShotActive && !oneShotActive) {
+            currentVrmaPath?.let { accessoryManager?.onVrmaFinished(it) }
+        }
+        prevOneShotActive = oneShotActive
+        // 显式提交本帧全部局部变换写入（idle/呼吸/视线）：TransformManager
+        // 惰性求值，commit 前所有 getWorldTransform/蒙皮都读旧世界变换。
+        // gti 依赖 lookAt 内部的 commit——gaze off（target=null 提前 return）
+        // 时无人提交，本帧呼吸写入全部丢失（头部方波抽搐根因）。
+        modelViewer.engine.transformManager.commitLocalTransformTransaction()
+        val profT1 = System.nanoTime()
+        animator?.updateBoneMatrices()
+        val profT2 = System.nanoTime()
 
-            // Update expression morph weights each frame (with smooth transitions)
-            expressionManager?.update(frameTimeNanos)
+        // Update expression morph weights each frame (with smooth transitions)
+        val profT2a = System.nanoTime()
+        expressionManager?.update(frameTimeNanos)
+        val profT2b = System.nanoTime()
 
-            // Re-anchor spring bone tails after a pose snap (animation / VRMA start-stop).
-            // Runs once, after the first frame of the new pose has been applied.
-            if (pendingSpringReset && springBoneManager != null) {
-                springBoneManager?.reset()
-                pendingSpringReset = false
-            }
+        // Re-anchor spring bone tails after a pose snap (animation / VRMA start-stop).
+        // Runs once, after the first frame of the new pose has been applied.
+        if (pendingSpringReset && springBoneManager != null) {
+            springBoneManager?.reset()
+            pendingSpringReset = false
+        }
 
-            // Spring bone physics — runs after animation, before render
-            if (lastFrameTimeNanos > 0L) {
-                val dt = ((frameTimeNanos - lastFrameTimeNanos) / 1_000_000_000.0f)
-                    .coerceIn(0.001f, 0.05f)
+        // Spring bone physics — runs after animation, before render.
+        // §7 退路第 2 档:隔帧步进([springStride]),机制与 Stage 泵同款
+        // (Stage.kt:508-530,Verlet 一步≈两小步):seq % stride == 0 的帧才
+        // 步进,dt=自上次步进累计的帧间隔(一次钳制 0.001~0.05s);轮空帧完全
+        // 跳过弹簧工作与二次骨骼传播(蒙皮传播 :829 每帧照常)。
+        // stride=1 时逐帧累积即刻步进并清零,与原每帧路径等价。
+        if (lastFrameTimeNanos > 0L) {
+            springAccumNanos += (frameTimeNanos - lastFrameTimeNanos).coerceAtLeast(0L)
+            springFrameSeq++
+            if (springFrameSeq % springStride.coerceAtLeast(1) == 0L) {
+                val dt = (springAccumNanos / 1_000_000_000.0f).coerceIn(0.001f, 0.05f)
                 springBoneManager?.update(dt)
                 // Re-propagate bone matrices after spring bone modifies transforms
                 if (springBoneManager != null) {
                     animator?.updateBoneMatrices()
                 }
+                springAccumNanos = 0L
             }
-            // Camera-shot framing: steer the manipulator toward the shot pose
-            // (bones may have moved this very frame, so this runs after the
-            // animation/spring-bone updates, right before render).
-            updateCameraShot(frameTimeNanos)
-            // VFX 泵：updateCameraShot 之后（同帧相机基向量刚写入 Manipulator，
-            // Billboard 无一帧滞后）、render 之前（docs/vfx-feasibility.md §4.4）。
-            vfxManager?.update(frameTimeNanos)
-            feedSpringBoneWind()
-            lastFrameTimeNanos = frameTimeNanos
-
-            updateFps(frameTimeNanos)
-
-            // Progressively populate scene entities as textures become ready
-            populateSceneEntities()
-
-            modelViewer.render(frameTimeNanos)
-            Choreographer.getInstance().postFrameCallback(this)
         }
+        val profT3 = System.nanoTime()
+        profTotalNs += profT3 - profT0
+        profAnimNs += profT1 - profT0
+        profSkinNs += profT2 - profT1
+        profSpringNs += profT3 - profT2b
+        profExprNs += profT2b - profT2a
+        profCount++
+        if (profCount >= 144L) {
+            val n = profCount.toFloat()
+            Log.i("AvatarXR", String.format(
+                "XR tick profile(144 帧): total=%.2f anim=%.2f skin=%.2f expr=%.2f spring=%.2f ms",
+                profTotalNs / n / 1e6, profAnimNs / n / 1e6,
+                profSkinNs / n / 1e6, profExprNs / n / 1e6, profSpringNs / n / 1e6))
+            profTotalNs = 0; profAnimNs = 0; profSkinNs = 0
+            profSpringNs = 0; profExprNs = 0; profCount = 0
+        }
+        // Camera-shot framing: steer the manipulator toward the shot pose
+        // (bones may have moved this very frame, so this runs after the
+        // animation/spring-bone updates, right before render).
+        updateCameraShot(frameTimeNanos)
+        // VFX 泵：updateCameraShot 之后（同帧相机基向量刚写入 Manipulator，
+        // Billboard 无一帧滞后）、render 之前（docs/vfx-feasibility.md §4.4）。
+        vfxManager?.update(frameTimeNanos)
+        feedSpringBoneWind()
+        lastFrameTimeNanos = frameTimeNanos
+
+        updateFps(frameTimeNanos)
+
+        // Progressively populate scene entities as textures become ready
+        populateSceneEntities()
+
+        // XR（§3.2）:render() 不跑，avatar 资源泵由本 tick 收口（位于 XR 渲染层
+        // beginFrame 之前，本帧新就绪的 renderable 当帧入景）
+        if (xrMode) pumpAvatarLoadXr()
+
     }
 
     private fun updateFps(frameTimeNanos: Long) {
@@ -1096,82 +1215,100 @@ internal class SoulLinkRenderer(
         skyboxManager?.setEnvironmentLuminance(currentSkyboxEnvLuminance())
     }
 
+    // ── XR 接缝 C5:多 View 观感设置（docs/xr-openxr-feasibility.md §4.2）──
+
+    /**
+     * [applyViewSettings]/[applyToneMapping] 的目标 View 列表。null（默认）
+     * = 手机路径，回落 ModelViewer 的单一主 View；XR 立体模式（§3.1 双 View
+     * 多遍）由同模块的 XR 渲染层写入两眼的 View（左→右），全部观感设置对
+     * 列表内每个 View 同步应用，保证两眼一致（§3.3）。写入后须重推一次观感
+     * （applyViewSettings 所在的调用路径）。
+     */
+    internal var xrTargetViews: List<View>? = null
+
+    private fun targetViews(): List<View> = xrTargetViews ?: listOf(modelViewer.view)
+
     private fun applyViewSettings() {
-        val view = modelViewer.view
         val settings = renderSettings
 
-        // Ambient occlusion
-        view.setAmbientOcclusionOptions(
-            View.AmbientOcclusionOptions().apply {
-                enabled = settings.ambientOcclusion != AmbientOcclusionQuality.OFF
-                aoType = if (settings.ambientOcclusion == AmbientOcclusionQuality.STANDARD) {
-                    View.AmbientOcclusionOptions.AmbientOcclusionType.SAO
-                } else {
-                    View.AmbientOcclusionOptions.AmbientOcclusionType.GTAO
+        // 手机端 1 个 View；XR 两眼各 1 个（同一套设置逐眼应用，C5）。
+        for (view in targetViews()) {
+            // Ambient occlusion
+            view.setAmbientOcclusionOptions(
+                View.AmbientOcclusionOptions().apply {
+                    enabled = settings.ambientOcclusion != AmbientOcclusionQuality.OFF
+                    aoType = if (settings.ambientOcclusion == AmbientOcclusionQuality.STANDARD) {
+                        View.AmbientOcclusionOptions.AmbientOcclusionType.SAO
+                    } else {
+                        View.AmbientOcclusionOptions.AmbientOcclusionType.GTAO
+                    }
+                    quality = if (settings.ambientOcclusion == AmbientOcclusionQuality.HIGH) {
+                        View.QualityLevel.HIGH
+                    } else {
+                        View.QualityLevel.MEDIUM
+                    }
+                    radius = AO_RADIUS
                 }
-                quality = if (settings.ambientOcclusion == AmbientOcclusionQuality.HIGH) {
-                    View.QualityLevel.HIGH
-                } else {
-                    View.QualityLevel.MEDIUM
+            )
+
+            // Bloom
+            view.setBloomOptions(
+                View.BloomOptions().apply {
+                    enabled = settings.bloomEnabled
+                    strength = settings.bloomStrength.coerceIn(0f, 0.5f)
+                    quality = View.QualityLevel.MEDIUM
                 }
-                radius = AO_RADIUS
-            }
-        )
+            )
 
-        // Bloom
-        view.setBloomOptions(
-            View.BloomOptions().apply {
-                enabled = settings.bloomEnabled
-                strength = settings.bloomStrength.coerceIn(0f, 0.5f)
-                quality = View.QualityLevel.MEDIUM
+            // Anti-aliasing (the three strategies are mutually exclusive)
+            val msaa = View.MultiSampleAntiAliasingOptions()
+            val taa = View.TemporalAntiAliasingOptions()
+            when (settings.antiAliasing) {
+                AntiAliasingMode.NONE -> view.antiAliasing = View.AntiAliasing.NONE
+                AntiAliasingMode.FXAA -> view.antiAliasing = View.AntiAliasing.FXAA
+                AntiAliasingMode.MSAA_4X -> {
+                    view.antiAliasing = View.AntiAliasing.NONE
+                    msaa.enabled = true
+                    msaa.sampleCount = 4
+                }
+                AntiAliasingMode.TAA -> {
+                    view.antiAliasing = View.AntiAliasing.NONE
+                    taa.enabled = true
+                    taa.sharpness = 0.25f
+                }
             }
-        )
+            view.setMultiSampleAntiAliasingOptions(msaa)
+            view.setTemporalAntiAliasingOptions(taa)
 
-        // Anti-aliasing (the three strategies are mutually exclusive)
-        val msaa = View.MultiSampleAntiAliasingOptions()
-        val taa = View.TemporalAntiAliasingOptions()
-        when (settings.antiAliasing) {
-            AntiAliasingMode.NONE -> view.antiAliasing = View.AntiAliasing.NONE
-            AntiAliasingMode.FXAA -> view.antiAliasing = View.AntiAliasing.FXAA
-            AntiAliasingMode.MSAA_4X -> {
-                view.antiAliasing = View.AntiAliasing.NONE
-                msaa.enabled = true
-                msaa.sampleCount = 4
+            // Shadow look (map size / contact shadows live on the key light entity)
+            view.setShadowType(if (settings.softShadows) View.ShadowType.PCSS else View.ShadowType.PCF)
+
+            // Depth of field, focused on the model
+            view.setDepthOfFieldOptions(
+                View.DepthOfFieldOptions().apply {
+                    enabled = settings.depthOfFieldEnabled
+                    maxApertureDiameter = 0.01f
+                }
+            )
+            if (settings.depthOfFieldEnabled) {
+                // 对焦距离是 Camera 级属性：手机端唯一相机，循环内重复执行幂等；
+                // XR 双眼相机由 C7 渲染层逐帧接管位姿，且路线 A（§3.3）关闭
+                // 后处理、DOF 本就不生效，这里保持主相机读写即可。
+                val eye = FloatArray(3)
+                modelViewer.camera.getPosition(eye)
+                val dx = eye[0] - MODEL_CENTER[0]
+                val dy = eye[1] - MODEL_CENTER[1]
+                val dz = eye[2] - MODEL_CENTER[2]
+                modelViewer.camera.setFocusDistance(sqrt(dx * dx + dy * dy + dz * dz))
             }
-            AntiAliasingMode.TAA -> {
-                view.antiAliasing = View.AntiAliasing.NONE
-                taa.enabled = true
-                taa.sharpness = 0.25f
+
+            // HDR color buffer is required for bloom/tone mapping to behave
+            view.renderQuality = view.renderQuality.apply {
+                hdrColorBuffer = View.QualityLevel.HIGH
             }
-        }
-        view.setMultiSampleAntiAliasingOptions(msaa)
-        view.setTemporalAntiAliasingOptions(taa)
-
-        // Shadow look (map size / contact shadows live on the key light entity)
-        view.setShadowType(if (settings.softShadows) View.ShadowType.PCSS else View.ShadowType.PCF)
-
-        // Depth of field, focused on the model
-        view.setDepthOfFieldOptions(
-            View.DepthOfFieldOptions().apply {
-                enabled = settings.depthOfFieldEnabled
-                maxApertureDiameter = 0.01f
+            view.dynamicResolutionOptions = view.dynamicResolutionOptions.apply {
+                enabled = false
             }
-        )
-        if (settings.depthOfFieldEnabled) {
-            val eye = FloatArray(3)
-            modelViewer.camera.getPosition(eye)
-            val dx = eye[0] - MODEL_CENTER[0]
-            val dy = eye[1] - MODEL_CENTER[1]
-            val dz = eye[2] - MODEL_CENTER[2]
-            modelViewer.camera.setFocusDistance(sqrt(dx * dx + dy * dy + dz * dz))
-        }
-
-        // HDR color buffer is required for bloom/tone mapping to behave
-        view.renderQuality = view.renderQuality.apply {
-            hdrColorBuffer = View.QualityLevel.HIGH
-        }
-        view.dynamicResolutionOptions = view.dynamicResolutionOptions.apply {
-            enabled = false
         }
 
         // MToon materials output linear color and count on the grading pass
@@ -1195,9 +1332,113 @@ internal class SoulLinkRenderer(
             .quality(ColorGrading.QualityLevel.HIGH)
             .toneMapper(toneMapper)
             .build(engine)
-        modelViewer.view.setColorGrading(grading)
+        // LUT 只建一次，逐 View 挂载（手机 1 个；XR 两眼共享同一实例，C5）
+        for (view in targetViews()) view.setColorGrading(grading)
         colorGrading?.let { engine.destroyColorGrading(it) }
         colorGrading = grading
+    }
+
+    // ── XR 模式挂载缝（docs/xr-openxr-feasibility.md §6 S0.3；C8 正式化在 P1）──
+    // SoulLinkRenderer 是 internal 类，XR 宿主经同模块的 XrAvatarMount（corelib.xr
+    // 公共桥）驱动本节 API。全部为 xrMode=true 路径，手机端不触及。
+
+    /** 等身标定 k（§3.4）：transformToUnitCube 的缩放系数（hips 链实测口径，
+     *  :2685 hipsRenderScale）。须在模型加载 + 变换 commit 之后读（该方法
+     *  注释的「运行帧」前提）。s = 1/k。 */
+    internal fun hipsRenderScaleK(): Float = hipsRenderScale()
+
+    /** MToon 材质换装是否已生效（GlbMToon.patchGlb + MToonApplier，表情/描边
+     *  渲染正确的前提之一；morph 权重补丁 GlbMorphPatcher 在 loadModelBytes
+     *  无条件先跑）。 */
+    internal val isMtoonActive: Boolean get() = mtoonActive
+
+    /** VRMA idle 循环是否在播（真机日志判据:模型加载后 idle 拉起）。 */
+    internal val vrmaIdlePlaying: Boolean get() = vrmaEngine?.isActive() == true
+
+    /** 装配期变换提交（ hipsRenderScaleK 读取前提；与 tick :809 同一 API）。 */
+    internal fun commitXrLoadTransforms() {
+        modelViewer.engine.transformManager.commitLocalTransformTransaction()
+    }
+
+    /**
+     * 诊断:hips 世界平移（XR 装配期「idle 播放」探针——两采样点位移 ≠ 0 即
+     * VRMA idle 确实在驱动骨骼）。须在 tick/commit 之后读（已 commit 口径）。
+     */
+    internal fun hipsWorldTranslationForXr(out: FloatArray) {
+        out[0] = 0f; out[1] = 0f; out[2] = 0f
+        val hips = vrmaEngine?.let { engineHipsEntity(it) } ?: return
+        val inst = modelViewer.engine.transformManager.getInstance(hips)
+        if (inst == 0) return
+        val m = FloatArray(16)
+        modelViewer.engine.transformManager.getWorldTransform(inst, m)
+        out[0] = m[12]; out[1] = m[13]; out[2] = m[14]
+    }
+
+    /** §3.3 透明背景:skybox (0,0,0,0)。View 侧 TRANSLUCENT 由 XrStereoRenderer
+     *  置；层标志 BLEND_TEXTURE_SOURCE_ALPHA 由 XR 宿主置。 */
+    internal fun applyXrTransparentSkybox() {
+        skyboxManager?.setColor(floatArrayOf(0f, 0f, 0f, 0f))
+    }
+
+    /** C5:写入双眼 View（左→右）并重推全套观感（applyRenderSettings 内部对
+     *  xrTargetViews 列表逐 View 应用）。路线 A 的 View.isPostProcessingEnabled
+     *  =false 由 XrStereoRenderer 置好，本类观感设置不改它。 */
+    internal fun attachXrEyeViews(views: List<View>) {
+        xrTargetViews = views
+        applyRenderSettings(renderSettings)
+    }
+
+    /** XR 渲染层用的场景与 renderer（§3.2:XR 模式不调 ModelViewer.render()，
+     *  用 modelViewer.renderer 照常渲双眼）。 */
+    internal val xrFilamentScene: Scene get() = modelViewer.scene
+    internal val xrFilamentRenderer: com.google.android.filament.Renderer get() = modelViewer.renderer
+
+    /** 当前资产（XrAvatarMount 落地计算用;null = 未加载）。 */
+    internal val xrFilamentAsset: FilamentAsset? get() = modelViewer.asset
+
+    /** 引擎（XrAvatarMount 落地/标定计算用）。 */
+    internal fun engineForXr(): Engine = modelViewer.engine
+
+    /** avatar 异步资源进度 [0,1]（XR 资源泵诊断;-1 = 未绑定）。 */
+    internal val xrAvatarLoadProgress: Float
+        get() = xrResourceLoader?.asyncGetLoadProgress() ?: -1f
+
+    /**
+     * XR 资源泵（C1 主构造的必要补丁，S0 spike 权宜）。ModelViewer 的
+     * `resourceLoader.asyncUpdateLoad()` + `populateScene()` 都是 private 且
+     * 只由 render() 驱动；XR 模式不调 render()，故反射取内部 ResourceLoader
+     * 逐帧泵（进度 100% 后按 ResourceLoader 文档是无害空操作），renderable
+     * 经公开 API popRenderables 自行收编进 scene（ModelViewer.populateScene
+     * 同款循环，略去 setScreenSpaceContactShadows——那是手机端 DOF 接触阴影，
+     * 路线 A 无后处理不适用）。字段按 1.68.3 源码锁定（pin 版本），C3/C8
+     * 正式化时改为自有加载对（Stage 同款）即可整体删除。
+     */
+    private var xrResourceLoader: ResourceLoader? = null
+    private var xrResourceLoaderBound = false
+
+    private fun pumpAvatarLoadXr() {
+        if (!xrResourceLoaderBound) {
+            xrResourceLoaderBound = true
+            xrResourceLoader = try {
+                val field = ModelViewer::class.java.getDeclaredField("resourceLoader")
+                field.isAccessible = true
+                field.get(modelViewer) as? ResourceLoader
+            } catch (t: Throwable) {
+                android.util.Log.e("SoulLinkRenderer", "XR 资源泵绑定失败(模型将不可见)", t)
+                null
+            }
+        }
+        xrResourceLoader?.asyncUpdateLoad()
+        val asset = modelViewer.asset ?: return
+        var count: Int
+        do {
+            count = asset.popRenderables(sceneReadyRenderables)
+            if (count > 0) {
+                modelViewer.scene.addEntities(sceneReadyRenderables.take(count).toIntArray())
+            }
+        } while (count > 0)
+        // ModelViewer.populateScene 同款:灯实体随泵收编
+        modelViewer.scene.addEntities(asset.lightEntities)
     }
 
     /**
@@ -2239,7 +2480,11 @@ internal class SoulLinkRenderer(
 
     private fun startRendering() {
         isRendering = true
-        Choreographer.getInstance().postFrameCallback(choreoCallback)
+        // §3.2:XR 模式不自投递 Choreographer——由 XR 帧驱动 tick()（XrAvatarMount.tick），
+        // 免得一帧算两遍；手机路径不变。
+        if (!xrMode) {
+            Choreographer.getInstance().postFrameCallback(choreoCallback)
+        }
     }
 
     private fun stopRendering() {
@@ -2273,6 +2518,23 @@ internal class SoulLinkRenderer(
     override fun onDestroy(owner: LifecycleOwner) {
         if (destroyed || !surfaceView.isAttachedToWindow) return
         destroyed = true
+        teardownRenderingState()
+    }
+
+    /**
+     * XR 模式销毁（XrAvatarMount.destroy 调用）：XR 的 SurfaceView 是未挂窗的
+     * assets 载体（C1 主构造无 detach listener、无人替我们 engine.destroy），
+     * [onDestroy] 的 isAttachedToWindow 护栏在此不适用。幂等；只清 Filament
+     * 侧资产，**engine 归 XR 宿主销毁**（§10 #9:停 XR 循环 → 本方法 → 宿主
+     * engine.destroy() → xrDestroySwapchain）。
+     */
+    internal fun destroyForXr() {
+        if (destroyed) return
+        destroyed = true
+        teardownRenderingState()
+    }
+
+    private fun teardownRenderingState() {
         stopRendering()
         shotSteering = false
         activeShot = null
@@ -2327,6 +2589,56 @@ internal class SoulLinkRenderer(
         colorGrading?.let { engine.destroyColorGrading(it) }
         colorGrading = null
         appliedToneMapping = null
+        if (xrMode) {
+            destroyModelViewerInternalsForXr()
+        }
+    }
+
+    /**
+     * XR 模式 ModelViewer 内部资产的兜底销毁(docs/xr-openxr-feasibility.md
+     * §10 #9「无视图的 ModelViewer 没有 detach 监听兜底」)。手机端这些对象由
+     * SurfaceView detach listener 销毁(上游 1.68.3 ModelViewer.kt:361-395);
+     * XR 模式走 (engine, uiHelper) 主构造**不绑视图**(无 detach listener),
+     * 不在此销毁则每次 XR 会话进出(Activity onDestroy→重建)泄漏一批 gltfio
+     * native 对象——ResourceLoader/AssetLoader/MaterialProvider 均无 finalize,
+     * destroy() 是释放 native peer 的唯一途径——以及 renderer/view/scene/
+     * camera/light。销毁序镜像上游 detach listener(gltfio loader 对为 private
+     * 字段,反射取,与 xrResourceLoader 泵同款权宜;字段名按 pin 的 1.68.3 源码
+     * 锁定)。**不含 engine.destroy()**——引擎归 XR 宿主(§10 #9:停 XR 循环 →
+     * XrStereoRenderer.destroy → 本方法 → 宿主 engine.destroy() →
+     * xrDestroySwapchain)。
+     */
+    private fun destroyModelViewerInternalsForXr() {
+        val mv = modelViewer
+        mv.indirectLightCubemap?.let { mv.engine.destroyTexture(it) }
+        mv.indirectLightCubemap = null
+        mv.skyboxCubemap?.let { mv.engine.destroyTexture(it) }
+        mv.skyboxCubemap = null
+        try {
+            val mvClass = ModelViewer::class.java
+            val assetLoaderField = mvClass.getDeclaredField("assetLoader")
+            assetLoaderField.isAccessible = true
+            val providerField = mvClass.getDeclaredField("materialProvider")
+            providerField.isAccessible = true
+            val resourceLoaderField = mvClass.getDeclaredField("resourceLoader")
+            resourceLoaderField.isAccessible = true
+            (assetLoaderField.get(mv) as? AssetLoader)?.destroy()
+            (providerField.get(mv) as? MaterialProvider)?.destroyMaterials()
+            (providerField.get(mv) as? MaterialProvider)?.destroy()
+            (resourceLoaderField.get(mv) as? ResourceLoader)?.destroy()
+        } catch (t: Throwable) {
+            android.util.Log.e("SoulLinkRenderer", "XR ModelViewer 内部 loader 销毁失败", t)
+        }
+        // 泵持有的正是上面销毁的 ResourceLoader,置空防 teardown 后误用
+        xrResourceLoader = null
+        val engine = mv.engine
+        engine.destroyEntity(mv.light)
+        engine.destroyRenderer(mv.renderer)
+        engine.destroyView(mv.view)
+        engine.destroyScene(mv.scene)
+        engine.destroyCameraComponent(mv.camera.entity)
+        EntityManager.get().destroy(mv.camera.entity)
+        EntityManager.get().destroy(mv.light)
     }
 
     // ── Spring Bone API ──────────────────────────────────────────────────

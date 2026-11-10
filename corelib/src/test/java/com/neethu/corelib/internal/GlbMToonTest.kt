@@ -284,6 +284,56 @@ class GlbMToonTest {
     }
 
     @Test
+    fun `patch only duplicates visible outlines and retains surface layouts`() {
+        val gltfJson = json(
+            """{
+                "nodes": [{"name": "Mixed", "mesh": 0}, {"name": "Hair", "mesh": 1}],
+                "meshes": [
+                    {"primitives": [{"material": 0}, {"material": 1}, {"material": 2}, {"material": 3}]},
+                    {"primitives": [{"material": 1}, {"material": 2}]}
+                ]
+            }""",
+        )
+        val materials = mapOf(
+            0 to mtoonParams(),
+            1 to mtoonParams().copy(outlineWidthMode = "none"),
+            2 to mtoonParams().copy(outlineWidthFactor = 0f),
+        )
+        val glb = ByteBuffer.wrap(buildGlb(gltfJson.toString()))
+
+        val (patched, layouts) = GlbMToon.patchGlb(glb, gltfJson, materials)
+        val meshes = GlbMToon.readJson(patched)!!.getAsJsonArray("meshes")
+        assertEquals(5, meshes[0].asJsonObject.getAsJsonArray("primitives").size())
+        assertEquals(2, meshes[1].asJsonObject.getAsJsonArray("primitives").size())
+        assertEquals(
+            listOf(GlbMToon.PrimLayout(0, 0, 1), GlbMToon.PrimLayout(1, 2, -1),
+                GlbMToon.PrimLayout(2, 3, -1), GlbMToon.PrimLayout(3, 4, -1)),
+            layouts[0]!!.prims,
+        )
+        // No-outline mesh still carries its MToon material indices and surface
+        // slots to MToonApplier, so its surfaces are not left as PBR.
+        assertEquals(listOf("Hair"), layouts[1]!!.nodeNames)
+        assertEquals(listOf(GlbMToon.PrimLayout(1, 0, -1), GlbMToon.PrimLayout(2, 1, -1)),
+            layouts[1]!!.prims)
+    }
+
+    @Test
+    fun `patch preserves original buffer and surface layouts when no outlines exist`() {
+        val gltfJson = json(
+            """{"nodes": [{"name": "Hair", "mesh": 0}],
+                "meshes": [{"primitives": [{"material": 0}, {"material": 1}]}]}""",
+        )
+        val glb = ByteBuffer.wrap(buildGlb(gltfJson.toString()))
+        val materials = mapOf(0 to mtoonParams().copy(outlineWidthMode = "none"))
+
+        val (patched, layouts) = GlbMToon.patchGlb(glb, gltfJson, materials)
+
+        assertTrue(patched === glb)
+        assertEquals(listOf(GlbMToon.PrimLayout(0, 0, -1), GlbMToon.PrimLayout(1, 1, -1)),
+            layouts[0]!!.prims)
+    }
+
+    @Test
     fun `patch without mtoon materials returns input unchanged`() {
         val gltfJson = json(
             """{"nodes": [{"name": "Body", "mesh": 0}],
@@ -325,7 +375,9 @@ class GlbMToonTest {
 
     // ── helpers ──────────────────────────────────────────────────────────
 
-    private fun mtoonParams() = GlbMToon.MToonParams(name = "Test")
+    private fun mtoonParams() = GlbMToon.MToonParams(
+        name = "Test", outlineWidthMode = "worldCoordinates", outlineWidthFactor = 0.01f,
+    )
 
     private fun assertSameBuffer(a: ByteBuffer, b: ByteBuffer) {
         // patchGlb 原样返回时 a===b，position 共享——先各自快照再比

@@ -154,11 +154,11 @@ internal object GlbMToon {
         if (json == null || parseMaterials(json).isEmpty()) RenderMode.PBR else RenderMode.MTOON
 
     /**
-     * Duplicate the MToon primitives of every mesh that is referenced by a
-     * **named** node, so [MToonApplier] can find the renderable via
-     * `getFirstEntityByName`. Returns the rebuilt GLB (JSON chunk rewritten,
-     * BIN chunk byte-identical) and the per-mesh layouts. Returns the input
-     * untouched when there is nothing to duplicate.
+     * Build layouts for MToon primitives on meshes referenced by a **named**
+     * node, and duplicate only those with a visible outline. Layouts must also
+     * include meshes with no outlines, so [MToonApplier] can replace their
+     * surface materials. The BIN chunk is left byte-identical; when no
+     * primitives need duplication the original buffer is returned.
      */
     fun patchGlb(glb: ByteBuffer, json: JsonObject, materials: Map<Int, MToonParams>): Pair<ByteBuffer, Map<Int, MeshLayout>> {
         val nodes = json.getAsJsonArray("nodes")
@@ -175,6 +175,7 @@ internal object GlbMToon {
         }
 
         val layouts = HashMap<Int, MeshLayout>()
+        var modified = false
         meshes.forEachIndexed { meshIdx, meshEl ->
             val mesh = meshEl.asJsonObject
             val prims = mesh.getAsJsonArray("primitives") ?: return@forEachIndexed
@@ -190,19 +191,23 @@ internal object GlbMToon {
                 val surfaceIndex = newPrims.size()
                 newPrims.add(prim)
                 val matIdx = prim.get("material")?.takeIf { it.isJsonPrimitive }?.asInt ?: -1
-                if (materials.containsKey(matIdx)) {
+                val params = materials[matIdx]
+                if (params != null && params.outlineWidthMode != "none" && params.outlineWidthFactor > 0f) {
                     newPrims.add(prim.deepCopy())
                     layout.add(PrimLayout(matIdx, surfaceIndex, surfaceIndex + 1))
                 } else {
                     layout.add(PrimLayout(matIdx, surfaceIndex, -1))
                 }
             }
-            if (layout.any { it.outlineIndex >= 0 }) {
-                mesh.add("primitives", newPrims)
+            if (layout.any { materials.containsKey(it.materialIndex) }) {
                 layouts[meshIdx] = MeshLayout(nodeNames, layout)
+                if (layout.any { it.outlineIndex >= 0 }) {
+                    mesh.add("primitives", newPrims)
+                    modified = true
+                }
             }
         }
-        if (layouts.isEmpty()) return glb.also { it.rewind() } to emptyMap()
+        if (!modified) return glb.also { it.rewind() } to layouts
 
         return rebuildGlb(glb, json) to layouts
     }

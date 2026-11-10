@@ -421,6 +421,16 @@ internal class VrmSpringBoneManager(
      * Update spring bone simulation. Call after animation update, before render.
      * @param deltaTime Seconds since last frame, clamped to [0.001, 0.05].
      */
+    /** 子步进目标(2026-11-10 XR 调优):update() 内以 ceil(dt·targetHz) 做子步,
+     *  默认 120Hz。XR 桥(XrAvatarMount)经 SoulLink 透传设 45:dt 27.8ms→2 步、
+     *  13.9ms→1 步,弹簧块 9~10ms 降一半以上(剖析见 SoulLinkRenderer)。 */
+    @Volatile var substepTargetHz: Float = 120f
+
+    /** 碰撞体总开关(2026-11-10 XR A/B):false=跳过模型自带+外部碰撞体遍历。
+     *  动机:转头时发丝链激烈甩动疑为碰撞体互推失稳(豆包头发频闪同病),
+     *  关碰撞体即可与「弹簧开但无碰撞」对照定位。 */
+    @Volatile var collidersEnabled: Boolean = true
+
     fun update(deltaTime: Float) {
         if (!isEnabled || !isInitialized) return
 
@@ -444,10 +454,10 @@ internal class VrmSpringBoneManager(
             }
         }
 
-        // Substep the integration so no single step exceeds ~1/120 s: a long frame
-        // (jank) would otherwise inject an outsized inertia/stiffness step into the
-        // Verlet state and send the chains flailing.
-        val steps = max(1, kotlin.math.ceil(deltaTime * 120.0).toInt().coerceAtMost(8))
+        // Substep the integration so no single step exceeds ~1/substepTargetHz: a
+        // long frame (jank) would otherwise inject an outsized inertia/stiffness
+        // step into the Verlet state and send the chains flailing.
+        val steps = max(1, kotlin.math.ceil(deltaTime * substepTargetHz).toInt().coerceAtMost(8))
         val sdt = deltaTime / steps
         repeat(steps) { stepSprings(sdt, tm) }
 
@@ -593,8 +603,8 @@ internal class VrmSpringBoneManager(
                 // ── Length Constraint ──
                 nextTail = constrainLength(headPos, nextTail, state.boneLength)
 
-                // ── Collision ──
-                for (collider in spring.colliders) {
+                // ── Collision(总开关 collidersEnabled,XR A/B 用)──
+                for (collider in if (collidersEnabled) spring.colliders else emptyList()) {
                     val colliderEntity = nodeEntities[collider.nodeIndex]
                     if (colliderEntity == null || colliderEntity == 0) continue
                     val colliderInstance = tm.getInstance(colliderEntity)
@@ -615,7 +625,7 @@ internal class VrmSpringBoneManager(
                 // External colliders (accessory experiment): the sphere rides the
                 // registered bone entity's world transform; offset/radius are
                 // bone-local units resolved by the same math as model colliders.
-                for (ext in externalColliders) {
+                for (ext in if (collidersEnabled) externalColliders else emptyList()) {
                     val extInstance = tm.getInstance(ext.entity)
                     if (extInstance == 0) continue
                     val extWorldMat = FloatArray(16)
