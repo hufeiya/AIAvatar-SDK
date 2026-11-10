@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- PICO OpenXR 宿主清单(docs/xr-openxr-feasibility.md §4.3/§4.4):
+     pvr.app.type=vr + IMMERSIVE_HMD 类别是 Pico runtime 认沉浸应用的硬条件 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- P1 PTT 语音(docs §5)与后续云 ASR;S0 先声明 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- 头部 6DoF 追踪为硬前提 -->
+    <uses-feature android:name="android.hardware.vr.headtracking"
+        android:required="true"
+        android:version="1" />
+
+    <application
+        android:label="AIAvatarXR"
+        android:allowBackup="false">
+
+        <!-- PICO:声明为 VR 应用,否则 runtime 拒绝沉浸会话 -->
+        <meta-data android:name="pvr.app.type" android:value="vr" />
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:screenOrientation="landscape">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <!-- Khronos 标准:标记为 OpenXR 沉浸应用 -->
+                <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
