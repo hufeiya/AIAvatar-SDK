@@ -34,7 +34,11 @@ Java_com_neethu_avatarxr_OpenXrHost_nativeCreate(JNIEnv* env, jobject /*thiz*/,
     if (env->ExceptionCheck()) return 0;
     xrSetupPassthrough(env);
     env->ExceptionClear();
-    LOGI("nativeCreate 完成:instance/session/spaces/swapchain/passthrough 全部就绪,handle=%p",
+    // 契约 B 手柄输入:动作集+绑定建议+attach+action space。失败只降级打日志,
+    // 绝不影响会话/渲染(ExceptionClear 兜底)
+    xrInputSetup(env);
+    env->ExceptionClear();
+    LOGI("nativeCreate 完成:instance/session/spaces/swapchain/passthrough/input 全部就绪(输入可降级),handle=%p",
          (void*)&g_app);
     return reinterpret_cast<jlong>(&g_app);
 }
@@ -78,6 +82,21 @@ Java_com_neethu_avatarxr_OpenXrHost_nativeSetOpaqueLayer(JNIEnv* /*env*/, jobjec
     app().opaqueLayer = on;
     LOGI("opaqueLayer = %s(诊断:%s alpha 混合层)", on ? "true" : "false",
          on ? "已去掉" : "带");
+}
+
+// 契约 B:OpenXrHost 在 nativeCreate 成功后把 XrInputDispatcher 交给 C++
+// (GlobalRef 换手,退役引用由 XR 线程下一帧轮询前回收)。传 null 清除。
+// 之后每帧轮询由 C++ 调 dispatcher 的 dispatchButton/dispatchJoystick/
+// dispatchPose(原始状态),事件沿提取与监听者回调都在 Kotlin 侧。
+JNIEXPORT void JNICALL
+Java_com_neethu_avatarxr_OpenXrHost_nativeSetInputListener(JNIEnv* env, jobject /*thiz*/,
+                                                           jlong handle, jobject dispatcher) {
+    if (handle != reinterpret_cast<jlong>(&g_app)) {
+        jclass cls = env->FindClass("java/lang/IllegalStateException");
+        if (cls) env->ThrowNew(cls, "nativeSetInputListener: handle 无效");
+        return;
+    }
+    xrInputSetDispatcher(env, dispatcher);
 }
 
 // 一眼的目标信息(S0.2 宿主建 Filament RT 池用):
@@ -124,6 +143,10 @@ Java_com_neethu_avatarxr_OpenXrHost_nativeStop(JNIEnv* env, jobject /*thiz*/, jl
     xrDestroyPassthrough(env);
     env->ExceptionClear();
     xrDestroyEyeSwapchains(env);
+    env->ExceptionClear();
+    // 契约 B 输入资源(action spaces + action set + 分发器 GlobalRef):
+    // 必须先于 xrDestroySession(xrDestroySpace/actionSet 依赖会话存活)
+    xrInputShutdown(env);
     env->ExceptionClear();
     if (app().viewSpace != XR_NULL_HANDLE) xrDestroySpace(app().viewSpace);
     if (app().stageSpace != XR_NULL_HANDLE) xrDestroySpace(app().stageSpace);

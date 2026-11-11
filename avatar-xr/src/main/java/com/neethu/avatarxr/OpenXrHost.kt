@@ -93,6 +93,19 @@ class OpenXrHost(
     /** 主线程渲染面;onReady 之后由 app 写入(XR 线程读,@Volatile 换手)。 */
     @Volatile var frameSink: XrFrameSink? = null
 
+    /**
+     * C++→Kotlin 输入分发桥(契约 B):C++ 每帧轮询把原始动作状态投进这里,
+     * 按下/松开事件沿提取与监听者异常隔离在 [XrInputDispatcher](纯 JVM,可单测)。
+     */
+    private val inputDispatcher = XrInputDispatcher { line -> Log.w(LOG_TAG, line) }
+
+    /** 手柄输入监听(契约 B):事件在 XR 线程回调,消费方自行切主线程。 */
+    @Volatile var inputListener: XrInputListener? = null
+        set(value) {
+            field = value
+            inputDispatcher.listener = value
+        }
+
     /** stop() 可取消排队中的回调,不能取消已经取得图像写入权的渲染。 */
     @Volatile private var pendingRender: FrameRenderHandoff<SinkResult>? = null
 
@@ -157,6 +170,9 @@ class OpenXrHost(
             return
         }
         listener?.onLog("nativeCreate OK")
+        // 契约 B:C++ 持分发器 GlobalRef,每帧轮询把原始动作状态投进
+        // inputDispatcher(沿提取在 Kotlin),再回调 inputListener(XR 线程)。
+        nativeSetInputListener(handle, inputDispatcher)
         // onReady 投主线程:实现方建 Filament Engine/渲染器并 set frameSink
         val readyInfo = SessionInfo(
             eglContext = egl.contextObject(),
@@ -335,6 +351,7 @@ class OpenXrHost(
     private external fun nativeEndXRFrame(handle: Long, rendered: Boolean): Int
     private external fun nativeGetEyeInfo(handle: Long, eye: Int): IntArray?
     private external fun nativeGetColorFormat(handle: Long): Long
+    private external fun nativeSetInputListener(handle: Long, dispatcher: XrInputDispatcher?)
     private external fun nativeStop(handle: Long)
 
     /** 诊断旋钮(§10 五轮):true=投影层置 0 层标志(不透明,盖住透视层)。 */

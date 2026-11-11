@@ -194,3 +194,81 @@ adb tcpip 5555 && adb shell ip -f inet addr show wlan0 && adb connect <ip>:5555
 OpenXR 会话/透视/swapchain 全链 ✅ · Filament 双目渲染到 swapchain ✅ · MToon VRM 等身渲染(静止)✅ · 世界锁定(静止/平移)✅ · 走近绕行 ✅ · 72Hz 锁定+相位锁定 ✅ · 出生点跟随用户 ✅ · 全量单测+编译门禁绿 ✅ · 平台坑清单(§3)✅
 
 **一句话现状:距离「能安心给人看的 S0」只差转头抖动这一个 bug;所有基础设施、测量仪器、A/B 旋钮都已就位,勿推倒重来。**
+
+---
+
+## P1 批次一(2026-11-10)
+
+> P1 第一批交付:交互与接缝主体。完成项 = C4 对视接缝、C6 虚拟地面+安全区、OpenXR 手柄输入、xrapp 接大脑/PTT/指地走/「过来」/对视、XR_CMD 扩展、FeatureFlags、push-api-keys 参数化;批次二遗留 = 空间音频 v1、C7 完整版(接影地面/灯光跟随/曝光同步)、C3 RenderSurface、帧节拍优化+72Hz G2 复测(方案文档 §4.2/§6 表已同步标注状态)。门禁全绿;真机冒烟 3 轮,第 1、2 轮暴露缺陷当场修复复测,第 3 轮五项全过。
+
+### 改动清单
+
+**corelib(契约 A + C4/C6;新增 5 文件 + 2 个单测)**
+
+- `internal/CameraPoseSource.kt`(新):相机位姿来源接口(lookAt/projectToScreen/景深/曝光/运镜开关五面)+ 手机实现 `ManipulatorCameraPoseSource`(逐位委托原 cameraManipulator 读取面);`xr/XrHeadCameraPoseSource.kt`(新):XR 侧双眼中点+半球对齐 nlerp 合成头部位姿,读时经 XrWorldMapping 活映射。SoulLinkRenderer 9 组直读位姿点全部收口(VFX 朝向/手柄相对方向/剖切×2/对视根 cameraLookAt→FaceDriver `GazeMode.CAMERA`/projectToScreen/运镜×3/景深/skybox 曝光);XR 停用面:projectToScreen 恒 null(消费方「视锥外=隐藏」通道)、景深 no-op、cinematicShotsEnabled=false、曝光=双眼相机同款常量(`XrStereoRenderer.kt:641-643`)。
+- `internal/BoundsWalls.kt`(新,纯 JVM):`walkSceneGuardPassed`(sceneLoaded||virtualFloor)+ 地板薄板 + STAGE 矩形→四墙碰撞体(h=2.6m/厚 0.1m);`SoulLinkRenderer.setVirtualFloor`(`:1468`,attach 地板+墙/关闭复位)+ NO_SCENE 守卫 `startWalk`/`startStrafe` 改走 walkSceneGuardPassed(`:3267,:3357`;手机端 virtualFloorEnabled 恒 false,行为逐位不变)。
+- `xr/XrAvatarMount.kt`:契约 A 六方法逐字落地——setVirtualFloor `:314`/virtualFloorYStage `:326`/walkToStage `:337`/comeToUser `:375`/reanchorToHead `:404`/isWalking `:421`;装配缝 bindStereoRenderer `:294`、cameraLookAt `:429`、setWalkGait `:533`、onWalkFinished;走动经 `soulLink.startWalk`(LocomotionEngine 手机链,STAGE 米经 mapPoint 换算),到达转身经 onWalkFinished 钩调 `turnTo`。
+- `xr/XrStereoRenderer.kt`:新增 `onStereoFrame` 观察者(`:113`,`renderFrame` 开头、t0 之前,不进任何 tick 分段,G5 口径不变)+ EXPOSURE 三常量;`xr/XrHeadCameraPoseSource` 头部位姿由此喂入。
+- tickStride/springStride 现值零改动(XrAvatarMount init 仍 2L/2L);新单测 `BoundsWallsTest`(10 项)、`CameraPoseSourceTest`(6 项)。
+
+**avatar-xr(契约 B 手柄输入;新增 xr_input.cpp + 2 个 Kotlin 文件 + 1 个单测)**
+
+- `cpp/xr_input.cpp`(新):动作集 player = primary/trigger/grip 布尔 + joystick vector2f + 双手 aim pose(全挂 `/user/hand/{left,right}` subaction);绑定探测三候选——khr/simple_controller 保底 → pico/neo3_controller → oculus/touch_controller,每个候选 `xrSuggestInteractionProfileBindings` 结果落 `[XR-INPUT]` 日志(不静默),`xrGetCurrentInteractionProfile` dump 左右手生效 profile(手柄识别事件+首个 FOCUSED 帧各一次,`xr_session.cpp` 挂事件钩);任一失败只 `input.enabled=false` 降级,会话/渲染照常。每帧轮询挂 `xrBeginXRFrame` 内 `xrBeginFrame` 之后(`xr_frame.cpp`,帧泵结构未动);`jni_bridge.cpp` 加 `nativeSetInputListener` 入口,`nativeStop` 在 `xrDestroySession` 之前销毁 action spaces/action set/分发器 GlobalRef。
+- Kotlin:`XrInputEvents.kt`(新,契约 B 接口逐字)、`XrInputDispatcher.kt`(新,纯 JVM:状态沿提取、isActive=false 清理卡住按下防 PTT 卡死、监听回调整体 try-catch 异常隔离)、`OpenXrHost` 加 `@Volatile var inputListener` 注入口(事件在 XR 线程回调,消费方自行切主线程;帧泵时序零改动)。
+- 单测 `XrInputDispatcherTest`(12 项:沿提取/卡住按下清理/首观察/双手独立/异常隔离后链路存活等)。
+- **冒烟期修复**:poseAction 由 `input/grip/pose` 改绑 `input/aim/pose`——第 1 轮指地走全被「dy≥0」守卫拒的根因(grip pose 的 −Z 基本水平,aim pose 的 −Z 才是指向);现文件头即 aim 语义(`xr_input.cpp:3`,绑定 `:187-188,:208-209`)。
+
+**xrapp(宿主 8 新文件)+ 工具**
+
+- `XrBrainHost.kt`(新):主线程装配期建 `AvatarSession` 接大脑(照抄 SimpleDemo 形态);Key 与 app 同读 demo_settings 同名键(`XrAiPrefs.kt` 新,解析委托 facade 正本);LLM=OpenAI 兼容 + TTS 按引擎五分支 + 云端 ASR(Pico 无 GMS,prefs 的 SYSTEM 值忽略并打日志);失败可观察(initError/lastError/lastNotice 进 logcat + XR_CMD state)。
+- `XrVoiceInput.kt`(新):PTT 录音 AAC/m4a/16kHz 单声道,`VOICE_COMMUNICATION` 音源(硬件 AEC);半双工只挡 SPEAKING(THINKING 仍允许,松手 send 会 supersede 当前轮——与手机端「按下即 interrupt」不同,有意为之)。
+- `XrInteraction.kt`(新):实现契约 B `XrInputListener`,XR 线程事件切主线程;右手握把+扳机 = 射线指地 `walkToStage(x,z,true)`(射线与 `virtualFloorYStage()` 平面求交),左手握把+扳机 = `reanchorToHead()`,A 键 = PTT。
+- `XrCommands.kt`(新):XR_CMD 扩展 `state`(XR-STATE| 前缀)/`send_chat`/`speak`/`walk_to <x> <z>`/`come`/`floor ±cm`/`scale <f>`/`play_anim <id>`/`help`;`place` 改走契约 A `reanchorToHead` 收口;多词参数=首个空白后整段+成对引号剥离。
+- `XRFeatureFlags.kt`(新):`XR_PASSTHROUGH=true`、`XR_SPATIAL_AUDIO=false`、`XR_SHADOW_CATCHER=false`(后两者标注批次二),进启动日志与 state。
+- `MainActivity.kt`:装配期 `mount.setVirtualFloor(true, null)`(`:292`;装配序 bindStereoRenderer → setWalkGait → setVirtualFloor);RECORD_AUDIO 运行时权限申请。
+- `xrapp/build.gradle.kts`:新增 `:avatar-orchestrator` 依赖(`:55`,接大脑必需)+ 步态 VRMA 打包任务(`Female Normal Walk.vrma` 经 generated/xrAssets srcDir 进 APK,`:7-16,:44`;`setWalkGait` 的步态前提)。
+- `.agents/skills/push-api-keys/scripts/push_api_keys.sh` 参数化:参数1=目标包名(默认 `com.neethu.aiavatar_sdk`)、参数2=prefs 名(默认 `demo_settings`),不传参=原行为(`:19-20`);XR 包实测推 6 key+回读校验过。
+- **冒烟期修复**:① controller 由 null 改为晚绑定 `XrMountActorBridge`——R2 证实 controller=null 使 FaceDriver/GestureDriver/LocomotionDriver 在 AvatarSession 构造处全不装配→口型/对视/LLM 走动工具全灭(`XrBrainHost.kt:52-54,200-206`);② TTS 播放修复(R1 全灭根因:`TTS returned non-wav body (HTTP 200, content-type=audio/mpeg)`);③ 口型 lip sync;④ LLM 走动工具注册;⑤ GAZE 喂送诊断日志(R2 加,证实喂送链已通后把问题收窄到装配侧)。
+
+### 门禁结果
+
+**门禁全绿。** 实现阶段按铁律 2 禁跑 gradle,由门禁阶段统一补跑;按上一阶段评审开列的补跑清单,覆盖 `:xrapp:assembleDebug` 全图首次真编译(xrapp↔avatar-orchestrator 全图 + avatar-xr C++ 构建)、`:corelib:testDebugUnitTest` 全量、`:avatar-xr:testDebugUnitTest`。逐套件测试数未随本轮回填材料提供,本文不录。实现期已实跑的独立 JVM 验证(非 gradle,供参考):corelib 98 源文件独立编译 0 error + 120 纯 JVM 测试全过(含新 16 项)、`XrInputDispatcherTest` 12 项 JUnitCore 实跑 OK、4 个涉改 .cpp 以 NDK clang++ `-fsyntax-only` 0 error、射线方向公式 20000 随机四元数数值对拍 PASS。
+
+### 冒烟结果(3 轮,真机 Pico 4 佩戴)
+
+**第 1 轮:1 过 4 不过。**
+
+| 项 | 结果 |
+|---|---|
+| 放置 | 过——出生放置未单独报告;左手握把+扳机重新放置生效(REANCHOR 日志逐帧正确),视为通过 |
+| PTT 对话 | **不过**——ASR 与 LLM 都工作(识别「你好,你。」,brainPhase=THINKING,LLM 回了 3 句),但 TTS 播放全灭:`BRAIN: TTS 句 #0/#1/#2 失败 TTS returned non-wav body (HTTP 200, content-type=audio/mpeg)`,用户听不到任何回复 |
+| 指地走 | **不过**——右手握把+扳机事件在触发,但全被守卫拒:单轮 11 次 `INPUT: 指地走:射线未指向地面下方(dy≥0),忽略`。根因=xr_input poseAction 绑 `input/grip/pose`,而 XrInteraction 按 aim pose 语义(−Z 为指向)求交,grip pose 的 −Z 指地板时基本水平 |
+| 「过来」 | **不过**(间接)——语音链断在 TTS 播放,无法用语音可靠触发;本轮回合内无 walkTo/come 调用日志 |
+| 对视 | **不过**——头部平移眼神不跟随;全日志无 gaze/lookAt 行(接缝已接线,喂送/激活待查) |
+| 稳定性 | 快速起身/转头未报告(批次二记录项,不阻塞);AVATAR-FPS 22~36 与已知性能问题一致 |
+
+**第 2 轮:2 过 + 1 部分 + 2 不过。**
+
+| 项 | 结果 |
+|---|---|
+| 放置 | 过(未报告异常,上轮已过) |
+| PTT 对话 | **部分**——TTS 修复生效,能听到回复(「你好呀!」等三句播放),但口型没动 |
+| 指地走 | 过——aim 绑定修复生效 |
+| 「过来」 | **不过**——说「过来」人物不来;22:15:52 brainPhase=SPEAKING,回合内无任何 walk 工具调用(LLM 工具未注册) |
+| 对视 | **不过**——头部平移眼神仍不跟随;但新增 GAZE 日志显示喂送链已通(feedFrames=1→250、hasPose=true、headStage 每秒在喂),问题收窄到 FaceDriver 装配侧 |
+
+**第 3 轮:5 项全过 ✅**——放置 过;PTT 对话 过(按住说话能听到回复,口型动了,lip sync 修复生效);指地走 过(无退化);「过来」 过(说「过来」人物过来了,LLM 工具注册修复生效);对视 过(可以对视了,FaceDriver 装配修复生效)。
+
+冒烟期修复共 6 笔(见改动清单内标注):poseAction aim 绑定、TTS 播放、口型 lip sync、LLM 走动工具注册、FaceDriver 装配(晚绑定桥)、GAZE 诊断日志。其中 aim 绑定(`xr_input.cpp:3,187-188`)与 FaceDriver 晚绑定(`XrBrainHost.kt:52-54,200-206`)已回读工作树核实。
+
+### 遗留问题
+
+1. **批次二四项**:空间音频 v1;C7 完整版(接影地面/灯光跟随/曝光同步;真机当前默认关双眼阴影,`--ei shadow 1` 可恢复);C3 RenderSurface;帧节拍优化 + 72Hz G2 复测(冒烟期 AVATAR-FPS 22~36,§5 性能快照口径需佩戴态重采)。
+2. **手机端小米真机五项回归未做**(渲染/触摸/手动相机/走动/切场景):本批 corelib 改动(C4 收口、守卫改 walkSceneGuardPassed)按「委托同一读取面/手机 virtualFloorEnabled 恒 false」设计保证手机路径逐位不变,未实测;下次改 corelib 随全量门禁补。
+3. **XR_CMD floor/scale 只记录不生效**:corelib 无「虚拟人世界地面偏移」与「模型根缩放」公共写入缝(不能复用 `XrWorldMapping.worldFloorY`——它同时映射相机位姿,改它=整体平移,视觉无效);命令如实打 ERROR + state 显示 pending。`play_anim` 语义收窄为挂 idle 循环(one-shot「播一遍归位」需播放缝)。
+4. **comeToUser 语义二义**:实现为「用户头位沿其水平视线方向前推 1m」(契约括号另一种读法是「沿用户-虚拟人视线退 1m」);冒烟第 3 轮「过来」按现实现通过,若后续验收不认可口径,改 `XrAvatarMount.comeToUser`(`:375`)内两行即可。
+5. **bounds≠null 潜在角落(评审 low,出厂路径无影响)**:虚拟地面碰撞体在首帧重锚之前合成(MainActivity `setVirtualFloor` 先于 XrFrameSink 首帧 `reanchorFromHead`)。bounds=null(Pico 常态)只挂 200m×200m 无界地板、板面 Y 与重锚无关,均覆盖;将来接 bounds≠null 的墙会钉在重锚前的世界位——届时在重锚后重新 attach(BoundsWalls 纯函数,重建成本低)。
+6. **xrapp/build.gradle.kts 越界口径待验收确认(评审 low)**:新增 `:avatar-orchestrator` 依赖 + 步态 VRMA 打包任务均按该轨道 ask 的「xrapp 目录整个归你」授权执行,功能上均必需(接大脑/走动步态);验收方确认「xrapp 目录」口径覆盖 build.gradle.kts 即可销项。
+7. **手柄冒烟未覆盖面**:摇杆路径未验(simple_controller profile 无 thumbstick,须 PICO/touch profile 生效;绑定判读看 logcat `[XR-INPUT]`);布尔沿不依赖 runtime changed 标志,单帧内「按下又松开」的亚帧沿不出事件(等价局限);onJoystick/onControllerPose 在手柄 active 期间每帧回调(72Hz×双手),消费方逐事件切主线程需自行合帧。
+8. **半双工口径**:PTT 只挡 SPEAKING;THINKING(LLM 流式中)仍允许录音,松手 send 会 supersede 当前轮——与手机端「按下即 interrupt」不同,是有意为之,如需对齐再改。
+9. **佩戴态验收覆盖面**:冒烟只验了五项交互;方案文档 §9 其余项(绕行漂移/接触阴影/长稳/生命周期/等身)未执行——接触阴影依赖 C7 完整版(批次二),G2/G5 数字复测归批次二帧节拍项;§4 抖动残留(快速起身/转头)仍在批次二记录中。

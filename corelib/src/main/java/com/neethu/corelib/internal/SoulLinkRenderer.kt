@@ -69,6 +69,7 @@ import com.neethu.corelib.ToneMappingMode
 import com.neethu.corelib.WalkStartResult
 import com.neethu.corelib.WalkSnapshot
 import com.neethu.corelib.accessory.AccessoryManager
+import com.neethu.corelib.xr.XrWorldMapping
 import com.neethu.corelib.accessory.AccessoryHost
 import com.neethu.corelib.accessory.AccessorySpec
 import com.neethu.corelib.accessory.AccessoryState
@@ -152,6 +153,58 @@ internal class SoulLinkRenderer(
             UiHelper(UiHelper.ContextErrorPolicy.DONT_CHECK),
             cameraManipulator
         )
+    }
+
+    // ── XR 接缝 C4:相机位姿来源（docs/xr-openxr-feasibility.md §4.2、§2.3
+    //    「9 处读相机位姿」收口）────────────────────────────────────────
+    // 手机默认 = 逐位委托既有读取面（cameraManipulator.getLookAt /
+    // modelViewer.camera 矩阵与曝光）;XR 模式（attachXrCameraPoseSource）换成
+    // XRHeadCameraPoseSource——从每帧 XrStereoFrame 双眼位姿合成头部位姿,
+    // 对视链路自然看向用户眼睛;运镜/剖切/景深/projectToScreen 停用。
+    private val phoneCameraPoseSource = ManipulatorCameraPoseSource(
+        getLookAt = { eye, target, up -> cameraManipulator.getLookAt(eye, target, up) },
+        project = { x, y, z -> projectToScreenViaCamera(x, y, z) },
+        depthOfFieldFocus = { applyDepthOfFieldFocusViaCamera() },
+        exposure = { out ->
+            out[0] = modelViewer.camera.aperture
+            out[1] = modelViewer.camera.shutterSpeed
+            out[2] = modelViewer.camera.sensitivity
+        },
+    )
+    private var cameraPoseSource: CameraPoseSource = phoneCameraPoseSource
+
+    /** C4:换装相机位姿来源（XR 宿主经 XrAvatarMount.bindStereoRenderer 调;
+     *  主线程装配期一次）。null 不允许——手机默认源常驻。 */
+    internal fun attachXrCameraPoseSource(source: CameraPoseSource) {
+        cameraPoseSource = source
+        android.util.Log.i(
+            "SoulLinkRenderer",
+            "camera pose source attached: ${source.javaClass.simpleName} " +
+                "(cinematicShots=${source.cinematicShotsEnabled})",
+        )
+    }
+
+    /** 手机默认 projectToScreen 的原实现体（[phoneCameraPoseSource] 委托目标;
+     *  与收口前逐位一致:modelViewer.camera 视图/投影矩阵每帧现取）。 */
+    private fun projectToScreenViaCamera(x: Float, y: Float, z: Float): FloatArray? {
+        if (modelViewer.asset == null) return null
+        val view = FloatArray(16)
+        modelViewer.camera.getViewMatrix(view)
+        val proj = DoubleArray(16)
+        modelViewer.camera.getProjectionMatrix(proj)
+        val projF = FloatArray(16) { proj[it].toFloat() }
+        return ScreenProjector.project(x, y, z, view, projF)
+    }
+
+    /** 手机默认景深对焦的原实现体（[phoneCameraPoseSource] 委托目标;调用方
+     *  保留 settings.depthOfFieldEnabled 外层闸）。 */
+    private fun applyDepthOfFieldFocusViaCamera() {
+        val eye = FloatArray(3)
+        modelViewer.camera.getPosition(eye)
+        val dx = eye[0] - MODEL_CENTER[0]
+        val dy = eye[1] - MODEL_CENTER[1]
+        val dz = eye[2] - MODEL_CENTER[2]
+        modelViewer.camera.setFocusDistance(sqrt(dx * dx + dy * dy + dz * dz))
     }
 
     private var animator: com.google.android.filament.gltfio.Animator? = null
@@ -253,12 +306,12 @@ internal class SoulLinkRenderer(
     /** 特效列表变化（play/stop/播完自停）→ AvatarController 稳定 StateFlow 中继。 */
     var onEffectsUpdated: ((List<VfxInfo>) -> Unit)? = null
 
-    /** 特效宿主缝：引擎/场景取自 ModelViewer，相机三元组来自自有 Manipulator。 */
+    /** 特效宿主缝：引擎/场景取自 ModelViewer，相机三元组来自 C4 位姿来源。 */
     private val vfxHost = object : VfxHost {
         override val vfxEngine: Engine get() = modelViewer.engine
         override val vfxScene: Scene get() = modelViewer.scene
         override fun vfxCameraLookAt(outEye: FloatArray, outTarget: FloatArray, outUp: FloatArray) {
-            cameraManipulator.getLookAt(outEye, outTarget, outUp)
+            cameraPoseSource.lookAt(outEye, outTarget, outUp)
         }
 
         override fun vfxResolveBone(avatarId: String?, boneName: String, out: FloatArray): Boolean =
@@ -1291,15 +1344,10 @@ internal class SoulLinkRenderer(
                 }
             )
             if (settings.depthOfFieldEnabled) {
-                // 对焦距离是 Camera 级属性：手机端唯一相机，循环内重复执行幂等；
-                // XR 双眼相机由 C7 渲染层逐帧接管位姿，且路线 A（§3.3）关闭
-                // 后处理、DOF 本就不生效，这里保持主相机读写即可。
-                val eye = FloatArray(3)
-                modelViewer.camera.getPosition(eye)
-                val dx = eye[0] - MODEL_CENTER[0]
-                val dy = eye[1] - MODEL_CENTER[1]
-                val dz = eye[2] - MODEL_CENTER[2]
-                modelViewer.camera.setFocusDistance(sqrt(dx * dx + dy * dy + dz * dz))
+                // 对焦距离是 Camera 级属性：手机端唯一相机，循环内重复执行幂等。
+                // C4 收口：手机委托主相机读写（行为逐位不变）；XR 源 no-op
+                // （路线 A §3.3 关后处理，DOF 本就不生效，双眼相机位姿归 C7）。
+                cameraPoseSource.applyDepthOfFieldFocus()
             }
 
             // HDR color buffer is required for bloom/tone mapping to behave
@@ -1386,6 +1434,70 @@ internal class SoulLinkRenderer(
     internal fun attachXrEyeViews(views: List<View>) {
         xrTargetViews = views
         applyRenderSettings(renderSettings)
+    }
+
+    // ── XR 接缝 C6:虚拟地面（docs/xr-openxr-feasibility.md §3.6）─────────
+    // AR 无场景 GLB:开启后放开坑 4「虚空行走」NO_SCENE 守卫（startWalk/
+    // startStrafe 走 BoundsWalls.walkSceneGuardPassed），并把合成碰撞体
+    // （地板薄板 + STAGE 安全区四面墙，BoundsWalls 纯数学）挂进碰撞世界——
+    // 地面吸附/登阶/推离/墙滑/blocked 归因全复用现有机器。手机路径永不
+    // 开启（本节入口只由 XR 桥 XrAvatarMount.setVirtualFloor 调），守卫与
+    // 碰撞行为逐位不变。
+
+    /** 虚拟地面是否开启（XR 专用;[virtualFloorStageY] 非 null = 开启）。 */
+    internal var virtualFloorEnabled: Boolean = false
+        private set
+
+    /** 虚拟地面 STAGE 地面 y（米）;未开启 = null（契约 A virtualFloorYStage 数据源）。 */
+    internal var virtualFloorStageY: Float? = null
+        private set
+
+    /**
+     * 开/关虚拟地面（§3.6，主线程装配/调试期）。
+     *
+     * @param enabled            false = 关闭并清空碰撞世界（回到未挂 sidecar
+     *                           的空态，守卫恢复拒绝虚空行走）。
+     * @param floorStageYMeters  STAGE 地面高（STAGE 参考系地面 y=0）；世界系
+     *                           地面 = metersToWorldUnits(y) + mapping.worldFloorY
+     *                           （米↔世界单位换算 s=1/k，§3.4）。
+     * @param boundsStageMeters  STAGE 安全区矩形 `[minX,minZ,maxX,maxZ]`（米）；
+     *                           null = 无界（Pico 常态 XR_SPACE_BOUNDS_UNAVAILABLE，
+     *                           只挂地板不挂墙）。
+     * @param mapping            米↔世界单位映射；关闭路径不用（可为 null）。
+     */
+    internal fun setVirtualFloor(
+        enabled: Boolean,
+        floorStageYMeters: Float = 0f,
+        boundsStageMeters: FloatArray?,
+        mapping: XrWorldMapping?,
+    ) {
+        if (!enabled) {
+            virtualFloorEnabled = false
+            virtualFloorStageY = null
+            sceneCollision.attach(emptyList(), floorY = 0f)
+            android.util.Log.i("SoulLinkRenderer", "virtual floor OFF (collision world cleared)")
+            return
+        }
+        if (mapping == null) {
+            android.util.Log.w(
+                "SoulLinkRenderer",
+                "virtual floor ON ignored: mapping is null (bindStereoRenderer first)",
+            )
+            return
+        }
+        val colliders = BoundsWalls.virtualFloorColliders(boundsStageMeters, mapping, floorStageYMeters)
+        val floorWorldY = mapping.metersToWorldUnits(floorStageYMeters) + mapping.worldFloorY
+        sceneCollision.attach(colliders, floorWorldY)
+        virtualFloorEnabled = true
+        virtualFloorStageY = floorStageYMeters
+        android.util.Log.i(
+            "SoulLinkRenderer",
+            "virtual floor ON: floorY=%.3fm(=%.3fu) bounds=%s colliders=%s".format(
+                floorStageYMeters, floorWorldY,
+                boundsStageMeters?.let { "[%.2f,%.2f,%.2f,%.2f]".format(it[0], it[1], it[2], it[3]) } ?: "unbounded",
+                colliders.map { it.id },
+            ),
+        )
     }
 
     /** XR 渲染层用的场景与 renderer（§3.2:XR 模式不调 ModelViewer.render()，
@@ -1501,11 +1613,16 @@ internal class SoulLinkRenderer(
     /**
      * 天空盒亮度补偿基准：IBL 强度(lux) × 相机曝光。filament 天空盒着色器乘的
      * 就是这个乘积（iblLuminance，docs/skybox.md 坑 9），管理器据此反推上传增益。
+     * C4 收口：曝光三元组走位姿来源（手机=主相机现读逐位一致；XR=双眼相机
+     * 同款曝光常量，§3.4 曝光同步——XR 背景本就是透明 skybox，值仅保一致性）。
      */
-    private fun currentSkyboxEnvLuminance(): Float =
-        renderSettings.iblIntensity * SkyboxTexturePacker.cameraExposure(
-            modelViewer.camera.aperture, modelViewer.camera.shutterSpeed, modelViewer.camera.sensitivity,
+    private fun currentSkyboxEnvLuminance(): Float {
+        val exposure = FloatArray(3)
+        cameraPoseSource.cameraExposure(exposure)
+        return renderSettings.iblIntensity * SkyboxTexturePacker.cameraExposure(
+            exposure[0], exposure[1], exposure[2],
         )
+    }
 
     /**
      * 360° 全景壁纸（equirect，约 2:1 的 JPG/PNG/WebP）→ GPU 转 cubemap →
@@ -3144,7 +3261,12 @@ internal class SoulLinkRenderer(
      */
     fun startWalk(targetX: Float, targetZ: Float, speed: Float): WalkStartResult {
         if (modelViewer.asset == null) return WalkStartResult.NO_MODEL
-        if (sceneAsset == null) return WalkStartResult.NO_SCENE
+        // 坑 4「虚空行走」守卫 + C6 虚拟地面放行（BoundsWalls.walkSceneGuardPassed:
+        // 场景已载或虚拟地面开启;手机路径 virtualFloorEnabled 恒 false,行为不变——
+        // 合成地板/边界墙已挂进碰撞世界,落地吸附与边界推离照常生效）
+        if (!BoundsWalls.walkSceneGuardPassed(sceneAsset != null, virtualFloorEnabled)) {
+            return WalkStartResult.NO_SCENE
+        }
         if (mimicInfo()?.engaged == true) return WalkStartResult.MIMIC_ACTIVE
         if (contactPose.isActive) return WalkStartResult.POSE_ACTIVE
         val effective = speed.coerceAtMost(locomotionEngine.speedCapMps)
@@ -3231,7 +3353,10 @@ internal class SoulLinkRenderer(
      */
     fun startStrafe(left: Boolean, meters: Float, speed: Float): WalkStartResult {
         if (modelViewer.asset == null) return WalkStartResult.NO_MODEL
-        if (sceneAsset == null) return WalkStartResult.NO_SCENE
+        // 坑 4 守卫 + C6 放行（同 startWalk;手机路径行为不变）
+        if (!BoundsWalls.walkSceneGuardPassed(sceneAsset != null, virtualFloorEnabled)) {
+            return WalkStartResult.NO_SCENE
+        }
         if (mimicInfo()?.engaged == true) return WalkStartResult.MIMIC_ACTIVE
         if (contactPose.isActive) return WalkStartResult.POSE_ACTIVE
         val gait = (if (left) strafeLeftGait else strafeRightGait) ?: return WalkStartResult.NO_GAIT
@@ -3438,7 +3563,9 @@ internal class SoulLinkRenderer(
             }
             return
         }
-        cameraManipulator.getLookAt(driveEye, driveTarget, driveUp)
+        // C4 收口:手机=Manipulator 原读取(逐位一致);XR=头部位姿(「相机相对」
+        // 变「头部朝向相对」,方案 §5 摇杆行自动生效)
+        cameraPoseSource.lookAt(driveEye, driveTarget, driveUp)
         // 俯视相机（gaze 近垂直）退化：沿角色当前朝向走
         val snap = locomotionEngine.snapshot()
         val fallbackX = sin(Math.toRadians(snap.headingDeg.toDouble())).toFloat()
@@ -3526,7 +3653,7 @@ internal class SoulLinkRenderer(
     fun isOcclusionEnabled(): Boolean = sceneOcclusion.enabled
 
     fun occlusionDebugString(): String {
-        cameraManipulator.getLookAt(occlusionEye, occlusionTarget, occlusionUp)
+        cameraPoseSource.lookAt(occlusionEye, occlusionTarget, occlusionUp)
         return "eye=(%.1f, %.1f, %.1f) target=(%.1f, %.1f, %.1f) occluders=%d hidden=%d%s".format(
             occlusionEye[0], occlusionEye[1], occlusionEye[2],
             occlusionTarget[0], occlusionTarget[1], occlusionTarget[2],
@@ -3897,7 +4024,9 @@ internal class SoulLinkRenderer(
 
     private fun updateSceneOcclusion(dtSeconds: Float) {
         if (sceneAsset == null || !sceneOcclusion.enabled) return
-        cameraManipulator.getLookAt(occlusionEye, occlusionTarget, occlusionUp)
+        // C4 收口:XR 无场景在上一行已短路返回(剖切停用);若未来 XR 挂场景,
+        // 检测线自动改用头部位姿
+        cameraPoseSource.lookAt(occlusionEye, occlusionTarget, occlusionUp)
         val head = boneAnchor(headEntity, HEAD_FALLBACK_Y)
         val chest = boneAnchor(chestEntity, CHEST_FALLBACK_Y)
         val hips = boneAnchor(hipsEntity, HIPS_FALLBACK_Y)
@@ -4108,12 +4237,16 @@ internal class SoulLinkRenderer(
     /**
      * Current camera pose: eye position, target position and up vector
      * (each a 3-element array).
+     *
+     * C4 收口（对视链的根:AvatarController.getCameraLookAt → orchestrator
+     * FaceDriver.kt:347 GazeMode.CAMERA 取 eye 看向用户）:手机=Manipulator
+     * 原读取（逐位一致）;XR=头部位姿（双眼映射后中点,即看向用户眼睛）。
      */
     fun cameraLookAt(): Triple<FloatArray, FloatArray, FloatArray> {
         val eye = FloatArray(3)
         val target = FloatArray(3)
         val up = FloatArray(3)
-        cameraManipulator.getLookAt(eye, target, up)
+        cameraPoseSource.lookAt(eye, target, up)
         return Triple(eye, target, up)
     }
 
@@ -4132,16 +4265,12 @@ internal class SoulLinkRenderer(
      * 世界坐标 → 归一化屏幕坐标 `[u, v]`（u 左→右、v 上→下，各 0..1）；
      * 背对相机或视锥外 null（调用方隐藏）。矩阵每帧从 Filament camera 现取
      * （分辨率变化/运镜中天然正确，不缓存）；线程语义同 [cameraLookAt]。
+     *
+     * C4 收口：手机委托主相机路径（逐位一致）；XR 停用恒 null（头显无 2D
+     * 屏幕投影，方案 §5「停用项」，调用方按「视锥外」隐藏，绝不崩）。
      */
-    fun projectToScreen(x: Float, y: Float, z: Float): FloatArray? {
-        if (modelViewer.asset == null) return null
-        val view = FloatArray(16)
-        modelViewer.camera.getViewMatrix(view)
-        val proj = DoubleArray(16)
-        modelViewer.camera.getProjectionMatrix(proj)
-        val projF = FloatArray(16) { proj[it].toFloat() }
-        return ScreenProjector.project(x, y, z, view, projF)
-    }
+    fun projectToScreen(x: Float, y: Float, z: Float): FloatArray? =
+        cameraPoseSource.projectToScreen(x, y, z)
 
     // ── Camera Shots (smooth preset framing) ─────────────────────────────
 
@@ -4157,6 +4286,9 @@ internal class SoulLinkRenderer(
      * (zoom/pan/orbit/reset) cancels only the in-flight glide.
      */
     fun setCameraShot(shot: CameraShot) {
+        // C4 收口:XR 停用为 no-op(头显无 2D 取景概念,方案 §5「停用项」;
+        // 手机路径 cinematicShotsEnabled 恒 true,行为逐位不变)
+        if (!cameraPoseSource.cinematicShotsEnabled) return
         injectedShotPose = null
         activeShot = shot
         shotSteering = true
@@ -4188,6 +4320,7 @@ internal class SoulLinkRenderer(
      * （回落 shotPose 世界角）。
      */
     fun setCameraShot(shot: CameraShot, pose: SolverShotPose) {
+        if (!cameraPoseSource.cinematicShotsEnabled) return
         setCameraShot(shot)
         injectedShotPose = pose
         if (shot == CameraShot.FOLLOW) {
@@ -4203,6 +4336,7 @@ internal class SoulLinkRenderer(
      * 世界角旧行为。
      */
     fun setCameraShotSolved(shot: CameraShot, followSpeedMps: Float? = null) {
+        if (!cameraPoseSource.cinematicShotsEnabled) return
         val pose = solveShotPose(shot, followSpeedMps)
         if (pose != null) setCameraShot(shot, pose) else setCameraShot(shot)
     }
@@ -4249,6 +4383,9 @@ internal class SoulLinkRenderer(
      * cleaned up by the feedback over the following frames.
      */
     private fun updateCameraShot(nowNanos: Long) {
+        // C4 收口双保险:XR 源 cinematicShotsEnabled=false 时 setCameraShot* 已
+        // 不可能置 steering,此处再闸一道(停用态绝不进 Manipulator 闭环)
+        if (!cameraPoseSource.cinematicShotsEnabled) return
         if (!shotSteering) return
         val shot = activeShot ?: return
         val follow = shot == CameraShot.FOLLOW
@@ -4318,7 +4455,7 @@ internal class SoulLinkRenderer(
         val eye = FloatArray(3)
         val target = FloatArray(3)
         val up = FloatArray(3)
-        cameraManipulator.getLookAt(eye, target, up)
+        cameraPoseSource.lookAt(eye, target, up)
         // P1-R1 验收修订（逃逸残余）：当前相机态出界（|eye|>100m）时**不再冻结
         // steering**——上轮冻结导致逃逸后自锁死需人工 reset（烤机 940m 滞留）。
         // pan/orbit/scroll 步长均已逐帧 clamp（≤2000px / ±π / ±500），闭环有界
@@ -4376,7 +4513,7 @@ internal class SoulLinkRenderer(
 
         // 3) Scroll: dolly along the (post-orbit) gaze. camutils moves the eye
         //    by gaze·zoomSpeed·(−delta) meters.
-        cameraManipulator.getLookAt(eye, target, up)
+        cameraPoseSource.lookAt(eye, target, up)
         val newGaze = normalize(floatArrayOf(target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]))
         val s = dot(
             floatArrayOf(goalEye[0] - eye[0], goalEye[1] - eye[1], goalEye[2] - eye[2]),
@@ -4390,7 +4527,7 @@ internal class SoulLinkRenderer(
         // Arrival: every component decays geometrically; stop once the whole
         // pose is within thresholds so gestures work normally again. FOLLOW
         // keeps steering — its subject keeps moving.
-        cameraManipulator.getLookAt(eye, target, up)
+        cameraPoseSource.lookAt(eye, target, up)
         val gazeDot = dot(normalize(floatArrayOf(target[0] - eye[0], target[1] - eye[1], target[2] - eye[2])), goalDir)
         if (!follow && dist3(eye, goalEye) < SHOT_ARRIVE_DIST && gazeDot > cos(SHOT_ARRIVE_ANGLE_RAD)) {
             shotSteering = false

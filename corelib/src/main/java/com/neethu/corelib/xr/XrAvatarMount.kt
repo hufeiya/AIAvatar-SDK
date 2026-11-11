@@ -8,8 +8,19 @@ import com.google.android.filament.Renderer
 import com.google.android.filament.Scene
 import com.google.android.filament.View
 import com.google.android.filament.gltfio.FilamentAsset
+import com.neethu.corelib.AvatarActor
 import com.neethu.corelib.AvatarConfig
+import com.neethu.corelib.CameraShot
+import com.neethu.corelib.WalkFinished
+import com.neethu.corelib.WalkPhase
+import com.neethu.corelib.WalkSnapshot
+import com.neethu.corelib.WalkStartResult
 import com.neethu.corelib.internal.SoulLinkRenderer
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlin.math.atan2
 import kotlin.math.sqrt
 
 /**
@@ -37,6 +48,15 @@ import kotlin.math.sqrt
  *
  * 生命周期注:XR 宿主**不要**把本桥挂进 Lifecycle（startRendering 的
  * Choreographer 自投递在 XR 模式已被禁用，重复 start 也无副作用，但挂载无意义）。
+ *
+ * C4/C6 帧侧（docs/xr-openxr-feasibility.md §4.2、§5）：[bindStereoRenderer]
+ * 把每帧双眼位姿接进头部位姿源（对视链路看用户眼睛 + 手柄相对方向头部化 +
+ * reanchorToHead/comeToUser/walkToStage 的「用户在哪」数据源），并取得
+ * STAGE 米↔世界单位映射；[setVirtualFloor]/[walkToStage]/[comeToUser]/
+ * [reanchorToHead]/[virtualFloorYStage]/[isWalking] 为公共走动与虚拟地面
+ * 面（契约 A，xrapp 宿主调用；全部主线程）。装配序：create → loadAvatar
+ * → 宿主建 XrWorldMapping/XrStereoRenderer → [bindStereoRenderer] →
+ * setWalkGait（走动步态）→ setVirtualFloor。
  */
 class XrAvatarMount private constructor(
     /** SoulLinkRenderer 的 assets 上下文（VRM/VRMA/IBL 都从 APK assets 读）。 */
@@ -46,7 +66,7 @@ class XrAvatarMount private constructor(
     /** 头像配置;内部强制 enableTouch=false（XR 无触摸，且主构造 ModelViewer
      *  的 gestureDetector 未初始化）。 */
     private val config: AvatarConfig,
-) {
+) : AvatarActor {
 
     /**
      * C3 正式化前的权宜:SoulLinkRenderer 构造签名要求 SurfaceView（手机端
@@ -76,7 +96,48 @@ class XrAvatarMount private constructor(
         Log.i("AvatarXR",
             "springStride=2 + tickStride=2 substepHz=${config.springSubstepTargetHz} " +
                 "colliders=${config.springCollidersEnabled}")
+        // walkToStage(turnToUserAfter)/comeToUser 的「到达后面向用户」转身钩:
+        // 到达事件在 tick 主线程回调,转身（LocomotionEngine.startTurnTo）同线程
+        // 直接发起;host 的 onWalkFinished 在钩后照常外流(不被本桥吞掉)。
+        // ⚠因此带 turnToUserAfter 的走动宿主会收到两次回调(到达瞬间=转身仅
+        // 发起;转身完成=第二次 arrived=true),语义见 onWalkFinished KDoc。
+        soulLink.onWalkFinished = { finished ->
+            if (pendingTurnToUser) {
+                pendingTurnToUser = false
+                if (finished.arrived) turnToFaceUser()
+            }
+            onWalkFinished?.invoke(finished)
+            // AvatarActor 面（orchestrator 消费：WalkArrived/WalkInterrupted 事件
+            // 与 P2 续腿 relay），与宿主回调同一条到达流
+            _walkFinished.tryEmit(finished)
+        }
     }
+
+    /** walkToStage/comeToUser 请求的到达转身（WalkFinished 消费一次）。 */
+    private var pendingTurnToUser = false
+
+    /** [AvatarActor.walkFinished] 背后的流（onWalkFinished 回调同源，主线程发射）。 */
+    private val _walkFinished = MutableSharedFlow<WalkFinished>(
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    /**
+     * 走动完成外流（到达/被打断;[WalkFinished.arrived]=true = 到达）。主线程
+     * 回调（与手机端 onWalkFinished 同线程语义）。
+     *
+     * ⚠[walkToStage]/[comeToUser] 带 `turnToUserAfter=true` 时,一次走动会触发
+     * **两次**回调（评审 #2 定案的时序）:
+     * 1. **走动到达瞬间**——此刻「面向用户」的转身只是被**发起**
+     *    （soulLink.turnTo 置 TURNING）,尚未转到位;
+     * 2. **转身完成**——LocomotionEngine 到达再发一次
+     *    `WalkFinished(arrived=true)`（同位置,朝向已面向用户）。
+     * 两次均 arrived=true,宿主按先后次序区分;要「只收一次」由宿主侧自行过滤
+     * 第二次（本桥不吞不滤,两条都是真实事件）。`turnToUserAfter=false` 的普通
+     * 走动恒一次回调。边沿:转身被拒（turnTo 返回 false,如定姿中）不会有第二
+     * 次回调,只收到第 1 次。
+     */
+    var onWalkFinished: ((WalkFinished) -> Unit)? = null
 
     /** 等身/落地实测结果（[loadAvatarFromAssets] 返回）。 */
     class MountInfo(
@@ -181,7 +242,7 @@ class XrAvatarMount private constructor(
         }
 
     /** 静态隔离实验同时关闭程序化呼吸，避免 idle=0 仍有骨骼运动。 */
-    fun setBreathEnabled(enabled: Boolean) = soulLink.setBreathEnabled(enabled)
+    override fun setBreathEnabled(enabled: Boolean) = soulLink.setBreathEnabled(enabled)
 
     /** idle 是否在播（真机日志判据）。 */
     val idlePlaying: Boolean get() = soulLink.vrmaIdlePlaying
@@ -207,6 +268,303 @@ class XrAvatarMount private constructor(
     /** §3.3 透明背景:skybox (0,0,0,0)（View OPAQUE 清屏，层标志由宿主配置）。 */
     fun applyTransparentSkybox() = soulLink.applyXrTransparentSkybox()
 
+    // ── C4 对视缝 + C6 虚拟地面/走动（契约 A + 装配缝,全部主线程）────────
+
+    /** C4 头部位姿源（[bindStereoRenderer] 建;null = 未绑定,走动/重锚不可用）。 */
+    private var headPoseSource: XrHeadCameraPoseSource? = null
+
+    /** STAGE 米↔世界单位映射（[bindStereoRenderer] 时从渲染层取同一实例）。 */
+    private var worldMapping: XrWorldMapping? = null
+
+    // 复用缓冲（契约 A 走动/重锚路径,主线程串行）
+    private val stagePoint = FloatArray(3)
+    private val headStage = FloatArray(7)
+    private val headWorld = FloatArray(3)
+
+    /**
+     * 绑定 XR 立体渲染层（C4/C6 帧侧,装配期一次）：把 [XrStereoRenderer] 的
+     * 每帧 [XrStereoFrame] 接进头部位姿源——
+     * - 对视链路（cameraLookAt → FaceDriver GazeMode.CAMERA）在 XR 下看向
+     *   用户眼睛;手柄相对方向 = 头部朝向相对;
+     * - 运镜/剖切/景深/projectToScreen 停用（XRHeadCameraPoseSource 停用面）;
+     * - 缓存 [XrStereoRenderer.mapping] 供 [setVirtualFloor]/[walkToStage]/
+     *   [comeToUser]/[reanchorToHead] 的米↔世界单位换算。
+     * 必须先于上述契约 A 方法调用（未绑定时它们安全拒绝并告警）。
+     */
+    fun bindStereoRenderer(stereo: XrStereoRenderer) {
+        worldMapping = stereo.mapping
+        val source = XrHeadCameraPoseSource(stereo.mapping)
+        headPoseSource = source
+        soulLink.attachXrCameraPoseSource(source)
+        stereo.onStereoFrame = { frame -> source.updateFromFrame(frame) }
+        Log.i(TAG, "bindStereoRenderer: XR head pose source attached (C4), mapping k=${stereo.mapping.unitCubeScaleK}")
+    }
+
+    /**
+     * 开/关虚拟地面（契约 A;docs/xr-openxr-feasibility.md §3.6）：放开
+     * 「虚空行走」NO_SCENE 守卫 + 合成地板碰撞体（顶面=地面高）+ STAGE 安全区
+     * 四面墙（WALL,把虚拟人挡在安全区内=不穿真家具）挂进 sceneCollision——
+     * 走动的地面吸附/推离/墙滑/blocked 归因全复用现有链路。
+     *
+     * @param enabled            false = 关闭并清空碰撞世界。
+     * @param boundsStageMeters  STAGE 米制 `[minX,minZ,maxX,maxZ]`;null = 无界
+     *                           （Pico 常态 XR_SPACE_BOUNDS_UNAVAILABLE,只挂
+     *                           地板不挂墙）。非法矩形（min≥max/非有限）等效 null。
+     */
+    fun setVirtualFloor(enabled: Boolean, boundsStageMeters: FloatArray?) {
+        soulLink.setVirtualFloor(
+            enabled = enabled,
+            floorStageYMeters = 0f,
+            boundsStageMeters = boundsStageMeters,
+            mapping = worldMapping,
+        )
+        Log.i(TAG, "setVirtualFloor($enabled, bounds=${boundsStageMeters?.toList() ?: "null"})")
+    }
+
+    /** 当前虚拟地面 y（STAGE 米）;未开启 = null（契约 A）。STAGE 参考系地面
+     *  恒 y=0,本值即开启标志。 */
+    fun virtualFloorYStage(): Float? = soulLink.virtualFloorStageY
+
+    /**
+     * 走到 STAGE (x,z) 米制点，到达后按需转身面向用户（契约 A）。
+     * 目标经 [XrWorldMapping.mapPoint] 换算成世界单位后走手机端同一条走动链
+     * （soulLink.startWalk → LocomotionEngine,pose 守卫 MIMIC/POSE/NO_GAIT
+     * 照常生效）;虚拟地面未开启时 NO_SCENE → false。
+     *
+     * @return false = 暂不可走（未 bindStereoRenderer / 未开虚拟地面 / 未配
+     *         步态 / 模型未载 / 已在走）。
+     */
+    fun walkToStage(xStageMeters: Float, zStageMeters: Float, turnToUserAfter: Boolean): Boolean {
+        val mapping = worldMapping
+        if (mapping == null) {
+            Log.w(TAG, "walkToStage refused: bindStereoRenderer 未调用(无映射)")
+            return false
+        }
+        if (isWalking()) {
+            Log.i(TAG, "walkToStage refused: already walking")
+            return false
+        }
+        mapping.mapPoint(xStageMeters, 0f, zStageMeters, stagePoint)
+        val result = soulLink.startWalk(stagePoint[0], stagePoint[2], WALK_SPEED_MPS)
+        val started = result == WalkStartResult.STARTED
+        if (started) pendingTurnToUser = turnToUserAfter
+        Log.i(TAG, "walkToStage(%.2f,%.2f)m -> world(%.2f,%.2f)u turnAfter=%s: %s".format(
+            xStageMeters, zStageMeters, stagePoint[0], stagePoint[2], turnToUserAfter, result))
+        return started
+    }
+
+    /**
+     * 「过来」：走到用户前方约 [COME_DISTANCE_METERS] 米,到达后面向用户
+     * （方案 §5「过来」行）。
+     *
+     * 目标点读法（契约括号「用户位置沿视线水平反向退 1m」存在两种解读,本实现
+     * 取前者,评审已确认更合常理;真机验收若判定应为后者,只换下面 targetX/Z
+     * 两行的方向向量）:
+     * - **实现:target = 用户头位 + 用户水平视线方向 × 1m**——用户「看哪,
+     *   虚拟人站到哪面前 1m」,不贴脸保持社交距离;
+     * - 备选:target = 用户头位 + (用户→虚拟人单位向量) × 1m（沿用户→虚拟人
+     *   视线退 1m）。用户面向虚拟人的常态下两读法收敛。
+     *
+     * 方向提取用头四元数前向向量 (0,0,−1) 的水平投影
+     * `fx = −2(y·w+z·x)、fz = −1+2(x²+y²)`（与 XrHeadCameraPoseSource.lookAt
+     * 同式）——纯 yaw 时恒等于 (−sinψ,−cosψ),带 pitch/roll 不失真（yaw 提取式
+     * 在 yaw+pitch 组合下偏小,yaw30°+pitch30° → 26.6°,见 [headYawRad] 注）。
+     *
+     * @return false = 暂不可走（同 [walkToStage] / 头部位姿未绑定）。
+     */
+    fun comeToUser(): Boolean {
+        val source = headPoseSource
+        if (source == null) {
+            Log.w(TAG, "comeToUser refused: bindStereoRenderer 未调用(无头部位姿)")
+            return false
+        }
+        source.headStagePose(headStage)
+        // 水平视线方向:头四元数（位 3..6 = qx,qy,qz,qw）作用于 (0,0,−1) 的水平投影
+        val qx = headStage[3]; val qy = headStage[4]
+        val qz = headStage[5]; val qw = headStage[6]
+        val fwdX = -2f * (qy * qw + qz * qx)
+        val fwdZ = -1f + 2f * (qx * qx + qy * qy)
+        val targetX = headStage[0] + fwdX * COME_DISTANCE_METERS
+        val targetZ = headStage[2] + fwdZ * COME_DISTANCE_METERS
+        // 等效 yaw 供日志对拍(纯 yaw 下 = atan2 提取式):由 (−sinψ,−cosψ) 反解 ψ = atan2(−fwdX, −fwdZ)
+        val yawDeg = Math.toDegrees(
+            atan2(-fwdX.toDouble(), -fwdZ.toDouble()),
+        )
+        Log.i(TAG, "comeToUser: head=(%.2f,%.2f)m fwdYaw=%.0f° -> target=(%.2f,%.2f)m".format(
+            headStage[0], headStage[2], yawDeg, targetX, targetZ))
+        return walkToStage(targetX, targetZ, turnToUserAfter = true)
+    }
+
+    /**
+     * 重锚到当前头部前方 1.5 m、面向用户（契约 A;= XR_CMD place 广播的内部
+     * 逻辑收口成方法）：头部 STAGE 位姿提 yaw 后走 [XrWorldMapping.
+     * reanchorFromHead]（放置点 a = 头位 − 1.5·视线方向,θ = 头部 yaw;世界
+     * 原点 w₀ 不动,虚拟人世界位不变）。未绑定头部位姿时告警忽略。
+     */
+    fun reanchorToHead() {
+        val source = headPoseSource
+        val mapping = worldMapping
+        if (source == null || mapping == null) {
+            Log.w(TAG, "reanchorToHead refused: bindStereoRenderer 未调用")
+            return
+        }
+        source.headStagePose(headStage)
+        val yaw = headYawRad(headStage)
+        mapping.reanchorFromHead(headStage[0], headStage[2], yaw)
+        Log.i(TAG, "REANCHOR: head=(%.3f,%.3f)m yaw=%.1f° -> a=(%.3f,%.3f)m θ=%.1f°".format(
+            headStage[0], headStage[2], Math.toDegrees(yaw.toDouble()),
+            mapping.placementMetersX, mapping.placementMetersZ,
+            Math.toDegrees(mapping.placementYawRadians.toDouble())))
+    }
+
+    /** 是否在走/转（契约 A;LocomotionEngine 相位非 IDLE,含 TURNING）。 */
+    fun isWalking(): Boolean = soulLink.walkSnapshot().phase != WalkPhase.IDLE
+
+    /**
+     * 当前相机位姿三元组（eye/target/up,世界单位;C4 收口后的 XR 口径 = 头部
+     * 位姿）。XR 宿主的 FaceDriver 桥（AvatarActor.getCameraLookAt 同形状）
+     * 消费——GazeMode.CAMERA 取 eye = 用户眼睛。未绑定头部位姿 = 手机默认源
+     * （Manipulator,装配期过渡态）。
+     */
+    fun cameraLookAt(): Triple<FloatArray, FloatArray, FloatArray> = soulLink.cameraLookAt()
+
+    // ── AvatarActor（orchestrator FaceDriver/GestureDriver/LocomotionDriver 的
+    //    消费面;PICO 冒烟 R2:controller=null 使三者全部装配不出来 → 口型/对视/
+    //    move 工具全灭。本桥把既有 soulLink 委托面补成正式契约,委托写法逐条
+    //    对齐手机端 AvatarController 同名 override,XR 差异只在两处:
+    //    getCameraLookAt = 头部位姿源(=用户眼睛,GazeMode.CAMERA 对视数据源),
+    //    setCameraShot 在 XR 下被 SoulLink 的 cinematicShotsEnabled=false 闸
+    //    no-op(头显无运镜概念,安全透传)。全部主线程,与 tick/契约 A 同线程。）
+
+    override fun setExpression(name: String, weight: Float) {
+        soulLink.setExpression(name, weight)
+    }
+
+    override fun clearAllExpressions() {
+        soulLink.clearAllExpressions()
+    }
+
+    override fun getAvailableExpressions(): List<String> = soulLink.getAvailableExpressions()
+
+    override fun setExpressionTransitionDuration(durationMs: Long) {
+        soulLink.setExpressionTransitionDuration(durationMs)
+    }
+
+    override fun loadVrmaAnimation(assetPath: String): Boolean =
+        soulLink.loadVrmaAnimation(assetPath)
+
+    override fun loadVrmaAnimationFromFile(path: String): Boolean =
+        soulLink.loadVrmaAnimationFromFile(path)
+
+    override fun playVrmaAnimation(loop: Boolean, speed: Float, fadeSeconds: Float) =
+        soulLink.playVrmaAnimation(loop, speed, fadeSeconds)
+
+    override fun stopVrmaAnimation(fadeSeconds: Float) =
+        soulLink.stopVrmaAnimation(fadeSeconds)
+
+    override fun setVrmaIdleAnimation(assetPath: String): Boolean =
+        soulLink.setVrmaIdleAnimation(assetPath)
+
+    override fun setVrmaIdleAnimationFromFile(path: String): Boolean =
+        soulLink.setVrmaIdleAnimationFromFile(path)
+
+    override fun clearVrmaIdleAnimation() {
+        soulLink.clearVrmaIdleAnimation()
+    }
+
+    override fun setLookAtTarget(x: Float, y: Float, z: Float) {
+        soulLink.setLookAtTarget(x, y, z)
+    }
+
+    override fun clearLookAtTarget() {
+        soulLink.clearLookAtTarget()
+    }
+
+    /** XR 口径 = 头部位姿源（XrHeadCameraPoseSource,非 null）:FaceDriver 的
+     *  GazeMode.CAMERA 取 eye 看向用户眼睛。 */
+    override fun getCameraLookAt(): Triple<FloatArray, FloatArray, FloatArray>? =
+        cameraLookAt()
+
+    override fun setBreathAmplitudeScale(scale: Float) {
+        soulLink.setBreathAmplitudeScale(scale)
+    }
+
+    override fun setBreathRateBpm(bpm: Float) {
+        soulLink.setBreathRateBpm(bpm)
+    }
+
+    override fun setBreathSpeaking(speaking: Boolean) {
+        soulLink.setBreathSpeaking(speaking)
+    }
+
+    /** 走的是 soulLink 世界单位坐标(契约 A walkToStage 已先经 mapping 换算;
+     *  LocomotionDriver 无锚点表 = XR 下不产调用,本签名仅为契约完备)。 */
+    override fun startWalk(targetX: Float, targetZ: Float, speed: Float): WalkStartResult =
+        soulLink.startWalk(targetX, targetZ, speed)
+
+    override fun stopWalk() {
+        soulLink.stopWalk()
+    }
+
+    /** 原地转向世界点(只转不挪):与 AvatarController 同式——快照位置 → 目标点
+     *  的绝对 yaw 后走 soulLink.turnTo(到达照常经 [walkFinished] 外流)。 */
+    override fun turnTo(targetX: Float, targetZ: Float): Boolean {
+        val s = soulLink.walkSnapshot()
+        val yawDeg = Math.toDegrees(
+            atan2((targetX - s.x).toDouble(), (targetZ - s.z).toDouble()),
+        ).toFloat()
+        return soulLink.turnTo(yawDeg)
+    }
+
+    override fun getWalkState(): WalkSnapshot? = soulLink.walkSnapshot()
+
+    override val walkFinished: SharedFlow<WalkFinished> get() = _walkFinished.asSharedFlow()
+
+    /** XR 停用运镜:SoulLink 内 cinematicShotsEnabled=false 闸 no-op;恒 null =
+     *  自由视角(get_current_view 内置工具的「无预设机位」语义)。 */
+    override fun getActiveCameraShot(): CameraShot? = soulLink.getActiveCameraShot()
+
+    override fun setCameraShot(shot: CameraShot) {
+        soulLink.setCameraShot(shot)
+    }
+
+    /** 走动步态配置透传（走动链前提:[walkToStage] 无步态 = NO_GAIT;host 从
+     *  assets 加载步态 VRMA,baseSpeed = 剪辑自然速度 m/s）。 */
+    fun setWalkGait(assetsPath: String, baseSpeed: Float): Boolean =
+        soulLink.setWalkGait(assetsPath, baseSpeed).also { ok ->
+            Log.i(TAG, "setWalkGait($assetsPath, baseSpeed=$baseSpeed): $ok")
+        }
+
+    /** 到达转身：面向用户（世界 yaw = atan2(用户−虚拟人) 经 soulLink.turnTo）。 */
+    private fun turnToFaceUser() {
+        val source = headPoseSource ?: return
+        source.headWorldPosition(headWorld)
+        val snap = soulLink.walkSnapshot()
+        val yawRad = atan2(headWorld[0] - snap.x, headWorld[2] - snap.z)
+        val ok = soulLink.turnTo(Math.toDegrees(yawRad.toDouble()).toFloat())
+        Log.i(TAG, "turnToFaceUser: avatar=(%.2f,%.2f)u user=(%.2f,%.2f)u yaw=%.0f°: %s".format(
+            snap.x, snap.z, headWorld[0], headWorld[2],
+            Math.toDegrees(yawRad.toDouble()), if (ok) "started" else "refused"))
+    }
+
+    /**
+     * STAGE yaw 提取（与 XR_CMD place 的 XrFrameSink.reanchorNow 同式）。
+     * [pose] 布局 = [x,y,z,qx,qy,qz,qw]（[XrHeadCameraPoseSource.headStagePose]
+     * / [XrStereoFrame] 同布局,qw 在位 6）:
+     * `yaw = atan2(2(qw·qy + qx·qz), 1 − 2(qy² + qz²))`。
+     *
+     * 已知近似（沿自 S0,评审已数值验证）：该式只在纯 yaw 四元数下等于真实
+     * 水平朝向,yaw+pitch 组合会偏小（yaw30°+pitch30° → 26.6°）。仅
+     * [reanchorToHead] 使用本式——它是「XR_CMD place 收口成方法」,保持与
+     * 真机已验证的 reanchorNow 逐位一致;需要精确水平朝向的路径（[comeToUser]）
+     * 用前向向量投影式,不用本函数。
+     */
+    private fun headYawRad(pose: FloatArray): Float =
+        atan2(
+            2f * (pose[6] * pose[4] + pose[3] * pose[5]),
+            1f - 2f * (pose[4] * pose[4] + pose[5] * pose[5]),
+        )
+
     /** 帧模拟位（§3.2 C2）:XR 渲染层每帧调一次，随后由它自行渲双眼。
      *  仅主线程;上一帧渲染完成后才允许进入（栅栏等待由渲染层保证）。 */
     fun tick(frameTimeNanos: Long) = soulLink.tick(frameTimeNanos)
@@ -224,6 +582,13 @@ class XrAvatarMount private constructor(
 
     companion object {
         private const val TAG = "AvatarXR"
+
+        /** [walkToStage]/[comeToUser] 的地面速度（m/s;AvatarActor.startWalk 的
+         *  默认档,DriveMath.WALK_MAX_MPS=1.2 内）。 */
+        const val WALK_SPEED_MPS = 1.0f
+
+        /** 「过来」的社交距离（米,方案 §5:用户位置沿视线水平退 1m,不贴脸）。 */
+        const val COME_DISTANCE_METERS = 1.0f
 
         /** 拉起 XR 模式 SoulLinkRenderer（C1 注入 + 主构造 ModelViewer 不绑视图）。 */
         fun create(context: Context, engine: Engine, config: AvatarConfig = AvatarConfig()): XrAvatarMount =

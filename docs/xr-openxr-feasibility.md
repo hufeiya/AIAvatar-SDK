@@ -168,16 +168,16 @@ S0 第一件事：把实例扩展、blend mode、swapchain 格式、推荐渲染
 
 ### 4.2 corelib 接缝清单
 
-| # | 接缝 | 现状锚点 | 改法 | 人日 |
-|---|---|---|---|---|
-| C1 | 引擎注入 | `SoulLinkRenderer.kt:122-127` | XR 模式用 `Engine.Builder().sharedContext(eglCtx).build()`;ModelViewer 走 `(engine, uiHelper)` 主构造，不绑视图 | 0.5 |
-| C2 | 抽出 `tick()` | `:687-825` | 抽 `internal fun tick(frameTimeNanos)`,包含除 `:822` 渲染和自投递以外的全部逻辑;手机端 doFrame 改成 tick + render,行为不变 | 1 |
-| C3 | RenderSurface | 24 处 `surfaceView` | 10 处 assets 改用构造参数里的 context;触摸、尺寸、销毁守卫走接口,XR 实现返回眼 RT 尺寸，不提供触摸 | 1 |
-| C4 | CameraPoseSource | 9 处 `getLookAt`、`projectToScreen :3824-3832`、景深 `:1162-1166`、skybox 曝光 `:1266` | 收口成一个接口。XR 下返回头部位姿;运镜、剖切、景深、屏幕投影在 XR 下停用 | 1 |
-| C5 | 多 View 设置 | `applyViewSettings :1099-1182` | 改为对“目标 View 列表”应用(手机 1 个,XR 2 个) | 0.5 |
-| C6 | 虚拟地面 | `:2835,:2922` | 新增 `setVirtualFloor(floorY, bounds)`,用合成碰撞体 | 1(计入 P1) |
-| C7 | XrStereoRenderer | 新增 `corelib/.../xr/` | 双 View 与相机、RT 池(眼数 × swapchain 图像数)、深度纹理、接影地面、灯光跟随、曝光同步 | 2~3(计入 P1) |
-| C8 | 公共实验 API | 新增 | `@ExperimentalXrApi AvatarXrRenderer(context, config, eglContext)`,暴露 `controller`、`attachSwapchains(...)`、`renderFrame(frame): Fence`、`destroy()` | 0.5 |
+| # | 接缝 | 现状锚点 | 改法 | 人日 | 状态(2026-11-10) |
+|---|---|---|---|---|---|
+| C1 | 引擎注入 | `SoulLinkRenderer.kt:122-127` | XR 模式用 `Engine.Builder().sharedContext(eglCtx).build()`;ModelViewer 走 `(engine, uiHelper)` 主构造,不绑视图 | 0.5 | S0 已落 |
+| C2 | 抽出 `tick()` | `:687-825` | 抽 `internal fun tick(frameTimeNanos)`,包含除 `:822` 渲染和自投递以外的全部逻辑;手机端 doFrame 改成 tick + render,行为不变 | 1 | S0 已落 |
+| C3 | RenderSurface | 24 处 `surfaceView` | 10 处 assets 改用构造参数里的 context;触摸、尺寸、销毁守卫走接口,XR 实现返回眼 RT 尺寸,不提供触摸 | 1 | **未做,批次二** |
+| C4 | CameraPoseSource | 9 处 `getLookAt`、`projectToScreen :3824-3832`、景深 `:1162-1166`、skybox 曝光 `:1266` | 收口成一个接口。XR 下返回头部位姿;运镜、剖切、景深、屏幕投影在 XR 下停用 | 1 | **✅ 批次一完成**(`internal/CameraPoseSource.kt` + `xr/XrHeadCameraPoseSource.kt`,9 组直读位姿点收口) |
+| C5 | 多 View 设置 | `applyViewSettings :1099-1182` | 改为对“目标 View 列表”应用(手机 1 个,XR 2 个) | 0.5 | S0 已落 |
+| C6 | 虚拟地面 | `:2835,:2922` | 新增 `setVirtualFloor(floorY, bounds)`,用合成碰撞体 | 1(计入 P1) | **✅ 批次一完成**(`internal/BoundsWalls.kt` 地板+安全区四墙;Pico 实机 STAGE bounds 未设置时只挂无界地板) |
+| C7 | XrStereoRenderer | 新增 `corelib/.../xr/` | 双 View 与相机、RT 池(眼数 × swapchain 图像数)、深度纹理、接影地面、灯光跟随、曝光同步 | 2~3(计入 P1) | S0 已落骨架;**完整版(接影地面、灯光跟随、曝光同步)批次二** |
+| C8 | 公共实验 API | 新增 | `@ExperimentalXrApi AvatarXrRenderer(context, config, eglContext)`,暴露 `controller`、`attachSwapchains(...)`、`renderFrame(frame): Fence`、`destroy()` | 0.5 | 本批未涉及 |
 
 ### 4.3 `:avatar-xr` 原生层
 
@@ -231,16 +231,18 @@ S0 第一件事：把实例扩展、blend mode、swapchain 格式、推荐渲染
 
 ### P1 MVP(≈14~19 人日)
 
-| 项 | 人日 |
-|---|---|
-| corelib 接缝 C1~C5、C8 正式化 + 手机端回归 | 3~4 |
-| XrStereoRenderer 完整版 C7(接影地面、灯光跟随、曝光同步、色彩路线 A/B 定案、renderScale) | 2~3 |
-| 虚拟地面 C6 + STAGE 边界四面墙 + 放置 | 1.5~2 |
-| `:xrapp` 宿主(接大脑、PTT、XR_CMD、FeatureFlags、push-api-keys 参数化) | 2~3 |
-| 手柄交互(OpenXR 动作集：指地走、重新放置、PTT、摇杆) | 1.5~2 |
-| 空间音频 v1 | 1~1.5 |
-| 帧节拍优化(栅栏流水线)+ 性能调参 | 1.5~2 |
-| 真机验收 + 文档回填 | 1~1.5 |
+| 项 | 人日 | 状态(2026-11-10) |
+|---|---|---|
+| corelib 接缝 C1~C5、C8 正式化 + 手机端回归 | 3~4 | C4 ✅ 批次一完成;C3、C8 未做批次二;手机端小米真机回归未做 |
+| XrStereoRenderer 完整版 C7(接影地面、灯光跟随、曝光同步、色彩路线 A/B 定案、renderScale) | 2~3 | 批次二(骨架 S0 已落;路线 A 已定案 §11) |
+| 虚拟地面 C6 + STAGE 边界四面墙 + 放置 | 1.5~2 | ✅ 批次一完成(冒烟第 1~3 轮放置/重新放置均过) |
+| `:xrapp` 宿主(接大脑、PTT、XR_CMD、FeatureFlags、push-api-keys 参数化) | 2~3 | ✅ 批次一完成(冒烟第 3 轮 PTT 对话含口型过) |
+| 手柄交互(OpenXR 动作集:指地走、重新放置、PTT、摇杆) | 1.5~2 | ✅ 批次一完成(指地走/重新放置/PTT 冒烟过;摇杆路径未冒烟) |
+| 空间音频 v1 | 1~1.5 | 批次二 |
+| 帧节拍优化(栅栏流水线)+ 性能调参 | 1.5~2 | 批次二(冒烟期 AVATAR-FPS 22~36) |
+| 真机验收 + 文档回填 | 1~1.5 | 冒烟 3 轮 + 本文回填已做;§9 完整佩戴态验收批次二 |
+
+> 批次一(2026-11-10)交付了上表标注 ✅ 的各项与 C4/C6 两接缝;门禁全绿,真机冒烟 3 轮第 3 轮五项全过。逐文件改动清单、门禁与冒烟全记录见 `docs/xr-s0-jitter-debug-handoff.md`「P1 批次一(2026-11-10)」小节与本文末「P1 批次一结果」小节。
 
 ### P2(按需，各项独立)
 
@@ -466,3 +468,32 @@ loader 与透视机制定案见 §11 表。能力 dump 要点(logcat tag=AvatarX
 - **C7 完整版**:三 SPOT 灯 rig 跟随、接影地面、曝光同步(遗留 12;§6 P1 已列)。
 - **G1 复核**:佩戴态近看 sRGB 色彩与透明边缘;不过才按 §7 退路换路线 B(§11 定案 3 的附带条件)。
 - **手机端回归与 Stage 路径**:按 §8 全量门禁 + 小米真机五项执行;Stage 路径属 P3(遗留 2)。
+
+## P1 批次一结果(2026-11-10 回填)
+
+> P1 按「批次一=交互与接缝主体 / 批次二=音频、画质与性能」分两批交付。门禁全绿;真机(Pico 4 佩戴)冒烟 3 轮——第 1、2 轮各暴露缺陷并当场修复复测,第 3 轮五项(放置/PTT 对话/指地走/「过来」/对视)全过。逐文件改动清单、门禁与三轮冒烟全记录见 `docs/xr-s0-jitter-debug-handoff.md` 末尾「P1 批次一(2026-11-10)」小节。
+
+### 批次一完成项
+
+| 项 | 落点 |
+|---|---|
+| C4 对视接缝 | `corelib/.../internal/CameraPoseSource.kt`(接口五面 + 手机实现 `ManipulatorCameraPoseSource`,逐位委托原读取面)、`xr/XrHeadCameraPoseSource.kt`(双眼中点+半球对齐合成头部位姿);SoulLinkRenderer 9 组直读位姿点收口(VFX 朝向/手柄相对方向/剖切×2/对视根 `cameraLookAt`→FaceDriver `GazeMode.CAMERA`/projectToScreen/运镜×3/景深/skybox 曝光);XR 停用面:projectToScreen 恒 null、景深 no-op、运镜门禁关、曝光=双眼相机同款常量(`XrStereoRenderer.kt:641-643`);头部位姿经 `XrStereoRenderer.onStereoFrame`(`:113`,置于 tick 槽之前,G5 分段口径不变)+`XrAvatarMount.bindStereoRenderer`(`:294`)喂入 |
+| C6 虚拟地面+安全区 | `internal/BoundsWalls.kt`(纯 JVM:地板薄板 + STAGE 矩形→四墙,h=2.6m/厚 0.1m)+`SoulLinkRenderer.setVirtualFloor`(`:1468`,attach/关闭复位);NO_SCENE 守卫改 `walkSceneGuardPassed`(`:3267,:3357`,手机端 virtualFloorEnabled 恒 false 行为逐位不变);`XrAvatarMount` 契约 A 六方法(`:314`~`:421`)。Pico 实机 STAGE bounds 未设置(S0 dump `XR_SPACE_BOUNDS_UNAVAILABLE`)时只挂无界地板,墙待 bounds 可用 |
+| OpenXR 手柄输入(契约 B) | `avatar-xr/src/main/cpp/xr_input.cpp`(动作集 player:primary/trigger/grip/joystick/双手 aim pose;绑定探测 KHR simple_controller 保底→pico/neo3_controller→oculus/touch_controller,生效 profile 经 `xrGetCurrentInteractionProfile` dump 落 `[XR-INPUT]` 日志,失败降级不静默)+`XrInputEvents.kt`(契约 B 接口)+`XrInputDispatcher.kt`(纯 JVM 状态沿提取/卡住按下清理/异常隔离)+`OpenXrHost.inputListener`(事件在 XR 线程回调);每帧轮询挂 `xrBeginFrame` 之后,帧泵结构未动。冒烟期修一处:poseAction 由 grip pose 改绑 aim pose(指地走射线方向,`xr_input.cpp:3,187-188`) |
+| xrapp 接大脑/PTT/指地走/「过来」/对视 | `XrBrainHost.kt`(主线程装配 `AvatarSession` 照抄 SimpleDemo;controller=晚绑定 Actor 桥 `XrMountActorBridge`,FaceDriver/口型/对视激活)+`XrAiPrefs.kt`(与 app 同读 demo_settings 同名键)+`XrVoiceInput.kt`(PTT:AAC 16kHz、`VOICE_COMMUNICATION` 音源、SPEAKING 半双工)+`XrInteraction.kt`(右手握把+扳机=指地走 `walkToStage(x,z,true)`、左手握把+扳机=重新放置 `reanchorToHead()`、A 键=PTT;XR 线程事件切主线程)。冒烟期修复:TTS 播放、口型 lip sync、LLM 走动工具注册、FaceDriver 装配 |
+| XR_CMD 扩展 | `XrCommands.kt`:新增 `state`(XR-STATE| 前缀)/`send_chat`/`speak`/`walk_to <x> <z>`/`come`/`floor ±cm`/`scale <f>`/`play_anim <id>`/`help`;`place` 改走契约 A `reanchorToHead` 收口;多词参数=首个空白后整段+成对引号剥离。`floor`/`scale` 无 corelib 写入缝,只记录 pending 不假装成功(遗留) |
+| FeatureFlags | `XRFeatureFlags.kt`:`XR_PASSTHROUGH=true`、`XR_SPATIAL_AUDIO=false`、`XR_SHADOW_CATCHER=false`(后两者标注批次二),进启动日志与 `state` |
+| push-api-keys 参数化 | `push_api_keys.sh`:参数1=目标包名(默认 `com.neethu.aiavatar_sdk`)、参数2=prefs 名(默认 `demo_settings`),不传参=原行为(`:19-20`);XR 包 `com.neethu.aiavatar_xr` 已实测推 6 key+回读校验过 |
+
+新增纯 JVM 单测:`BoundsWallsTest`(10 项)、`CameraPoseSourceTest`(6 项)、`XrInputDispatcherTest`(12 项)。
+
+### 批次二遗留项
+
+| 项 | 现状 |
+|---|---|
+| 空间音频 v1 | 未做(TTS 播放仍单声道);FeatureFlags 已留 `XR_SPATIAL_AUDIO=false` 开关位 |
+| C7 完整版(接影地面、灯光跟随、曝光同步) | S0 骨架在,完整版未做;真机当前默认关双眼阴影(`--ei shadow 1` 可恢复),接影地面未接 |
+| C3 RenderSurface | 未做(§2.3 的 24 处 `surfaceView` 引用未动) |
+| 帧节拍优化 + 72Hz G2 复测 | 未做;冒烟期 AVATAR-FPS 22~36,与 S0 末已知性能缺口一致,佩戴态 G2/G5 数字待批次二重采 |
+
+另有三笔批次一已知的非批次二遗留(手机端小米真机五项回归、XR_CMD floor/scale 无写入缝、`xrapp/build.gradle.kts` 越界口径确认),逐条见交接文档「P1 批次一」遗留问题。

@@ -10,6 +10,7 @@ add_library(avatarxr SHARED
         xr_session.cpp
         xr_swapchain.cpp
         xr_passthrough.cpp
+        xr_input.cpp
         xr_frame.cpp
         jni_bridge.cpp)
 

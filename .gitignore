@@ -56,3 +56,7 @@ assets/dream_bedroom/*.blend1
 
 # 场景源码分发包(源资产,源文件不入库)
 assets/dream_bedroom/*.zip
+
+# XR 证据/测量产物目录(评审③:191MB 构建与真机采集产物;docs 引用的
+# out/xr-s0/* 证据文件仅本地留存,误提交风险大)
+out/

@@ -15,7 +15,9 @@
 #include <openxr/openxr_platform.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -62,6 +64,37 @@ struct EyeSwapchain {
     GLuint fboForImage(uint32_t index) const {
         return (index < fbos.size()) ? fbos[index] : 0;
     }
+};
+
+// ── 输入(契约 B,xr_input.cpp)──────────────────────────────────────────────
+// C++→Kotlin 分发桥:C++ 每帧轮询只取 OpenXR 动作**原始状态**,经 JNI 投给
+// Kotlin 侧 XrInputDispatcher(按下/松开事件沿、事件分发、异常隔离都在那边,
+// 可单测)。C++ 只持分发器的 GlobalRef;换手用原子指针,退役引用延迟到 XR
+// 线程下一帧轮询前回收,避免回调进行中 DeleteGlobalRef 造成 use-after-free。
+struct XrInputDispatcherRef {
+    jobject obj{nullptr};
+    jmethodID mDispatchButton{nullptr};   // (IIZZ)V  action,hand,active,state
+    jmethodID mDispatchJoystick{nullptr}; // (IZFF)V  hand,active,x,y
+    jmethodID mDispatchPose{nullptr};     // (IZFFFFFFF)V  hand,valid,px,py,pz,qx,qy,qz,qw
+};
+
+struct XrInputState {
+    bool setupAttempted{false};   // 本会话已尝试过初始化(失败也不再重试)
+    bool enabled{false};          // 动作集创建+绑定建议+attach 全部成功才 true
+    bool currentProfileDumped{false};  // 已 dump 过当前生效 profile(每个会话一次)
+    XrActionSet actionSet{XR_NULL_HANDLE};
+    XrAction primaryAction{XR_NULL_HANDLE};    // primary(按钮 click,PTT 用)
+    XrAction triggerAction{XR_NULL_HANDLE};
+    XrAction gripAction{XR_NULL_HANDLE};
+    XrAction joystickAction{XR_NULL_HANDLE};   // thumbstick x/y
+    XrAction poseAction{XR_NULL_HANDLE};       // grip pose
+    XrPath handPath[2]{XR_NULL_PATH, XR_NULL_PATH};   // /user/hand/left, /user/hand/right
+    XrSpace poseSpace[2]{XR_NULL_HANDLE, XR_NULL_HANDLE};  // grip pose 的 action space
+    bool sessionNotFocusedLogged{false};       // SESSION_NOT_FOCUSED 只解释一次
+    XrTime lastWarnTime{0};                    // 告警节流(displayTime 域,5 s 一条)
+    std::atomic<XrInputDispatcherRef*> dispatcher{nullptr};
+    std::mutex retiredMutex;
+    std::vector<XrInputDispatcherRef*> retired;  // 旧分发器引用,XR 线程回收
 };
 
 // ── 全局会话状态(S0.1 单会话单实例,进程内唯一)──────────────────────────
@@ -121,6 +154,8 @@ struct XrAppState {
         XrTime displayTime{0};              // begin 的 xrWaitFrame 预测显示时刻
         double displayPeriodMs{0.0};        // 预测帧周期(ms,统计 Hz 用)
     } handshake;
+    // 输入(契约 B 手柄输入,xr_input.cpp):任何失败只降级打 logcat,不拖垮渲染
+    XrInputState input;
     // 扩展函数指针(xr_instance.cpp 取,session/帧用)
     PFN_xrGetOpenGLESGraphicsRequirementsKHR pfnGlesRequirements{nullptr};
     PFN_xrEnumerateDisplayRefreshRatesFB pfnEnumerateRefreshRates{nullptr};
@@ -157,6 +192,17 @@ void xrDestroyEyeSwapchains(JNIEnv* env);
 // xr_passthrough.cpp
 void xrSetupPassthrough(JNIEnv* env);
 void xrDestroyPassthrough(JNIEnv* env);
+// xr_input.cpp —— 契约 B 手柄输入。原则:input 子系统任何失败/异常只打
+// logcat 前缀 [XR-INPUT] 并降级停用,绝不抛出 Java 异常拖垮渲染主链路。
+// 注:OpenXR 没有"枚举全部 interaction profile"的 API(xrEnumerateInteractionProfiles
+// 不存在,openxr.h 已核实 0 命中),探测方式 = 候选 profile 逐个建议绑定(每个
+// 结果 loudly 落日志)+ xrGetCurrentInteractionProfile dump 每只手当前生效 profile。
+void xrInputSetup(JNIEnv* env);                       // 动作集+候选 profile 绑定+attach+action space
+void xrInputPoll(JNIEnv* env, XrTime displayTime);    // 每帧轮询(帧循环挂点,xr_frame.cpp 调)
+void xrInputSetDispatcher(JNIEnv* env, jobject d);    // Kotlin 分发器换手(可 null)
+void xrInputDumpCurrentProfiles(JNIEnv* env);         // 当前生效 profile(手柄识别/profile 变更时)
+void xrInputShutdown(JNIEnv* env);                    // teardown(先于 xrDestroySession)
+
 // xr_frame.cpp —— S0.2 两段式帧握手(§3.2):begin 由 XR 线程执行到
 // acquire+wait 图像为止,把位姿/FOV/图像索引交给主线程渲 Filament;end 在主
 // 线程画完后由 XR 线程调用,release 图像并 xrEndFrame。

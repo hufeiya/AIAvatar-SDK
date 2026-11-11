@@ -103,6 +103,15 @@ class XrStereoRenderer(
      */
     var tickHandler: ((frameTimeNanos: Long) -> Unit)? = null
 
+    /**
+     * C4 对视缝（docs/xr-openxr-feasibility.md §4.2）：每帧位姿观察者——
+     * renderFrame 开头（分段计时 t0 之前，不进 tick/CPU/GPU 任何分段，G5
+     * 口径不变）、tick 槽之前调用（主线程）。宿主经 XrAvatarMount.
+     * bindStereoRenderer 把它接到 XR 头部位姿源（XRHeadCameraPoseSource），
+     * 对视链路/手柄相对方向读到的头部位姿与本帧双眼相机同源同步。
+     */
+    var onStereoFrame: ((frame: XrStereoFrame) -> Unit)? = null
+
     // ── Filament 对象（全部 engine 侧，destroy 按建序逆序释放）──────────────
     private var renderer: Renderer? = null
     private var scene: Scene? = null
@@ -190,7 +199,7 @@ class XrStereoRenderer(
             cameraEntities[eye] = EntityManager.get().create()
             val camera = engine.createCamera(cameraEntities[eye])
             // §3.4 曝光同步：抄 ModelViewer 默认（sunny-16 对齐平行光 100k lux）
-            camera.setExposure(16f, 1f / 125f, 100f)
+            camera.setExposure(EXPOSURE_APERTURE, EXPOSURE_SHUTTER_SPEED_S, EXPOSURE_SENSITIVITY_ISO)
             view.camera = camera
             builtCameras[eye] = camera
         }
@@ -327,6 +336,9 @@ class XrStereoRenderer(
             "XR 图像索引越界: ${frame.leftImageIndex}/${frame.rightImageIndex}, " +
                 "池大小=${leftTargets.size}/${rightTargets.size}"
         }
+        // C4:头部位姿喂入先于 tick 槽(tick 内的驱动轴消费与对视链路读到的
+        // 是本帧位姿);放在 t0 之前,不进任何分段(G5 口径不变)
+        onStereoFrame?.invoke(frame)
         val t0 = System.nanoTime()
         tickHandler?.invoke(frame.frameTimeNanos)
         val t1 = System.nanoTime()
@@ -623,6 +635,12 @@ class XrStereoRenderer(
 
         /** GL_RGBA8:runtime 回退的非 sRGB 格式(无硬件 sRGB 编码,导入走 RGBA8)。 */
         const val GL_RGBA8 = 0x8058L
+
+        /** §3.4 曝光同步常量:两眼相机抄 ModelViewer 默认(sunny-16 对齐 100k lux;
+         *  C4 的 XR 头部位姿源 cameraExposure 返回同一组值,与手机端亮度一致)。 */
+        const val EXPOSURE_APERTURE = 16f
+        const val EXPOSURE_SHUTTER_SPEED_S = 1f / 125f
+        const val EXPOSURE_SENSITIVITY_ISO = 100f
 
         /** corelib 内置 IBL（与手机端 AvatarConfig.BUILT_IN_IBL 同源同文件）。 */
         const val BUILT_IN_IBL = "corelib/default_env.ktx"

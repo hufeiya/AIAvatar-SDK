@@ -4,11 +4,19 @@ plugins {
 }
 
 // Package the existing demo model without maintaining a second 29 MB source copy.
+// P1(评审①)加打包走动步态 VRMA:与手机端默认走步正本同文件
+// (app SceneMetaParser.DEFAULT_WALK_CLIP),无步态 = walkToStage/comeToUser
+// NO_GAIT 拒绝(MainActivity.WALK_GAIT_ASSET 与此一致)。
 val copyXrAvatar by tasks.registering(Sync::class) {
     from(rootProject.file("app/src/main/assets/vrms")) {
         include("Doubao_SideSweptBob_BlackHair_ARKit52_v4.vrm")
+        into("vrms")
     }
-    into(layout.buildDirectory.dir("generated/xrAssets/vrms"))
+    from(rootProject.file("app/src/main/assets/animations")) {
+        include("Female Normal Walk.vrma")
+        into("animations")
+    }
+    into(layout.buildDirectory.dir("generated/xrAssets"))
 }
 
 android {
@@ -42,6 +50,9 @@ dependencies {
     implementation(project(":avatar-xr"))
     // S0.2:XrStereoRenderer(C7 骨架)在 corelib,corelib 不依赖 OpenXR(§4.1 边界)
     implementation(project(":corelib"))
+    // P1 任务 1(接大脑):AvatarSession 在 orchestrator;其 api 链带上
+    // avatar-ai-adapter(LLM/TTS/ASR 适配器)与 corelib,协程经 api 暴露
+    implementation(project(":avatar-orchestrator"))
     // corelib 的 Filament 依赖是 implementation 不透出;xrapp 直接建 Engine(sharedContext)
     implementation("com.google.android.filament:filament-android:1.68.3")
     // Utils.init()(原生库加载,含 gltfio)在 filament-utils

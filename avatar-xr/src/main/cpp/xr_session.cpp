@@ -166,6 +166,10 @@ void xrPollEvents(JNIEnv* env) {
             }
             case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
                 LOGI("interaction profile changed");
+                // 手柄识别/profile 变更:dump 左右手当前生效的 interaction profile
+                // (契约 B:按钮实体以运行时 dump 为准)
+                xrInputDumpCurrentProfiles(env);
+                env->ExceptionClear();
                 break;
             default:
                 // PICO 厂商事件(S0 不解析):打类型号继续,不当致命

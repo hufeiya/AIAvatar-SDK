@@ -55,6 +55,11 @@ int xrBeginXRFrame(JNIEnv* env, jfloatArray outPoseFov, jintArray outImgIdx,
         return -1;
     }
 
+    // ── 2.5 手柄输入轮询(契约 B 挂点):与 views 同一 predictedDisplayTime
+    //  定位 grip pose。xrInputPoll 内部吞掉一切失败/异常,绝不影响渲染主链路。
+    xrInputPoll(env, fs.predictedDisplayTime);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+
     const bool visible = stateVisible(xrSessionState());
     if (visible && !app().refreshRequestedOnce) {
         // 首个可见帧补刀:nativeCreate 时会话未 RUNNING,刷新率请求可能被 runtime 忽略

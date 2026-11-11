@@ -1,18 +1,27 @@
 #!/usr/bin/env bash
 # 把仓库根目录 secrets.properties 的所有 API Key 写入 adb 设备上 demo app 的
 # SharedPreferences(demo_settings.xml)。应用未安装的设备直接跳过,不做任何事。
+#
+# 用法(P1 XR 参数化):
+#   push_api_keys.sh                      # 不传参 = 原行为(手机 demo)
+#   push_api_keys.sh com.neethu.aiavatar_xr          # 目标 Pico 头显宿主(xrapp)
+#   push_api_keys.sh com.neethu.aiavatar_xr demo_settings  # 包名 + prefs 名
+# 参数 1=目标包名(默认 com.neethu.aiavatar_sdk),参数 2=prefs 名(默认
+# demo_settings)。两端读同一套键名:手机端正本
+# app/src/main/java/com/neethu/aiavatar_sdk/AiChat.kt,XR 端
+# xrapp/src/main/java/com/neethu/aiavatar_xr/XrAiPrefs.kt。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 PROPS="$REPO_ROOT/secrets.properties"
 
-PKG="com.neethu.aiavatar_sdk"
-PREFS_NAME="demo_settings"
+PKG="${1:-com.neethu.aiavatar_sdk}"
+PREFS_NAME="${2:-demo_settings}"
 MAIN_ACTIVITY="$PKG/.MainActivity"
 PREFS_PATH="/data/data/$PKG/shared_prefs/$PREFS_NAME.xml"
 
-# secrets.properties 键 → SharedPreferences 键(正本 app/src/main/java/com/neethu/aiavatar_sdk/AiChat.kt)
+# secrets.properties 键 → SharedPreferences 键(正本 app/src/main/java/com/neethu/aiavatar_sdk/AiChat.kt;XR 端 xrapp .../XrAiPrefs.kt 同键名只读)
 MAPPING=(
   "SILICONFLOW_API_KEY:ai_api_key_siliconflow"
   "VOLCANO_ARK_API_KEY:ai_api_key_volcano"
