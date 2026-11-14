@@ -71,7 +71,9 @@ object XrHeadPoseCache {
  * 不做聊天列表);人物/动作表情 = 占位(阶段3/4 接入);设置 = AI 表单
  * ([UiPanelSettingsPage],分片3 五字段草稿 + 分片4「保存并生效」接线:按钮经
  * [onSaveSettings] → XrCompanionHost.apply,状态行随 [onApplyStatus] 直显四态,
- * Key 明文不出现在任何回显/日志/状态行)。
+ * Key 明文不出现在任何回显/日志/状态行)。XR_CMD 冒烟入口(分片5:page/form/
+ * save/status,解析与回显正本在 [PanelSmokeCmd],form/save 与手指编辑同一条
+ * 草稿数据路径)见文末「冒烟入口」节。
  * POC 验证控件(按钮 A/▲▼/滑杆/测试开关/IME 实验编辑框)已删除,其结论固定
  * 在 poc 文档 §2。
  *
@@ -518,6 +520,83 @@ class UiPanel(
         chatSummaryView?.text = chatSummaryLines().joinToString("\n")
     }
 
+    // ── XR_CMD panel 冒烟入口(分片5;解析/回显正本 PanelSmokeCmd,回调经
+    //    MainActivity 的 panelSmoke 缝进入;form/save 与手指编辑同一条草稿数据
+    //    路径,Key 明文不进任何回显)────────────────────────────────────────────
+
+    /**
+     * page <0-3|对话|人物|动作|设置>:页导航(页签点击同一条 [switchTab] 路径;
+     * 数字/中文归一在 PanelSmokeCmd.parse)。View 树未建(会话未出帧)时只记
+     * 目标页——建树/打开落在该页([buildTreeIfNeeded] 以 [currentTab] 起页)。
+     */
+    fun smokePage(tab: PanelTab): String {
+        if (root == null) currentTab = tab else switchTab(tab)
+        return PanelSmokeCmd.pageEcho(tab, describe())
+    }
+
+    /** form get <字段>:读设置页草稿单字段(Key 字段恒经 maskSecret 遮罩)。 */
+    fun smokeFormGet(field: PanelFormField): String {
+        val draft = ensureSmokeDraft()
+            ?: return PanelSmokeCmd.unavailableEcho("form", TREE_NOT_READY)
+        return PanelSmokeCmd.formGetEcho(field, fieldValue(draft, field))
+    }
+
+    /**
+     * form set <字段> <值>:写草稿(**不落 prefs**,落盘只经 save 触发的保存链);
+     * provider/voice 走绝对值写入([SettingsFormState.setProvider]/[SettingsFormState
+     * .setVoice],语义与循环按钮一致),写后刷新回显与编辑框(与手指编辑同一条路径)。
+     */
+    fun smokeFormSet(field: PanelFormField, value: String): String {
+        val draft = ensureSmokeDraft()
+            ?: return PanelSmokeCmd.unavailableEcho("form", TREE_NOT_READY)
+        when (field) {
+            PanelFormField.PROVIDER -> {
+                val target = PanelSmokeCmd.parseProvider(value)
+                    ?: return PanelSmokeCmd.formSetBadValueEcho(field, PanelSmokeCmd.providerChoices())
+                if (draft.provider != target) draft.setProvider(target)  // 同商 no-op:不重载 Key 草稿
+            }
+            PanelFormField.MODEL -> draft.setLlmModel(value)
+            PanelFormField.BASE_URL -> draft.setCustomBaseUrl(value)
+            PanelFormField.KEY -> draft.setApiKey(value)
+            PanelFormField.VOICE -> draft.setVoice(PanelSmokeCmd.normalizeVoiceValue(value))
+        }
+        settingsPage?.smokeAfterWrite()
+        return PanelSmokeCmd.formSetEcho(field, draft.toLogSummary())
+    }
+
+    /** save:触发保存生效链(= 设置页「保存并生效」同一条提交:onSave(mergeInto(base), base))。 */
+    fun smokeSave(): String {
+        val draft = ensureSmokeDraft()
+            ?: return PanelSmokeCmd.unavailableEcho("save", TREE_NOT_READY)
+        val summary = draft.toLogSummary()
+        log("UI-PANEL-SETTINGS: 冒烟提交保存 $summary")
+        onSaveSettings(draft.mergeInto(draft.base), draft.base)
+        return PanelSmokeCmd.saveEcho(summary)
+    }
+
+    /** status:页签+草稿摘要+applyStatus 单行(Key 遮罩;只读,不触发草稿载入)。 */
+    fun smokeStatus(): String {
+        val draft = settingsPage?.smokeDraft()?.toLogSummary()
+            ?: "未载入(先 panel page 设置 载入草稿)"
+        return PanelSmokeCmd.statusEcho(describe(), draft, lastApplyStatus.statusLine())
+    }
+
+    /** 冒烟 form/save 的草稿源(未进过设置页先经 onEnter 载一次;null=View 树未建)。 */
+    private fun ensureSmokeDraft(): SettingsFormState? {
+        val page = settingsPage ?: return null
+        if (page.smokeDraft() == null) page.onEnter()
+        return page.smokeDraft()
+    }
+
+    /** form get 单字段读回(Key 恒遮罩;其余取草稿显示/存储口径)。 */
+    private fun fieldValue(draft: SettingsFormState, field: PanelFormField): String = when (field) {
+        PanelFormField.PROVIDER -> "${draft.provider.name}(${draft.provider.label})"
+        PanelFormField.MODEL -> draft.llmModelDisplay
+        PanelFormField.BASE_URL -> draft.customBaseUrl.ifBlank { "(空)" }
+        PanelFormField.KEY -> draft.maskSecret()
+        PanelFormField.VOICE -> draft.voice.ifBlank { "留空(默认)" }
+    }
+
     /**
      * 设置页草稿源(进设置页时取):共享编解码正本 loadAiPrefs(含旧键迁移
      * 兜底)读 XR 自己的 `demo_settings`——与 XrBrainHost.prefs(XrAiPrefs)
@@ -735,6 +814,9 @@ class UiPanel(
 
         private const val BLINK_PERIOD_MS = 500L
         private const val COST_LOG_EVERY = 50
+
+        /** 冒烟 form/save 在 View 树未建时(会话未出帧)的统一不可用原因。 */
+        private const val TREE_NOT_READY = "面板 View 树未就绪(会话未出帧,先等面板装配)"
 
         private val PANEL_BG = Color.argb(216, 16, 20, 26)
         private val PANEL_STROKE = Color.argb(90, 255, 255, 255)

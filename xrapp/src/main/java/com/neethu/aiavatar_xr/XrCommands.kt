@@ -26,6 +26,7 @@ import com.neethu.corelib.xr.XrWorldMapping
  * | floor | `<±cm>` | 地面高度偏移**真生效**(XrAvatarMount.applyFloorOffsetCm:碰撞地面重挂+虚拟人根位随移;绝对值口径,重复发送不叠加) |
  * | scale | `<f>` | 等身缩放**真生效**(XrAvatarMount.applyAvatarScale;f=相对标定等身的目标系数,1.0=回到标定;走动中被拒) |
  * | play_anim | `<id>` | VRMA 动画(实现为挂成 idle 循环,见 applyPlayAnim) |
+ * | panel | `open/close/toggle/place/state` + 冒烟 `page/form/save/status/probe` | UI 面板开关/重新放置/状态;冒烟=页导航/表单读写草稿/保存生效链/状态回显/文件选择器探针(解析与回显正本 PanelSmokeCmd,分片5) |
  * | opaque | 无 | 诊断 A/B:不透明投影层 ↔ 透视 |
  * | help | 无 | 命令表 |
  *
@@ -433,6 +434,7 @@ class XrCommands(
                 }.joinToString(" ") + (if (b.size > STATE_ANCHOR_PREVIEW) " +${b.size - STATE_ANCHOR_PREVIEW}" else "")
             }
         } ?: "命令层未就绪"))
+        add("panel: " + describePanel())
         add("xrCmd: executed=$commandsExecuted | ${describeInteraction()}")
         add("controls: PTT=右手 A/B(左手 X/Y 同效)按住,响一声=开录、两声=已收录、低音=没录上 | 指地走=右手握把+扳机 | 重新放置=左手握把+扳机 | " +
             "面板开关=握把单独长按600ms(命中面板时扳机=点击/拖动,摇杆=滚动) | " +
@@ -442,34 +444,70 @@ class XrCommands(
     /** 交互层计数(state 行用;MainActivity 装配后注入)。 */
     var describeInteraction: () -> String = { "interaction 未装配" }
 
+    /** panel 状态行(state 快照用;MainActivity 装配后注入,= panel state 同源)。 */
+    var describePanel: () -> String = { "panel 未装配(XR_UI_PANEL 关?)" }
+
     /**
      * 阶段0 UI 面板子命令(MainActivity 装配后注入;XR_UI_PANEL 关时为 null):
-     * `panel open|close|toggle|place|state|probe`,返回回显文本。佩戴态入口=握把
+     * `panel open|close|toggle|place|state`,返回回显文本。佩戴态入口=握把
      * 单独长按 600ms;本命令是调试兜底(不依赖手势,便于隔着佩戴问题排查)。
-     * probe=文件选择器可达性探针(阶段2 首日补测,评审意见8),其余冒烟子命令
-     * 归分片5 统一收口。
+     * 分片5 起 page/form/save/status/probe 五个冒烟子命令改走 [panelSmoke]
+     * (解析正本 PanelSmokeCmd),本缝只留面板开关/放置/状态。
      */
     var panelControl: ((String) -> String)? = null
 
+    /**
+     * panel 冒烟子命令缝(分片5,评审意见6「入口统一挂既有 panel 子命令」;
+     * MainActivity 装配后注入;XR_UI_PANEL 关时为 null):`panel page|form|save|
+     * status|probe <参数>` 的**整段参数原样**传入(大小写不折——form set 的
+     * Key/模型名大小写敏感),返回回显文本。解析与回显构造正本在 [PanelSmokeCmd]
+     * (纯 JVM,PanelSmokeCmdTest 锁定),执行在 UiPanel 冒烟入口与探针。
+     */
+    var panelSmoke: ((String) -> String)? = null
+
     private fun applyPanel(arg: String) {
-        val f = panelControl
-        if (f == null) {
-            logErr("panel: 未装配(XR_UI_PANEL 关或 POC 未接)")
+        // 空参数沿用阶段0 语义=toggle(仅面板面);首词折小写做路由,余段原样透传
+        val trimmed = arg.trim()
+        if (trimmed.isEmpty()) {
+            routePanel("toggle", "toggle")
             return
         }
-        val sub = arg.trim().lowercase().ifEmpty { "toggle" }
-        if (sub !in PANEL_SUBS) {
-            logErr("panel: 用法 panel open|close|toggle|place|state|probe(收到 '$sub')")
-            return
+        val head = trimmed.substringBefore(' ').trim().lowercase()
+        routePanel(head, trimmed)
+    }
+
+    /**
+     * panel 子命令路由(分片5):open/close/toggle/place/state 走原 UiPanel 面
+     * ([panelControl]);page/form/save/status/probe 走冒烟回调([panelSmoke],
+     * 参数整段原样);白名单外拒绝。两条缝均为「未装配→错误、装配→logOk 回显」。
+     */
+    private fun routePanel(head: String, arg: String) {
+        when {
+            head in PANEL_SMOKE_SUBS -> {
+                val f = panelSmoke
+                if (f == null) logErr("panel: 冒烟子命令未装配(XR_UI_PANEL 关或 POC 未接)")
+                else logOk("panel: ${f(arg)}")
+            }
+            head in PANEL_PANEL_SUBS -> {
+                // 阶段0 五子命令不带参,沿用旧行为「整段须恰为子命令」
+                // (大小写不敏感;"panel open foo" 一律报用法错,不静默忽略余段)
+                if (arg.lowercase() != head) {
+                    logErr("panel: ${PANEL_PANEL_SUBS.joinToString("/")} 不带参数(收到 '$arg')")
+                } else {
+                    val f = panelControl
+                    if (f == null) logErr("panel: 未装配(XR_UI_PANEL 关或 POC 未接)")
+                    else logOk("panel: ${f(head)}")
+                }
+            }
+            else -> logErr("panel: 用法 panel ${PanelSmokeCmd.PANEL_SUBS_TEXT}(收到 '$arg')")
         }
-        logOk("panel: ${f(sub)}")
     }
 
     private fun printHelp() {
         log(
             "XR_CMD 命令表: state | send_chat <text> | speak <text> | walk_to <x> <z> | " +
                 "come | place | floor <±cm> | scale <f> | anchor save/list/goto/remove <名> | " +
-                "play_anim <id> | panel open/close/toggle/place/state/probe | opaque | help " +
+                "play_anim <id> | panel ${PanelSmokeCmd.PANEL_SUBS_TEXT} | opaque | help " +
                 "(多词参数: adb shell am broadcast -a com.neethu.aiavatar_xr.XR_CMD " +
                 "--es cmd \"speak '你好 世界'\")"
         )
@@ -507,7 +545,17 @@ class XrCommands(
         /** state 锚点行预览条数(超出打 +N)。 */
         private const val STATE_ANCHOR_PREVIEW = 6
 
-        /** panel 子命令白名单(probe=文件选择器可达性探针,阶段2 首日补测)。 */
-        private val PANEL_SUBS = setOf("open", "close", "toggle", "place", "state", "probe")
+        /** 走原 UiPanel 面([panelControl])的子命令(阶段0 行为不变)。 */
+        private val PANEL_PANEL_SUBS = setOf("open", "close", "toggle", "place", "state")
+
+        /** 走 [panelSmoke] 冒烟回调的子命令(分片5;解析正本 PanelSmokeCmd)。 */
+        private val PANEL_SMOKE_SUBS = PanelSmokeCmd.SUBS
+
+        /**
+         * panel 子命令全量白名单(阶段0 面板面 + 分片5 冒烟;help 文案/冒烟矩阵
+         * 三方同口径,internal 供 PanelSmokeCmdTest 对拍)。冒烟段正本=
+         * [PanelSmokeCmd.SUBS],help 一段文案正本=[PanelSmokeCmd.PANEL_SUBS_TEXT]。
+         */
+        internal val PANEL_SUBS = PANEL_PANEL_SUBS + PANEL_SMOKE_SUBS
     }
 }

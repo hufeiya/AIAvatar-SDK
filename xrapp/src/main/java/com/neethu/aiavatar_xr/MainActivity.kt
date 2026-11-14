@@ -404,7 +404,11 @@ class MainActivity : Activity() {
             if (host != null) "host=alive" else "host=released"
         }
         commands?.panelControl = { arg -> panelControl(arg) }
-        Log.i(TAG, "UI-PANEL: 装配完成(握把单独长按开/关;XR_CMD panel open|close|toggle|place|state|probe;" +
+        // 分片5:冒烟子命令缝(page/form/save/status/probe,解析正本 PanelSmokeCmd)
+        // 与 XR_CMD state 的 panel 行(含探针结果缓存,XR_UI_PANEL 关时走 seam 默认占位)
+        commands?.panelSmoke = { arg -> panelSmokeControl(arg) }
+        commands?.describePanel = { panelStateLine() }
+        Log.i(TAG, "UI-PANEL: 装配完成(握把单独长按开/关;XR_CMD panel ${PanelSmokeCmd.PANEL_SUBS_TEXT};" +
             "设置页「保存并生效」→ companion.apply 保存生效链已接)")
     }
 
@@ -422,7 +426,10 @@ class MainActivity : Activity() {
         companion.apply(next, previous)
     }
 
-    /** XR_CMD panel 子命令路由(返回回显文本)。 */
+    /**
+     * XR_CMD panel 面板面子命令路由(分片5 起= open/place/close/toggle/state;
+     * page/form/save/status/probe 五个冒烟子命令改走 [panelSmokeControl])。
+     */
     private fun panelControl(arg: String): String {
         val p = uiPanel ?: return "面板未装配(XR_UI_PANEL 关?)"
         return when (arg.trim().lowercase()) {
@@ -431,20 +438,43 @@ class MainActivity : Activity() {
             "close" -> { p.close(); p.describe() }
             "toggle" -> { p.toggleOpen(); p.describe() }
             "state" -> p.describe() + pickerLine()
-            "probe" -> {
-                val probe = pickerProbe
-                if (probe == null) "探针未装配(XR_UI_PANEL 关?)"
-                else {
-                    probe.probe()
-                    "探针已发起(ACTION_OPEN_DOCUMENT */*);头显端看选择器是否弹出," +
-                        "返回后结果见 logcat PANEL-PICKER 与 panel state。当前: ${probe.describeState()}"
-                }
-            }
             else -> p.describe()
         }
     }
 
-    /** panel state 追加的文件选择器探针快照(未装配时省略)。 */
+    /**
+     * XR_CMD panel 冒烟子命令路由(分片5,评审意见6):解析正本 [PanelSmokeCmd
+     * .parse]、回显构造在其 companion——page/form/save/status 走 [UiPanel] 冒烟
+     * 入口(form/save 与手指编辑同一条草稿数据路径),probe 走分片2 探针实现
+     * (解析并入同一对象统一收口)。
+     */
+    private fun panelSmokeControl(arg: String): String {
+        val p = uiPanel ?: return PanelSmokeCmd.notReadyEcho("面板")
+        return when (val cmd = PanelSmokeCmd.parse(arg)) {
+            is PanelSmokeCmd.Page -> p.smokePage(cmd.tab)
+            is PanelSmokeCmd.FormGet -> p.smokeFormGet(cmd.field)
+            is PanelSmokeCmd.FormSet -> p.smokeFormSet(cmd.field, cmd.value)
+            PanelSmokeCmd.Save -> p.smokeSave()
+            PanelSmokeCmd.Status -> p.smokeStatus()
+            PanelSmokeCmd.Probe -> {
+                val probe = pickerProbe
+                if (probe == null) PanelSmokeCmd.notReadyEcho("探针")
+                else {
+                    probe.probe()
+                    PanelSmokeCmd.probeEcho(probe.describeState())
+                }
+            }
+            is PanelSmokeCmd.Usage -> PanelSmokeCmd.usageEcho(cmd.message)
+        }
+    }
+
+    /** panel 状态行(XR_CMD state 快照的 panel 行;= panel state 同源,含探针结果缓存)。 */
+    private fun panelStateLine(): String {
+        val p = uiPanel ?: return "面板未装配(XR_UI_PANEL 关?)"
+        return p.describe() + pickerLine()
+    }
+
+    /** panel state / XR_CMD state 的 panel 行追加的文件选择器探针缓存(未装配时省略)。 */
     private fun pickerLine(): String =
         pickerProbe?.let { " | " + it.describeState() } ?: ""
 

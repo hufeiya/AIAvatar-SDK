@@ -247,6 +247,21 @@ class UiPanelSettingsPage(
         onSave(s.mergeInto(s.base), s.base)
     }
 
+    // ── XR_CMD panel 冒烟缝(分片5;UiPanel 经此读写草稿,与手指编辑同一条数据路径)──
+
+    /**
+     * 当前草稿(null=尚未载入,UiPanel 冒烟侧先经 [onEnter] 载入)。暴露的是
+     * [SettingsFormState] 本体——冒烟 form get/set 与手指编辑操作同一个对象,
+     * 不另设第二份草稿(口径:同一条数据路径)。
+     */
+    fun smokeDraft(): SettingsFormState? = state
+
+    /** 冒烟写入后的回显刷新(与 [mutate] 同款:刷回显+触发重画;编辑框内容随稿同步)。 */
+    fun smokeAfterWrite() {
+        refresh()
+        markDirty()
+    }
+
     // ── 草稿变化 → 回显刷新(变化驱动绘制由 mutate 末尾 markDirty 触发)────────
 
     /** 每次草稿变更后刷新回显/显隐/编辑框内容(编辑框 setText 只在值变化时)。 */

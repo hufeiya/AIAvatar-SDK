@@ -73,6 +73,22 @@ class SettingsFormState private constructor(
         apiKey = v
     }
 
+    // ── 绝对值写入(分片5 XR_CMD panel 冒烟缝;键盘/循环按钮之外的新输入路径)──
+    // provider/voice 的面板输入只有 ‹ › 循环(相对步进),冒烟命令给的是绝对值;
+    // 经循环步数折算跳转对「现值不在清单」的跨商残留会落错位(pick 的 idx<0 分支),
+    // 故与 setLlmModel 同款走直接写,切商的 Key 重载语义保持与 cycleProvider 一致。
+
+    /** 绝对切服务商(Key 按新商从 [base] 重载,语义与 [cycleProvider] 一致)。 */
+    fun setProvider(target: AiProvider) {
+        provider = target
+        apiKey = base.apiKeyFor(provider)
+    }
+
+    /** 绝对写音色(存储口径=完整引用或服务商短名,与 [voice] KDoc 一致;清单外值如实入稿)。 */
+    fun setVoice(v: String) {
+        voice = v
+    }
+
     // ── 循环下拉(‹ › 按钮;分离视图无 Spinner 弹窗可靠路径,POC §3-3)────────
 
     /**
