@@ -123,6 +123,16 @@ POC 过关标准：佩戴态两眼清晰，中文可读；控制器射线能选�
 
 > 进度（2026-11-14）：阶段 0 面板/键盘 POC 与阶段 1 共享业务抽取（新增 `:avatar-companion`）已完成，POC 结论见 [xr-ui-panel-poc.md](xr-ui-panel-poc.md)，阶段 2 可直接开工。阶段 0 尚未实测项：佩戴态 p95 帧率正式采样、系统文件选择器可达性——并入阶段 2 首日补测。
 
+> 进度（2026-11-15）：阶段 2 XR 面板及 AI 设置五个分片（分片 1-5 代码 + 分片 6 收尾，至 xrapp `1cd85e521`）完成，APK adb 安装 PICO 4（PA8110MGGC170339G）装机冒烟。**已验**：panel 冒烟矩阵全通过（`panel page` 四页数字/中文/越界 clamp、`form` 五字段读写与 Key 恒遮罩回显、`save`→SAVED→APPLYING→APPLIED 代次推进、`status` 四态行、open/close/toggle/place 原子命令不回归）；保存生效链代次语义（同签名保存 contextId 不变；改服务商→`rotated=true`+新 contextId 在 panel status 与 state stores 行双可见）；§6.1 取消在途回合（对话/TTS 播放进行中 `panel save`：旧回合打断、无迟到回调串写、新会话续聊正常，state/字幕双确认）；端到端（计划 §7 阶段 2 行出口）：改服务商重建用新端点（DEEPSEEK→SILICONFLOW 首轮 LLM→TTS 对话+回切续聊）、重启 APK 同配置生效且 contextId 延续、无 Key=「大模型 Key 未配置(demo_settings/CUSTOM),纯 TTS 会话」可理解提示+`send_chat` 明确拒绝、六把 Key 明文全程 logcat 零命中；连按 `panel save` 三轮×3 全串行无并发重建（gen 单调）。**未验（佩戴态门禁：XR session 未出帧，面板打开被「尚无头部位姿」拒绝；结论一律 needs-wearing，不判 fail）**，佩戴复验清单（操作步骤 + 判定标准）：
+
+1. **面板打开与可读性**：佩戴后握把单独长按 600ms（或 `panel open`）打开面板——判定：双眼清晰、中文可读，1024×640 quad、密度钉 160dpi 的字号不因佩戴态变化；`panel place` 重新布置后同样可读。
+2. **页签与手势不回归**：`panel page` 四页签 + 面板内点按页签栏切换、扳机点按按钮/编辑框、摇杆滚动设置页长内容、握把长按开合连续 5 次——判定：无卡死、无「重开首按被吞/幻影 UP」僵尸手势（分片 2 复位逻辑）、关闭后场景放置/走动/PTT 恢复原映射；键盘随焦点显隐不闪烁（若闪烁按退路回退常驻）。
+3. **APPLYING 内连按 save 的 busy 拒绝回显可见**（adb 广播间隔 > 链时长 ~100-200ms 且主线程串行处理，三连发/并发三发均错过窗口；busy 闸语义由 XrApplyStatusTest JVM 锁定）：佩戴态手指快速连按「保存并生效」——判定：第二次按下的回显/状态行出现「AI 配置保存被拒：正在应用上一次配置，稍后再试」，且不产生并发重建（gen 单调）。
+4. **§8 性能采样最终档**：面板关（基线）与面板开+设置页操作两档各 ≥60s——判定：面板开 p95 帧时间增量 ≤ 基线 10% 且不推过刷新周期（xr_frame.cpp 帧统计、UiPanel 绘制耗时 UI-PANEL 日志、AVATAR-FPS）；p95 增量与跳帧如实记录，不以平均 FPS 宣称达标；与分片 2 初采样（被佩戴门禁阻塞，无数值）对照说明。
+5. **文件选择器佩戴态弹窗可见性**：佩戴态 `panel probe`——判定：系统文件选择器在头显可见可操作、返回后宿主与 XR session 存活（发起与 CANCELED 返回、宿主存活的未佩戴取证已归档，见 [xr-ui-panel-poc.md](xr-ui-panel-poc.md) §2 探针行）。
+
+证据：XR_CMD 冒烟日志（logcat tag `AvatarXR`，2026-11-15）与本文 §8 所列门禁基线。
+
 ## 8. 测试与验收
 
 ### 自动化及构建门禁
