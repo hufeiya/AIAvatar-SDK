@@ -43,7 +43,16 @@ import kotlin.math.tan
  *   Skybox (0,0,0,0) + `View.setBlendMode(OPAQUE)`，
  *   预乘 alpha 叠到透视层（层标志由 XR 宿主置 TEXTURE_SOURCE_ALPHA）；
  * - 曝光同步：两眼相机都抄 ModelViewer 默认 `setExposure(16, 1/125, 100)`
- *   （§3.4，与手机端亮度一致）；
+ *   （§3.4，与手机端亮度一致；已核实三处同源——上游 1.68.3
+ *   filament-utils ModelViewer.kt kAperture/kShutterSpeed/kSensitivity
+ *   = 16/1/125/100 于 :131 setExposure，本类 [EXPOSURE_*] 常量 :641-643 用于
+ *   :202 双眼相机，C4 的 XrHeadCameraPoseSource.cameraExposure :156-159 返回
+ *   同一组值）；
+ * - 接影/阴影（C7 完整版，§3.6）：双眼 View 阴影默认**开**
+ *   （[shadowCatcherEnabled]，filament View 阴影本就默认开，这里显式钉住为
+ *   corelib 口径），接影地面 + 定向影灯由 SoulLinkRenderer 的 XR 帧尾挂进
+ *   hostScene（XrShadowCatcherGround，PCF 1024 / 禁 PCSS）；xrapp 装配侧的
+ *   诊断旋钮仍可在本方法之后关掉（--ei shadow 旋钮，见 xrapp KNOBS）。
  * - 坐标映射：STAGE 米制 → 世界单位走 [XrWorldMapping]（s=1/k），FOV →
  *   投影走 [XrProjection]（tan(angle)·n），位姿 → 矩阵走 [XrPoseMatrix]。
  *
@@ -84,6 +93,14 @@ class XrStereoRenderer(
      * GL_RGBA8→RGBA8，其余格式明确 fatal（§3.3 路线 A 色彩链路前提）。
      */
     val swapchainColorFormat: Long = GL_SRGB8_ALPHA8,
+    /**
+     * C7 完整版（§3.6）：双眼 View 阴影开关 = 接影地面能否显影的总闸（默认
+     * **开**——「接触阴影默认改开」的 corelib 落位，对应 xrapp XRFeatureFlags.
+     * XR_SHADOW_CATCHER=true）。false = 两眼 setShadowingEnabled(false)（旧
+     * 「关双眼阴影」诊断态；影灯 shadow map 一并跳过，接影面片安全隐形）。
+     * xrapp 装配侧仍可在 initialize 之后逐 View 后置改写（KNOB 旋钮位）。
+     */
+    val shadowCatcherEnabled: Boolean = true,
 ) {
 
     /** 一只眼的目标池：每张 swapchain 图像一个 importTexture + RenderTarget。 */
@@ -111,6 +128,29 @@ class XrStereoRenderer(
      * 对视链路/手柄相对方向读到的头部位姿与本帧双眼相机同源同步。
      */
     var onStereoFrame: ((frame: XrStereoFrame) -> Unit)? = null
+
+    /**
+     * 跨上下文同步档位（docs/xr-openxr-feasibility.md §10 风险 2 退路②；默认
+     * false = 第①级「主线程 flushAndWait」，本类行为逐位不变）。true =
+     * renderFrame 不在主线程做 GPU 等待（CPU 段结束即返回，主线程可立刻跑
+     * 下一帧的 tick/CPU），GPU 完成等待移交宿主 XR 线程跨线程执行——经
+     * [waitForGpuCompletionCrossThread]（`Engine.flushAndWait` = 驱动线程
+     * glFinish + CPU Fence；filament 1.68.3 FFence::wait 为 condition_variable
+     * 机制，任意线程可等，GPU 完成保证与第①级相同）。
+     *
+     * 必须与等待器**成对**装配：xrapp XrBrainHost 读
+     * XRFeatureFlags.XR_FENCE_PIPELINE_LEVEL 一处决策，同点写入本开关与
+     * OpenXrHost.crossThreadGpuWaiter（avatar-xr 装配桥）。只置 true 而等待器
+     * 缺失 = GPU 无人等待，属装配错误，装配侧不得出现该组合。
+     *
+     * teardown 时序约束（档位②硬性）：宿主销毁本类（[destroy]）必须先等 XR
+     * 线程离开帧内路径（OpenXrHost.frameActive 归 false，即跨线程 GPU 等待已
+     * 出栈）——等待中途销毁 = Filament 资源级未定义并发；[destroyed] @Volatile
+     * 只收窄 check-then-act 窗口，挡不住等待中途销毁。OpenXrHost.stop() 已按
+     * 「等帧收口 → sink.destroy → join」落实（§10 #9 的 destroy 先于
+     * xrDestroySwapchain 不变）。
+     */
+    @Volatile var deferGpuWaitToXrThread: Boolean = false
 
     // ── Filament 对象（全部 engine 侧，destroy 按建序逆序释放）──────────────
     private var renderer: Renderer? = null
@@ -194,6 +234,11 @@ class XrStereoRenderer(
             // BLEND_TEXTURE_SOURCE_ALPHA 负责,不经过 View blendMode。
             view.blendMode = View.BlendMode.OPAQUE
             view.viewport = Viewport(0, 0, eyeWidth, eyeHeight)
+            // C7 完整版（§3.6）：双眼阴影默认开（filament View 默认即开，这里
+            // 显式钉住 corelib 口径并受 shadowCatcherEnabled 门控）——接影地面
+            // （XrShadowCatcherGround，挂在 hostScene）依赖 View 级阴影开关；
+            // false = 影灯不产 shadow map、面片变体回落全透明（安全隐形）。
+            view.setShadowingEnabled(shadowCatcherEnabled)
             builtViews[eye] = view
 
             cameraEntities[eye] = EntityManager.get().create()
@@ -207,7 +252,8 @@ class XrStereoRenderer(
         cameras = builtCameras.requireNoNulls()
         log("XrStereoRenderer.initialize OK: swapchain=${eyeWidth}x$eyeHeight " +
             "IBL=${indirectLight != null} s=${mapping.metersPerWorldUnit} " +
-            "hostScene=${hostScene != null} hostRenderer=${hostRenderer != null}")
+            "hostScene=${hostScene != null} hostRenderer=${hostRenderer != null} " +
+            "eyeShadows=$shadowCatcherEnabled")
     }
 
     /** 双眼 View（C5 观感设置挂载用:左→右；initialize 之后有效）。 */
@@ -320,8 +366,11 @@ class XrStereoRenderer(
 
     /**
      * 渲一帧（§3.2 主线程段）：tick 槽 → 两眼相机（映射+投影）→ beginFrame
-     * → render(左) → render(右) → endFrame → flushAndWait。返回分段耗时；
-     * 调用方（XR 线程）拿到返回后才能 release swapchain 图像（S0 同步等级 ①）。
+     * → render(左) → render(右) → endFrame → flushAndWait（第①级，默认）。
+     * 返回分段耗时；调用方（XR 线程）拿到返回后才能 release swapchain 图像。
+     * 第②级（[deferGpuWaitToXrThread]=true）：endFrame 即返回（GPU 等待移交
+     * XR 线程，[waitForGpuCompletionCrossThread]），返回的 gpuNs=0（主线程侧
+     * 无 GPU 等待），栅栏等待记入宿主「主线程等待」分段——G5 分段结构不变。
      */
     fun renderFrame(frame: XrStereoFrame): XrRenderTimings {
         if (destroyed) return XrRenderTimings(0, 0, 0, 0)
@@ -409,11 +458,19 @@ class XrStereoRenderer(
             t3 = System.nanoTime()
             // Filament 的 Fence 只同步主线程与驱动线程（CPU 命令已发出），不等
             // GPU。共享 EGLContext 的 OpenXR release 无法补上另一上下文的等待。
-            // flushAndWait 先在 Filament 驱动线程执行 finish（OpenGL=glFinish），
-            // 再等待 CPU Fence；返回成功才允许宿主 release 并提交本帧。
-            // 渲染异常时也先排空可能已写入一只眼的 GPU 命令，再向宿主报失败。
-            check(engine.flushAndWait(Fence.WAIT_FOR_EVER)) {
-                "Filament GPU completion failed; XR projection must not be submitted"
+            // 第①级（默认）：flushAndWait 先在 Filament 驱动线程执行 finish
+            // （OpenGL=glFinish），再等待 CPU Fence；返回成功才允许宿主 release
+            // 并提交本帧。渲染异常时也先排空可能已写入一只眼的 GPU 命令，再向
+            // 宿主报失败。
+            // 第②级（§10 #2 退路②，deferGpuWaitToXrThread=true）：此处不做 GPU
+            // 等待——CPU 段（endFrame）结束即返回，主线程让给下一帧；GPU 完成
+            // 等待由宿主 XR 线程经 waitForGpuCompletionCrossThread 执行（等待
+            // 失败/渲染异常都由宿主把该帧按未渲染降级为透视，等待本身在宿主
+            // release 之前，GPU 完成保证不变）。
+            if (!deferGpuWaitToXrThread) {
+                check(engine.flushAndWait(Fence.WAIT_FOR_EVER)) {
+                    "Filament GPU completion failed; XR projection must not be submitted"
+                }
             }
         }
         val t4 = System.nanoTime()
@@ -435,6 +492,29 @@ class XrStereoRenderer(
             runNumericChecks(frame, runIndex = numericChecksLogged)
         }
         return XrRenderTimings(t1 - t0, t2 - t1, t3 - t2, t4 - t3, rendered = true)
+    }
+
+    /**
+     * 等级②（§10 #2 退路②）：宿主 **XR 线程** 调用的跨线程 GPU 完成等待。
+     * `Engine.flushAndWait` = 先向命令流排入驱动线程 finish（glFinish），再等
+     * CPU Fence——filament 1.68.3 的 FFence::wait 是 condition_variable 机制
+     * （FEngine::signalFence 由驱动线程在命令流中发出、waitFence 在
+     * mFenceLock/mFenceCondition 上等待），等待与发出分离，任意线程可等；
+     * 第①级的 flushAndWait 本就从无 GL 上下文的 Android 主线程调用（S0 真机
+     * +三轮冒烟验证同一机制），本方法只是把等待线程换成持有 C1 上下文的 XR
+     * 线程，GL 层无新调用。
+     *
+     * 返回 false = 渲染器已销毁（teardown 竞态）或引擎报错——宿主必须把该帧
+     * 按未渲染处理（只交透视），绝不带病提交投影层。
+     */
+    fun waitForGpuCompletionCrossThread(): Boolean {
+        if (destroyed) return false
+        return try {
+            engine.flushAndWait(Fence.WAIT_FOR_EVER)
+        } catch (t: Throwable) {
+            log("等级②跨线程 GPU 等待异常（本帧按未渲染降级）: ${t.message}")
+            false
+        }
     }
 
     // ── 数值断言（§7 G3 的数值面：位姿/投影/映射正确性）────────────────────

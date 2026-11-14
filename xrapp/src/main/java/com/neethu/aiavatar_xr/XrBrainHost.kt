@@ -3,7 +3,13 @@ package com.neethu.aiavatar_xr
 import android.content.Context
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import android.view.Surface
+import com.neethu.avatarxr.FrameSyncLevel
+import com.neethu.avatarxr.OpenXrHost
 import com.neethu.aiadapter.bailian.BailianAsrAdapter
 import com.neethu.aiadapter.bailian.BailianTtsAdapter
 import com.neethu.aiadapter.edge.EdgeTtsAdapter
@@ -22,8 +28,11 @@ import com.neethu.corelib.WalkFinished
 import com.neethu.corelib.WalkSnapshot
 import com.neethu.corelib.WalkStartResult
 import com.neethu.corelib.xr.XrAvatarMount
+import com.neethu.corelib.xr.XrStereoRenderer
 import com.neethu.orchestrator.agent.ToolExecutor
 import com.neethu.orchestrator.agent.ToolResult
+import com.neethu.orchestrator.audio.AudioTrackPlaybackQueue
+import com.neethu.orchestrator.audio.SpatialPan
 import com.neethu.orchestrator.facade.ChatProvider
 import com.neethu.orchestrator.facade.TtsEngine
 import com.neethu.orchestrator.facade.asrProviderFor
@@ -44,9 +53,17 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import java.io.File
+import kotlin.math.atan2
+import kotlin.math.sqrt
 
 /**
  * XR 宿主的大脑接线(docs/xr-openxr-feasibility.md §4.4「接大脑:照抄
@@ -65,7 +82,25 @@ import kotlinx.serialization.json.put
  * - ASR:云端(AsrEngine.CLOUD,Pico 无 GMS 系统识别靠不住),服务商跟随大模型
  *   (火山/DeepSeek 回落硅基流动,正本 facade asrProviderFor);
  * - PTT:按住=录音(VOICE_COMMUNICATION 音源借硬件 AEC),松开=停止→云端
- *   ASR→session.send;半双工:TTS 播放(phase=SPEAKING)期间忽略新 PTT。
+ *   ASR→session.send;半双工:TTS 播放(phase=SPEAKING)期间忽略新 PTT;
+ * - 免按说话档(docs/xr-openxr-feasibility.md §6 P2「自由对话+半双工」+ §10
+ *   风险 13,`XR_FREE_DIALOG` 默认关):PTT 之外自动开麦——[XrFreeDialogFsm]
+ *   纯 JVM 状态机裁决开录/收口/丢弃;SPEAKING 期间强制暂停收音(半双工兜底),
+ *   恢复带防抖;复用 [XrVoiceInput] 同一 recorder/音源/权限链;
+ * - 命名锚点(§6 P2「用户命名空间锚点,进 move_to 枚举」):[anchorBook] 持久化
+ *   到 `demo_settings/xr_anchor_book_v1`([XrAnchorBook] 纯 JVM),注册
+ *   `move_to` 工具(枚举=伪锚点 user + 命名锚点,随存/删重注册);XR_CMD 的
+ *   `anchor save/list/goto/remove` 经本类 [refreshMoveToTool] 同步枚举;
+ * - 空间音频 v1(docs/xr-openxr-feasibility.md §5):`XRFeatureFlags.
+ *   XR_SPATIAL_AUDIO`=true 时注入带空间缝的 [AudioTrackPlaybackQueue] 并由
+ *   主线程 tick 把「虚拟人头相对用户头」方位写进队列的 @Volatile 位姿字段
+ *   (方案原文);开关 false / 手机路径不触碰该缝,现行单声道逐位不变。
+ * - 字幕/聊天面板(§6 P2「字幕/聊天面板」,`XRFeatureFlags.XR_SUBTITLE_PANEL`
+ *   默认开):会话文本钩子喂 [SubtitlePanel](纯 JVM 模型 SubtitleTranscript)——
+ *   用户侧 = ASR 识别文本/XR_CMD send_chat,虚拟人侧 = AvatarEvent.SentenceStarted
+ *   (TTS 句与文本同步上屏),失败/状态行 = TurnFailed/PTT 生命周期;Surface 由
+ *   XR 侧 runtime 创建(avatar-xr xr_subtitle.cpp,装配缝 OpenXrHost.
+ *   subtitleListener),teardown 先 quiesce 停写(spec STOPPING 约束)。
  *
  * 失败必须可观察(docs §8「不要静默黑屏」):装配异常进 [initError]、运行期
  * 失败进 [lastError]/[lastNotice],全部经 [XR_CMD state] 可见 + logcat。
@@ -78,6 +113,15 @@ class XrBrainHost(
 ) {
 
     val prefs: XrAiPrefs = XrAiPrefs.load(appContext)
+
+    /**
+     * 用户命名空间锚点书(§6 P2;持久化 `demo_settings/xr_anchor_book_v1`)。
+     * 构造期读快照,存/删经 [XrAiPrefs.saveAnchorBookJson] 回写;move_to 工具
+     * 枚举与 XR_CMD `anchor` 子命令共用此实例。
+     */
+    val anchorBook = XrAnchorBook(prefs.loadAnchorBookJson()) { json ->
+        prefs.saveAnchorBookJson(json)
+    }
 
     /** AvatarActor 晚绑定桥(构造期即交给会话;渲染就绪后 [attachAvatarActor])。 */
     private val actorBridge = XrMountActorBridge(scope, log)
@@ -124,6 +168,45 @@ class XrBrainHost(
 
     private val recorder = XrVoiceInput(appContext)
 
+    // ── 字幕/聊天面板(§6 P2;XRFeatureFlags.XR_SUBTITLE_PANEL 默认开)────────────
+
+    /**
+     * 字幕/聊天面板(docs/xr-openxr-feasibility.md §6 P2 表;XR_KHR_android_surface_
+     * swapchain):Canvas 会话文本 → runtime Surface → C++ XrCompositionLayerQuad。
+     * 本类三件事:①装配期注册 [OpenXrHost.subtitleListener] 装配缝(Surface 到达
+     * /未就绪/teardown 停写);②会话文本钩子喂内容(用户 ASR/send_chat、TTS 句、
+     * 失败提示、聆听/识别状态);③teardown 释放。Surface 由 C++ 侧 runtime 创建
+     * (xr_subtitle.cpp),到达前文本在面板内暂存,到达即补画。开关关 = null,
+     * 全程不触碰 native 面。
+     */
+    private var subtitlePanel: SubtitlePanel? = null
+
+    // ── 免按说话档(§6 P2「自由对话+半双工」;XR_FREE_DIALOG 默认关)────────────
+
+    /** 免按说话裁决状态机(纯 JVM,单测覆盖;宿主只执行其 [XrFreeDialogFsm.Action])。 */
+    private val freeDialogFsm = XrFreeDialogFsm()
+
+    /** FSM 已判 START 且 recorder 真开成功(与 [freeDialogFsm.isRecording] 双向校验)。 */
+    private var freeDialogRecording = false
+
+    /** 免按说话开麦连续失败计数(成功开麦清零;退避 = 次数 × 30s,封顶 10min)。 */
+    private var freeDialogStartFailures = 0
+
+    /** 开麦失败退避窗截止(elapsedRealtime;窗内 micAllowed=false,FSM 不再 arm)。 */
+    private var freeDialogRetryNotBeforeMs = 0L
+
+    /** 免按说话轮询 tick(主线程;与空间音频方位 tick 同 Handler 机制)。 */
+    private val freeDialogTick = object : Runnable {
+        override fun run() {
+            try {
+                freeDialogStep()
+            } catch (t: Throwable) {
+                Log.w("AvatarXR", "BRAIN: 免按说话单步失败: ${t.message}")
+            }
+            mainHandler.postDelayed(this, XrFreeDialogFsm.Config.DEFAULT_TICK_MS)
+        }
+    }
+
     /**
      * PTT 按压/收录提示音(真机 R3 用户反馈:按压无任何反馈,不知道按键有没有
      * 生效、说话有没有被收录)。语义:按下开始录音=BEEP;松开且录到音频=ACK
@@ -142,6 +225,31 @@ class XrBrainHost(
     /** 事件环形缓冲(state 快照用,最新在后)。 */
     private val eventLog = ArrayDeque<String>()
     private var greeted = false
+
+    // ── 空间音频 v1(§5;XRFeatureFlags.XR_SPATIAL_AUDIO=true 才启用)──────────
+
+    /**
+     * 带空间缝的播放队列(开关 on 时建并注入会话;null=关闭,会话自建默认队列
+     * =现行单声道)。方位快照由 [spatialTick] 主线程喂,详见 [feedSpatialPose]。
+     */
+    private var spatialQueue: AudioTrackPlaybackQueue? = null
+
+    /** 主线程 Handler(方位喂送 tick;XR 模式主线程持续运转,STATUS 行同机制)。 */
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** 方位喂送 tick(§5 原文:方位由主线程 tick 写入 @Volatile 字段)。主线程
+     *  Runnable 抛异常 = 宿主崩溃,喂送链整体 try-catch 隔离(与 XrInputDispatcher
+     *  同款纪律):单帧位姿失败只丢该帧,自续拍不断。 */
+    private val spatialTick = object : Runnable {
+        override fun run() {
+            try {
+                feedSpatialPose()
+            } catch (t: Throwable) {
+                Log.w("AvatarXR", "BRAIN: 空间音频方位喂送单帧失败: ${t.message}")
+            }
+            mainHandler.postDelayed(this, SPATIAL_TICK_INTERVAL_MS)
+        }
+    }
 
     /** 初始化是否就绪(会话非空即视为大脑就绪;LLM Key 缺失时是纯 TTS 会话)。 */
     val brainReady: Boolean get() = session != null
@@ -176,12 +284,167 @@ class XrBrainHost(
         // 非 null 闸决定(AvatarSession 构造处)。controller 现为晚绑定桥 → faceDriver
         // 应恒 on;若此行意外打 off,说明桥没接上——对视/口型/走动工具会一起失效。
         log("BRAIN: faceDriver=${if (session?.faceDriver != null) "on(对视链活)" else "off(controller=null,GazeMode.CAMERA 对视停用)"}")
+        log("BRAIN: 空间音频 v1 " +
+            if (spatialQueue != null) {
+                "已启用(立体声+按块声像;方位喂送随渲染挂载启动)"
+            } else {
+                "关闭(XR_SPATIAL_AUDIO=false,现行单声道)"
+            })
+        // 免按说话档(默认关;开关见 XR_FREE_DIALOG KDoc 的搬运说明)
+        log("BRAIN: 免按说话档 " +
+            if (XR_FREE_DIALOG) {
+                "on(自动开麦;SPEAKING 暂停收音,恢复防抖 " +
+                    "${freeDialogFsm.cfg.armDebounceMs}ms)"
+            } else {
+                "off(仅 PTT;XR_FREE_DIALOG=false)"
+            })
+        if (XR_FREE_DIALOG) startFreeDialogLoop()
+        // 字幕/聊天面板装配(§6 P2):FeatureFlags 开 → 注册 OpenXrHost 装配缝,
+        // XR 线程创建 surface swapchain 后主线程把 runtime Surface 交面板;
+        // 未就绪(扩展未启用/创建失败)loudly 进 state,渲染主链路照常。
+        armSubtitlePanel()
+    }
+
+    /** 字幕面板装配缝注册([XRFeatureFlags.XR_SUBTITLE_PANEL] 门禁;主线程装配期)。 */
+    private fun armSubtitlePanel() {
+        if (!XRFeatureFlags.XR_SUBTITLE_PANEL) {
+            log("SUBTITLE: 字幕面板关(XR_SUBTITLE_PANEL=false,装配缝不注册)")
+            return
+        }
+        val panel = SubtitlePanel(log)
+        subtitlePanel = panel
+        OpenXrHost.subtitleListener = object : OpenXrHost.SubtitleListener {
+            override fun desiredSurfaceSize(): Pair<Int, Int> =
+                Pair(SubtitlePanel.DEFAULT_SURFACE_WIDTH, SubtitlePanel.DEFAULT_SURFACE_HEIGHT)
+
+            override fun onSubtitleSurface(surface: Surface, width: Int, height: Int) {
+                panel.onSubtitleSurface(surface, width, height)
+            }
+
+            override fun onSubtitleUnavailable(reason: String) {
+                Log.w("AvatarXR", "BRAIN: 字幕面板未就绪($reason)")
+                setNotice("字幕面板未就绪: $reason")
+            }
+
+            override fun quiesceBeforeTeardown() = panel.quiesce()
+        }
+        log("SUBTITLE: 字幕面板装配(XR_SUBTITLE_PANEL=true;层挂 avatar-xr xr_subtitle.cpp," +
+            "扩展启用状态见 logcat [XR-SUBTITLE])")
+    }
+
+    // ── 免按说话档主循环(主线程;SPEAKING 期间暂停收音 = 半双工兜底)────────────
+
+    private fun startFreeDialogLoop() {
+        mainHandler.removeCallbacks(freeDialogTick)
+        mainHandler.post(freeDialogTick)
+    }
+
+    private fun stopFreeDialogLoop() {
+        mainHandler.removeCallbacks(freeDialogTick)
+    }
+
+    /**
+     * 轮询单步:算放行条件 → 读幅度 → FSM 裁决 → 执行录音动作。
+     * 放行(micAllowed)= 免按说话档开 && 会话就绪 && PTT 未在录 &&
+     * phase != SPEAKING(THINKING 放行对齐 PTT 既有口径:半双工只挡播放)。
+     */
+    private fun freeDialogStep() {
+        val s = session ?: return
+        if (!XR_FREE_DIALOG) return
+        val nowMs = SystemClock.elapsedRealtime()
+        // 开麦失败退避窗内不放行(FSM.abort 不带冷却——否则 RECORD_AUDIO 被拒/
+        // 麦被占时按「防抖 ~800ms + 重试」周期无限重建 MediaRecorder 刷日志)
+        val micAllowed = !pttRecording && s.phase.value != ConversationPhase.SPEAKING &&
+            nowMs >= freeDialogRetryNotBeforeMs
+        val amp = if (freeDialogFsm.isRecording) recorder.currentMaxAmplitude() else 0
+        when (freeDialogFsm.evaluate(amp, micAllowed, nowMs)) {
+            XrFreeDialogFsm.Action.START -> try {
+                recorder.start(echoCancellation = true)
+                freeDialogRecording = true
+                freeDialogStartFailures = 0
+                freeDialogRetryNotBeforeMs = 0L
+                log("FREE-DIALOG: 开麦(免按说话档;安静说一句,停顿自动收)")
+            } catch (t: IllegalStateException) {
+                freeDialogFsm.abort()
+                freeDialogRecording = false
+                // 失败退避:连续失败次数 × 30s(封顶 10min),开麦成功即清零;
+                // 窗内 FSM 保持 micAllowed=false,不再进入 arm 防抖
+                freeDialogStartFailures++
+                val backoffMs = (freeDialogStartFailures * FREE_DIALOG_RETRY_BASE_MS)
+                    .coerceAtMost(FREE_DIALOG_RETRY_MAX_MS)
+                freeDialogRetryNotBeforeMs = nowMs + backoffMs
+                setError(
+                    "免按说话开麦失败(第 $freeDialogStartFailures 次," +
+                        "${backoffMs / 1000}s 后重试): ${t.message}",
+                )
+            }
+            XrFreeDialogFsm.Action.SEND -> {
+                freeDialogRecording = false
+                val file = recorder.stop()
+                if (file != null) {
+                    dispatchRecordedFile(file, "FREE-DIALOG")
+                } else {
+                    setNotice("FREE-DIALOG: 未录到有效音频")
+                }
+            }
+            XrFreeDialogFsm.Action.DISCARD -> {
+                freeDialogRecording = false
+                recorder.stop()?.delete()
+                // 只给半双工暂停一条日志;无语音超时丢弃会周期发生,不刷屏(计数进 state)
+                if (!micAllowed) {
+                    log("FREE-DIALOG: 扬声器播放中暂停收音(半双工,在录音频已丢弃)")
+                }
+            }
+            XrFreeDialogFsm.Action.NONE -> Unit
+        }
     }
 
     /** 渲染面就绪(setupRenderer)时由宿主调用一次:把 AvatarActor 消费面从
      *  晚绑定空档切到真实 mount(FaceDriver 的口型/对视、LocomotionDriver 的
-     *  getWalkState、WalkFinished 事件流随之活过来)。 */
-    fun attachAvatarActor(mount: XrAvatarMount) = actorBridge.attach(mount)
+     *  getWalkState、WalkFinished 事件流随之活过来);空间音频 v1 开时同步启动
+     *  方位喂送 tick(此前无 mount 不喂,位姿 null=该 item 按单声道播);并挂
+     *  栅栏流水线档位装配钩子([armFrameSyncLevel],bindStereoRenderer 瞬间
+     *  触发,见 [XRFeatureFlags.XR_FENCE_PIPELINE_LEVEL])。 */
+    fun attachAvatarActor(mount: XrAvatarMount) {
+        actorBridge.attach(mount)
+        mount.onStereoBound = { stereo -> armFrameSyncLevel(stereo) }
+        if (spatialQueue != null) startSpatialPoseFeed()
+    }
+
+    /**
+     * 跨上下文同步档位装配(批次二帧节拍,docs/xr-openxr-feasibility.md §10
+     * 风险 2 退路②;bindStereoRenderer 装配点、主线程回调):
+     * - 第②级(XR_FENCE_PIPELINE_LEVEL=2):**成对**写入两端——渲染器
+     *   deferGpuWaitToXrThread=true(主线程 renderFrame 不再 flushAndWait,
+     *   CPU 段结束即返回) + OpenXrHost.crossThreadGpuWaiter(XR 线程在 release
+     *   图像前等 Filament 栅栏;filament 1.68.3 FFence::wait 为 condition_
+     *   variable 机制任意线程可等,GPU 完成保证与第①级相同)。同点决策,
+     *   杜绝「defer 开而等待器缺」的装配错误。
+     * - 第①级(默认):两端显式清空——渲染器逐位保持 S0 行为(主线程
+     *   flushAndWait),装配桥无等待器。
+     * 默认档位保持第①级:是否升到第②级由佩戴态 G5 分段真值决定(本轮无
+     * 佩戴数据);档位判定/降级原因经 FrameSyncLevel 纯逻辑给出并打日志。
+     */
+    private fun armFrameSyncLevel(stereo: XrStereoRenderer) {
+        val decision = FrameSyncLevel.fromConfig(XRFeatureFlags.XR_FENCE_PIPELINE_LEVEL)
+        when (decision.level) {
+            FrameSyncLevel.XR_FENCE_WAIT -> {
+                stereo.deferGpuWaitToXrThread = true
+                OpenXrHost.crossThreadGpuWaiter = object : OpenXrHost.CrossThreadGpuWaiter {
+                    override fun waitForGpuCompletion(): Boolean =
+                        stereo.waitForGpuCompletionCrossThread()
+                }
+            }
+            else -> {
+                stereo.deferGpuWaitToXrThread = false
+                OpenXrHost.crossThreadGpuWaiter = null
+            }
+        }
+        val downgrade = decision.reason?.let { ";$it" } ?: ""
+        log("FRAME-SYNC: ${decision.level.label} defer=${stereo.deferGpuWaitToXrThread} " +
+            "waiter=${OpenXrHost.crossThreadGpuWaiter != null}$downgrade " +
+            "(默认档第①级,升级由佩戴态 G5 实测决定)")
+    }
 
     /**
      * 模型加载就绪后调用一次:启动面部驱动(FaceDriver.start 此刻重捕模型的
@@ -202,6 +465,67 @@ class XrBrainHost(
         }
     }
 
+    // ── 空间音频 v1:方位喂送(§5;全部主线程,契约 A 同线程纪律)──────────────
+
+    private fun startSpatialPoseFeed() {
+        mainHandler.removeCallbacks(spatialTick)
+        mainHandler.post(spatialTick)
+        log("BRAIN: 空间音频 v1 方位喂送启动(主线程 tick ${SPATIAL_TICK_INTERVAL_MS}ms)")
+    }
+
+    private fun stopSpatialPoseFeed() {
+        mainHandler.removeCallbacks(spatialTick)
+    }
+
+    /**
+     * 采「虚拟人头相对用户头」的方位+距离,写进播放队列的 @Volatile 快照
+     * (方案 §5 原文:方位由主线程 tick 写入 @Volatile 字段;写循环每块现读)。
+     * 数据源(同在世界单位系,均为 XrAvatarMount 主线程面):
+     * - 用户头位/视线 = [XrAvatarMount.cameraLookAt](C4 头部位姿源;target =
+     *   eye + forward·前瞻,取差即得视线方向);
+     * - 虚拟人头水平位 = [XrAvatarMount.getWalkState] 根位(站姿头在根正上方,
+     *   水平方位/距离同头位)。
+     *
+     * 距离换算(世界单位→米):s = 眼高假设 / 眼世界高。眼世界高 = 真实眼高
+     * (米)/s——头位姿源首帧前的确定性默认位姿眼高恰为常量 1.6 m,该窗口内
+     * 标定精确;之后随真实眼高波动(站姿 ±10% 量级,深蹲系统性偏大),v1 近似,
+     * XrAvatarMount 暴露 mapping 后可换真值(见 followUps)。退化帧(视线零向量/
+     * 非有限距离)跳过,保持上一方位。
+     */
+    private fun feedSpatialPose() {
+        val queue = spatialQueue ?: return
+        val mount = actorBridge.attachedMount ?: return
+        val snap = mount.getWalkState() ?: return
+        val look = mount.cameraLookAt()
+        val eye = look.first
+        val target = look.second
+        // 用户水平视线方向(世界单位)
+        val fx = target[0] - eye[0]
+        val fz = target[2] - eye[2]
+        // 虚拟人头(根位)相对用户头的水平向量
+        val tx = snap.x - eye[0]
+        val tz = snap.z - eye[2]
+        val fwdLen = sqrt(fx * fx + fz * fz)
+        val distWorld = sqrt(tx * tx + tz * tz)
+        if (fwdLen < 1e-5f || !distWorld.isFinite()) return
+        // 方位角(度):视线系 atan2(右分量, 前分量);right = forward × up = (−fz, fx)
+        // → 0=正前,+右 −左(与 SpatialPan.Pose 约定一致)
+        val azDeg = Math.toDegrees(
+            atan2(
+                (tx * (-fz) + tz * fx).toDouble() / fwdLen,
+                (tx * fx + tz * fz).toDouble() / fwdLen,
+            ),
+        ).toFloat()
+        val scale = if (eye[1] > 1e-3f) {
+            // 眼高假设取 corelib 出口(XrAvatarMount.defaultEyeHeightMeters = 内部
+            // 类 XrHeadCameraPoseSource.DEFAULT_EYE_HEIGHT_METERS),不手抄副本
+            (XrAvatarMount.defaultEyeHeightMeters / eye[1]).coerceIn(0.2f, 5f)
+        } else {
+            1f
+        }
+        queue.spatialPose = SpatialPan.Pose(azDeg, distWorld * scale)
+    }
+
     // ── 会话装配正本(照抄 SimpleDemoActivity + AIAvatarSdk.configure 的映射)──
 
     private fun buildSession(): AvatarSession? {
@@ -214,14 +538,30 @@ class XrBrainHost(
             log("BRAIN: 大模型 Key 未配置(demo_settings/${prefs.provider.name}),纯 TTS 会话")
             null
         }
-        val s = AvatarSession(
-            scope = scope,
-            llm = llm,
-            tts = tts,
-            // AvatarActor 晚绑定桥(R2 前 controller=null → faceDriver/gestureDriver/
-            // locomotionDriver 三者同闸装配不出来;详见类 KDoc 与 [XrMountActorBridge])
-            controller = actorBridge,
-        )
+        // 空间音频 v1(§5):开关 on → 注入带空间缝的播放队列(立体声+按块声像,
+        // 方位由 [spatialTick] 主线程喂);off → 不传,会话自建默认队列=现行单声道
+        // 逐位不变(开关翻转由 XRFeatureFlags 归属工位负责,本类只管代码路径)。
+        val spatial = if (XRFeatureFlags.XR_SPATIAL_AUDIO) {
+            AudioTrackPlaybackQueue().also { it.spatialEnabled = true }
+        } else {
+            null
+        }
+        val s = try {
+            AvatarSession(
+                scope = scope,
+                llm = llm,
+                tts = tts,
+                // AvatarActor 晚绑定桥(R2 前 controller=null → faceDriver/gestureDriver/
+                // locomotionDriver 三者同闸装配不出来;详见类 KDoc 与 [XrMountActorBridge])
+                controller = actorBridge,
+                playbackQueue = spatial,
+            )
+        } catch (t: Throwable) {
+            // 装配失败不留无主队列(其 writer 线程会常驻);正常生命周期归 session.close
+            spatial?.release()
+            throw t
+        }
+        spatialQueue = spatial
         s.ttsConfig = buildTtsConfig()
         registerXrTools(s)
         if (llm != null) {
@@ -347,6 +687,91 @@ class XrBrainHost(
             }
         })
         log("BRAIN: 已注册 LLM 工具 come_to_user(实现=契约A comeToUser,异步起步)")
+        registerMoveToTool(s)
+    }
+
+    /**
+     * move_to(§6 P2「用户命名空间锚点,进 move_to 枚举」):枚举 = 伪锚点
+     * user(走到用户面前约 1 m,同 come_to_user 语义)+ [anchorBook] 命名锚点
+     * (虚拟人当前位置,STAGE 米)。schema 形状对齐手机端
+     * AgentToolCatalog.moveTo(anchor enum + required);同名覆盖注册
+     * (ToolRegistry 语义),锚点存/删经 [refreshMoveToTool] 重注册刷新快照。
+     */
+    private fun registerMoveToTool(s: AvatarSession) {
+        val choices = listOf(PSEUDO_ANCHOR_USER) + anchorBook.enumChoices()
+        val spec = ToolSpec(
+            name = "move_to",
+            description = "走到指定位置并转身面向用户。anchor 取值:伪锚点 user(用户面前约1米),或用户保存的命名锚点之一(用户说「去X/到X那边」且 X 在枚举里时调用)。",
+            parametersSchema = buildJsonObject {
+                put("type", "object")
+                put(
+                    "properties",
+                    buildJsonObject {
+                        put(
+                            "anchor",
+                            buildJsonObject {
+                                put("type", "string")
+                                put("enum", buildJsonArray { choices.forEach { add(JsonPrimitive(it)) } })
+                                put("description", "要走向的位置(锚点名,见工具说明)")
+                            },
+                        )
+                    },
+                )
+                put("required", buildJsonArray { add(JsonPrimitive("anchor")) })
+            },
+            systemHint = "用户说「去某处/到某处那边」且该处是已保存锚点时调用 move_to;「过来/靠近我」用 user。异步:返回即已起步,到达后面向用户,不要等到达再回复。已在走动中或枚举里没有该地点时口头回应即可,不要硬编造锚点名。",
+        )
+        s.tools.register(spec, ToolExecutor { args -> executeMoveTo(args) })
+        log("BRAIN: 已注册 LLM 工具 move_to(枚举=user + ${anchorBook.size} 个命名锚点;存/删锚点自动刷新)")
+    }
+
+    /** 锚点存/删后重注册 move_to(枚举快照跟随;无会话时静默——下次装配自然新)。 */
+    fun refreshMoveToTool() {
+        session?.let { registerMoveToTool(it) }
+    }
+
+    /** move_to 执行体(user → comeToUser;命名锚点 → walkToStage 到达转身)。 */
+    private fun executeMoveTo(argsJson: String): ToolResult {
+        val raw = stringArg(argsJson, "anchor")?.trim().orEmpty()
+        val m = actorBridge.attachedMount
+        return when {
+            raw.isEmpty() ->
+                ToolResult("move_to 缺 anchor 参数(可选: ${moveToChoicesText()})", isError = true)
+            m == null ->
+                ToolResult("渲染未就绪,暂时走不了,请稍后再试", isError = true)
+            m.isWalking() ->
+                ToolResult("已经在走动中了")
+            raw.equals(PSEUDO_ANCHOR_USER, ignoreCase = true) ->
+                if (m.comeToUser()) ToolResult("正在走向用户,到达后面向用户")
+                else ToolResult("暂时无法走动(未就绪或虚拟地面未开)", isError = true)
+            else -> {
+                val anchor = anchorBook.resolve(raw)
+                when {
+                    anchor == null ->
+                        ToolResult("没有叫「$raw」的锚点。可选: ${moveToChoicesText()}", isError = true)
+                    m.walkToStage(anchor.xStageMeters, anchor.zStageMeters, true) ->
+                        ToolResult("正在走向锚点「${anchor.name}」,到达后面向用户")
+                    else ->
+                        ToolResult("暂时无法走动(未就绪或虚拟地面未开)", isError = true)
+                }
+            }
+        }
+    }
+
+    private fun moveToChoicesText(): String =
+        (listOf(PSEUDO_ANCHOR_USER) + anchorBook.enumChoices())
+            .joinToString("、")
+            .ifBlank { PSEUDO_ANCHOR_USER }
+
+    /** 工具参数 JSON 顶层字符串字段(对齐 AgentToolCatalog.stringArg;坏 JSON → null)。 */
+    private fun stringArg(argumentsJson: String, key: String): String? = try {
+        val obj = Json.parseToJsonElement(argumentsJson) as? JsonObject
+        (obj?.get(key) as? JsonPrimitive)
+            ?.takeIf { it !is JsonNull }
+            ?.contentOrNull
+            ?.takeIf { it.isNotBlank() }
+    } catch (_: Exception) {
+        null
     }
 
     // ── 云端 ASR(每次识别现建适配器读 prefs,对齐 app asrFor() 的做法)────────
@@ -367,6 +792,13 @@ class XrBrainHost(
     /** 按下右手主键:开始录音。半双工:TTS 播放中忽略。 */
     fun onPttPressed() {
         pttPresses++
+        // 免按说话让位:PTT 抢麦,FSM 在录音频丢弃(recorder 单实例,必须先清)
+        if (freeDialogFsm.isRecording) {
+            freeDialogFsm.abort()
+            freeDialogRecording = false
+            recorder.stop()?.delete()
+            setNotice("FREE-DIALOG: 让位 PTT,在录音频已丢弃")
+        }
         val s = session
         if (s == null) {
             setNotice("PTT 忽略:大脑未就绪(${initError ?: "未装配"})")
@@ -375,6 +807,9 @@ class XrBrainHost(
         }
         if (s.phase.value == ConversationPhase.SPEAKING) {
             pttIgnoredWhileSpeaking++
+            // 拒绝原因上屏(2026-11-14 佩戴反馈:只靠提示音分不清是拒绝还是别的,
+            // 字幕状态行直说)
+            subtitlePanel?.setStatus("回复播放中(半双工),播完再按")
             setNotice("PTT 忽略:回复播放中(半双工),播完再按")
             beep(ToneGenerator.TONE_PROP_NACK)
             return
@@ -385,9 +820,11 @@ class XrBrainHost(
             pttRecording = true
             setNotice(null)
             beep(ToneGenerator.TONE_PROP_BEEP)
+            subtitlePanel?.setStatus("正在聆听…")
             log("PTT: 开始录音(VOICE_COMMUNICATION)")
         } catch (t: IllegalStateException) {
             setError("录音启动失败: ${t.message}(查 RECORD_AUDIO 运行时权限)")
+            subtitlePanel?.setStatus(null)
             beep(ToneGenerator.TONE_PROP_NACK)
         }
     }
@@ -402,11 +839,27 @@ class XrBrainHost(
         val file = recorder.stop()
         if (file == null) {
             setNotice("PTT: 未录到有效音频(按住太短)")
+            subtitlePanel?.setStatus(null)
             beep(ToneGenerator.TONE_PROP_NACK)
             return
         }
         beep(ToneGenerator.TONE_PROP_ACK)
-        val s = session ?: return
+        subtitlePanel?.setStatus("识别中…")
+        dispatchRecordedFile(file, "PTT", nackBeepOnEmpty = true)
+    }
+
+    /**
+     * 已停录的音频文件 → 云端 ASR → [AvatarSession.send](PTT 与免按说话档共用
+     * 一条识别链;[source] 只进日志/提示文案)。文件在 finally 里删除,不留
+     * cacheDir 垃圾。`nackBeepOnEmpty` 仅 PTT 用(免按说话档全程不出提示音,
+     * 防止提示音被下一轮收音当成语音)。
+     */
+    private fun dispatchRecordedFile(file: File, source: String, nackBeepOnEmpty: Boolean = false) {
+        val s = session
+        if (s == null) {
+            file.delete()
+            return
+        }
         pttRecognizing = true
         asrRequests++
         scope.launch {
@@ -417,17 +870,23 @@ class XrBrainHost(
                     adapter.transcribe(bytes, mimeForFileName(file.name), config).trim()
                 }
                 asrSuccesses++
-                log("PTT: ASR -> \"$text\"")
+                log("$source: ASR -> \"$text\"")
                 if (text.isEmpty()) {
-                    setNotice("PTT: 没听清(识别为空)")
-                    beep(ToneGenerator.TONE_PROP_NACK)
+                    setNotice("$source: 没听清(识别为空)")
+                    subtitlePanel?.setStatus(null)
+                    if (nackBeepOnEmpty) beep(ToneGenerator.TONE_PROP_NACK)
                 } else {
                     setNotice(null)
+                    // 字幕面板:用户侧文本上屏(TTS 句经事件流自动跟屏)
+                    subtitlePanel?.onUserUtterance(text)
+                    subtitlePanel?.setStatus("思考中…")
                     s.send(text)
                 }
             } catch (t: Throwable) {
                 asrFailures++
-                setError("ASR 失败: ${t.message}")
+                setError("$source ASR 失败: ${t.message}")
+                subtitlePanel?.onSystem("识别失败")
+                subtitlePanel?.setStatus(null)
             } finally {
                 file.delete()
                 pttRecognizing = false
@@ -450,6 +909,8 @@ class XrBrainHost(
         }
         sendChats++
         log("XR_CMD: send_chat \"$text\"")
+        subtitlePanel?.onUserUtterance(text)
+        subtitlePanel?.setStatus("思考中…")
         s.send(text)
     }
 
@@ -477,6 +938,17 @@ class XrBrainHost(
     }
 
     fun close() {
+        stopSpatialPoseFeed()
+        // 字幕面板半场:先停 Canvas 写(quiesce 同步,spec STOPPING 前停写),再拆
+        // 装配缝;C++ 半场(surface swapchain 销毁)由 OpenXrHost.runLoop finally
+        // 的 nativeSubtitleShutdown 承担(先于 nativeStop)
+        subtitlePanel?.release()
+        subtitlePanel = null
+        OpenXrHost.subtitleListener = null
+        // 免按说话档:停轮询 + 复位 FSM + 丢弃在录音(recorder.cancel 内部 stop+删)
+        stopFreeDialogLoop()
+        freeDialogFsm.abort()
+        freeDialogRecording = false
         recorder.cancel()
         pttRecording = false
         pttRecognizing = false
@@ -492,18 +964,29 @@ class XrBrainHost(
 
     private fun onEvent(event: AvatarEvent) {
         when (event) {
-            is AvatarEvent.TurnFailed -> setError("TurnFailed: ${event.error.message}")
+            is AvatarEvent.TurnFailed -> {
+                setError("TurnFailed: ${event.error.message}")
+                // 字幕面板:失败可见(消息截 80 字防面板溢出;详情在 lastError)
+                subtitlePanel?.onSystem("本轮失败: ${event.error.message}".take(80))
+                subtitlePanel?.setStatus(null)
+            }
             is AvatarEvent.SentenceStarted -> {
                 lastReplyPreview = (lastReplyPreview + " " + event.text)
                     .trim()
                     .take(MAX_REPLY_PREVIEW)
                 log("TTS 链路: 句 #${event.sequence} 开始播放 \"${event.text.take(24)}\"")
+                // 字幕面板:TTS 句上屏(TTS 与文本同步的挂点;开场白 speak 亦走此事件)
+                subtitlePanel?.onAssistantSentence(event.text)
+                subtitlePanel?.setStatus(null)
+            }
+            is AvatarEvent.SentenceFailed -> {
+                setError("TTS 句 #${event.sequence} 失败: ${event.message}")
+                // 字幕面板:播放失败可见(「听不到回复」时面板有文字反馈)
+                subtitlePanel?.onSystem("语音播放失败(句 #${event.sequence})")
             }
             is AvatarEvent.TurnCompleted ->
                 log("TTS 链路: 回合完成 interrupted=${event.interrupted}")
             is AvatarEvent.PlaybackInterrupted -> log("TTS 链路: 播放被打断")
-            is AvatarEvent.SentenceFailed ->
-                setError("TTS 句 #${event.sequence} 失败: ${event.message}")
             else -> Unit
         }
         pushEvent(
@@ -544,8 +1027,29 @@ class XrBrainHost(
         appendLine("ptt: recording=$pttRecording recognizing=$pttRecognizing " +
             "presses=$pttPresses ignoredWhileSpeaking=$pttIgnoredWhileSpeaking " +
             "asr(req/succ/fail)=$asrRequests/$asrSuccesses/$asrFailures")
+        appendLine(
+            "freeDialog: " + if (!XR_FREE_DIALOG) {
+                "off(XR_FREE_DIALOG=false,仅 PTT)"
+            } else {
+                "on ${freeDialogFsm.describe()} rec=$freeDialogRecording"
+            }
+        )
+        appendLine("anchors: ${anchorBook.size}/${XrAnchorBook.MAX_ANCHORS} 个" +
+            "(XR_CMD anchor list 看明细;进 move_to 枚举)")
         appendLine("cmds: send_chat=$sendChats speak=$speakCalls")
+        appendLine(
+            "spatial: " + if (spatialQueue == null) {
+                "off(单声道)"
+            } else {
+                "on pose=" + (spatialQueue?.spatialPose?.let {
+                    "az=%.0f° d=%.2fm".format(it.azimuthDegrees, it.distanceMeters)
+                } ?: "未喂(等渲染挂载)")
+            }
+        )
         appendLine("lastReply: ${lastReplyPreview.ifBlank { "无" }}")
+        appendLine(
+            "subtitle: " + (subtitlePanel?.describe()
+                ?: "off(XR_SUBTITLE_PANEL=${XRFeatureFlags.XR_SUBTITLE_PANEL} 或未装配)"))
         appendLine("events: ${eventLog.joinToString(" | ").ifBlank { "无" }}")
     }
 
@@ -553,8 +1057,41 @@ class XrBrainHost(
         /** 开场白(照抄 SimpleDemoActivity:行内标签 <emo:joy> 被解释成笑容)。 */
         const val GREETING = "<emo:joy>你好呀！我是用几行代码接进来的虚拟人，很高兴见到你。"
 
+        /**
+         * 免按说话档(批次二 P2「自由对话 + 半双工」,docs/xr-openxr-feasibility.md
+         * §6 P2 + §10 风险 13;§5 原文「自由对话放 P2:头显扬声器离麦克风很近,
+         * 回声风险高」)。true = PTT 之外自动开麦:[XrFreeDialogFsm] 按「静默
+         * 防抖开麦 → 语音确认 → 句尾静默收口送 ASR」循环;**SPEAKING 期间强制
+         * 暂停收音**(半双工兜底),恢复带防抖;PTT 按下即抢麦。2026-11-14 起
+         * 默认 **true**(佩戴反馈「功能看不出」后打开;阈值仍是桌面推定值,
+         * 误触发/回声时改 XrFreeDialogFsm.Config 或翻回 false)。
+         *
+         * ⚠按 XRFeatureFlags 模式落常量;XRFeatureFlags.kt 不在本波文件独占
+         * 清单内,搬运归移交 followUps(行为不变,只挪位置)。
+         */
+        const val XR_FREE_DIALOG: Boolean = true
+
+        /** move_to 伪锚点名(§5「过来」语义:用户面前约 1 m 保持社交距离)。 */
+        const val PSEUDO_ANCHOR_USER = "user"
+
         private const val EVENT_LOG_SIZE = 8
         private const val MAX_REPLY_PREVIEW = 120
+
+        /**
+         * 空间音频方位喂送周期。播放块 = 4096 帧(@16k = 256ms,块内声像恒定),
+         * 本周期 5× 超前采样,head 转动在块粒度内即时反映。
+         */
+        private const val SPATIAL_TICK_INTERVAL_MS = 50L
+
+        /** 免按说话开麦失败退避基数(30s × 连续失败次数,线性递增)。 */
+        private const val FREE_DIALOG_RETRY_BASE_MS = 30_000L
+
+        /** 免按说话开麦失败退避上限(10min;权限被拒/麦长期占用不再刷屏)。 */
+        private const val FREE_DIALOG_RETRY_MAX_MS = 600_000L
+
+        // 距离换算的眼高假设已收口到 corelib 出口(XrAvatarMount.
+        // defaultEyeHeightMeters,唯一事实源 = XrHeadCameraPoseSource.
+        // DEFAULT_EYE_HEIGHT_METERS);此处不再保留手抄副本。
     }
 }
 

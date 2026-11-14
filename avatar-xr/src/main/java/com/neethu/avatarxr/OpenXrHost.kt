@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.util.Log
+import android.view.Surface
 
 /**
  * OpenXR 宿主(docs/xr-openxr-feasibility.md §4.3):
@@ -80,8 +81,19 @@ class OpenXrHost(
         /** 左/右眼目标信息(尺寸与图像 GL 纹理名数组)。 */
         val leftEye: EyeInfo,
         val rightEye: EyeInfo,
+        /** P2 深度层:每眼深度 swapchain 信息;null=深度层未就绪(扩展未启用/
+         *  创建降级/一击停用)。纹理名供后续波次导入 Filament 作 DEPTH 附着
+         *  (真实逐像素位置重投影);格式低 16 位 = GL 深度格式枚举。 */
+        val leftEyeDepth: EyeInfo? = null,
+        val rightEyeDepth: EyeInfo? = null,
     ) {
-        class EyeInfo(val width: Int, val height: Int, val textureIds: IntArray)
+        class EyeInfo(
+            val width: Int,
+            val height: Int,
+            val textureIds: IntArray,
+            /** GL 格式枚举低 16 位(颜色路径 0=未填;深度路径由 xr_depth.cpp 尾缀)。 */
+            val formatCode: Int = 0,
+        )
     }
 
     // nativeBeginXRFrame 返回码(与 jni_bridge.cpp 契约一致)
@@ -89,6 +101,9 @@ class OpenXrHost(
     private val RC_EXIT = 1
     private val RC_IDLE = 2
     private val RC_INVISIBLE = 3
+
+    /** 等级②打点去重(等待器身份变化才再打一条)。 */
+    private var loggedGpuWaiter: CrossThreadGpuWaiter? = null
 
     /** 主线程渲染面;onReady 之后由 app 写入(XR 线程读,@Volatile 换手)。 */
     @Volatile var frameSink: XrFrameSink? = null
@@ -104,14 +119,60 @@ class OpenXrHost(
         set(value) {
             field = value
             inputDispatcher.listener = value
+            // P2 手势最小接线:同一监听对象若实现了 XrHandGestureListener 就自动
+            // 接入手势通道(xrapp 的 XrInteraction 一处注册收两路事件,宿主侧
+            // 无需第二个注册点);显式赋值 [handGestureListener] 可单独覆盖。
+            handGestureListener = value as? XrHandGestureListener
         }
+
+    /**
+     * 手势事件监听(P2「挥手回应」):[XrHandWaveDetector] 状态机识别出的手势,
+     * 事件在 XR 线程回调,消费方自行切主线程。默认随 [inputListener] 自动接线
+     * (见其 setter),也可显式赋值覆盖/单独注册。
+     */
+    @Volatile var handGestureListener: XrHandGestureListener? = null
+
+    /**
+     * 手势状态机(P2 挥手,纯 JVM 可单测):C++ 每帧双手关节采样经
+     * [inputDispatcher] 转发喂入,识别出的手势回给 [handGestureListener]。
+     */
+    private val handWaveDetector = XrHandWaveDetector { hand, gesture ->
+        handGestureListener?.onHandGesture(hand, gesture)
+    }
+
+    init {
+        // 手势链路装配:C++ → dispatchHandJoints → 状态机 → handGestureListener。
+        // 与手柄路径(契约 B)互相独立,任何一侧未装配不影响另一侧。
+        inputDispatcher.handJointsListener = handWaveDetector
+    }
 
     /** stop() 可取消排队中的回调,不能取消已经取得图像写入权的渲染。 */
     @Volatile private var pendingRender: FrameRenderHandoff<SinkResult>? = null
 
     @Volatile private var running = false
+
+    /**
+     * XR 线程是否处于帧内路径(nativeBeginXRFrame 成功 → nativeEndXRFrame 完)。
+     * stop() 在销毁渲染面(sink.destroy)前等它归 false:否则档位②下 XR 线程
+     * 可能正在跨线程 GPU 等待(waiter → flushAndWait),与主线程的 Filament
+     * 资源销毁并发(XrStereoRenderer.destroyed 的 check-then-act 窗口,未定义
+     * 行为);档位①下同样保证 destroy 不与主线程 onXrFrame 渲染半场并发。
+     * runLoop 帧内写、stop() 主线程读,@Volatile 换手。
+     */
+    @Volatile private var frameActive = false
     private var thread: Thread? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** nativeCreate 返回的 C++ 会话句柄(XR 线程写入,P2 旋钮经它校验)。 */
+    @Volatile private var xrHandle: Long = 0L
+
+    /**
+     * P2 字幕/聊天面板(docs/xr-openxr-feasibility.md §6 P2 表;
+     * XR_KHR_android_surface_swapchain)是否已接通(XR 线程写入,帧循环读):
+     * surface swapchain 创建成功后 true,quad 层位姿每帧经 [feedSubtitleQuadPose]
+     * 喂入只在 true 时进行。
+     */
+    @Volatile private var subtitleActive = false
 
     fun start() {
         check(!running) { "OpenXrHost 已在运行" }
@@ -124,12 +185,46 @@ class OpenXrHost(
     }
 
     /**
-     * 阻塞收尾(主线程调用,§10 #9 顺序):①主线程销毁 Filament 侧
-     * (sink.destroy,先于 xrDestroySwapchain)→ ②停 XR 线程 → ③nativeStop。
+     * 阻塞收尾(主线程调用,§10 #9 顺序):①quiesce 停写字幕 → ②等 XR 线程
+     * 收口当前帧([frameActive] 归 false;档位②下 XR 线程可能在跨线程 GPU
+     * 等待里,先销毁 Filament 资源 = 未定义并发)→ ③主线程销毁 Filament 侧
+     * (sink.destroy,先于 xrDestroySwapchain)→ ④停 XR 线程 → ⑤nativeStop
+     * (runLoop finally)→ ⑥装配桥自清(泄漏收口)。
      */
     fun stop() {
         running = false
         pendingRender?.cancelIfQueued()
+        // P2 字幕面板:spec(XR_KHR_android_surface_swapchain)要求 STOPPING 前
+        // 必须停写 Surface——主线程 quiesce 先行(同步返回后不再有 Canvas 写),
+        // 再走 Filament/XR teardown;C++ 半场(surface swapchain 销毁)在
+        // runLoop finally 的 nativeSubtitleShutdown(先于 nativeStop 的
+        // xrEndSession)。
+        subtitleListener?.let { l ->
+            try {
+                l.quiesceBeforeTeardown()
+            } catch (t: Throwable) {
+                Log.e(LOG_TAG, "SUBTITLE: quiesceBeforeTeardown 异常(继续 teardown)", t)
+            }
+        }
+        // 等 XR 线程离开帧内路径再销毁渲染面:帧内(write frameActive=true)含
+        // 主线程渲染段 onXrFrame 与档位②的 XR 线程跨线程 GPU 等待——销毁与
+        // 两者并发都是 Filament 资源级未定义行为(destroyed @Volatile 只挡得住
+        // check-then-act 之间的缺口,挡不住等待中途销毁)。上限与 join 同款
+        // 5s,超时继续 teardown(与 join 超时同口径,不永久卡收尾)。
+        thread?.let { t ->
+            if (t.isAlive) {
+                val deadline = System.currentTimeMillis() + 5000
+                while (frameActive && t.isAlive && System.currentTimeMillis() < deadline) {
+                    try {
+                        t.join(50)
+                    } catch (_: InterruptedException) {
+                    }
+                }
+                if (frameActive && t.isAlive) {
+                    Log.w(LOG_TAG, "OpenXrHost: XR 帧 5s 未收口,继续 teardown(与销毁并发风险自担)")
+                }
+            }
+        }
         frameSink?.let { sink ->
             try {
                 sink.destroy()
@@ -146,6 +241,10 @@ class OpenXrHost(
             }
         }
         thread = null
+        // 等级②装配桥自清(临时装配缝的泄漏收口):XR 线程已全停,无帧再读;
+        // 下次会话 armFrameSyncLevel(bindStereoRenderer)成对重写。此前只靠
+        // xrapp 装配侧覆写,Activity 销毁后静态根一直持有已销毁渲染器的引用链。
+        crossThreadGpuWaiter = null
         Log.i(LOG_TAG, "OpenXrHost: 已结束")
     }
 
@@ -169,16 +268,26 @@ class OpenXrHost(
             listener?.onFatal("OpenXR 初始化失败: nativeCreate 返回 0(见 logcat tag=AvatarXR)")
             return
         }
+        xrHandle = handle
         listener?.onLog("nativeCreate OK")
         // 契约 B:C++ 持分发器 GlobalRef,每帧轮询把原始动作状态投进
         // inputDispatcher(沿提取在 Kotlin),再回调 inputListener(XR 线程)。
         nativeSetInputListener(handle, inputDispatcher)
+        // P2 字幕/聊天面板(XR_KHR_android_surface_swapchain,装配缝
+        // companion.subtitleListener 已接才创建):XR 线程创建 surface swapchain,
+        // runtime 返回的 Surface 转主线程交消费方(Canvas 绘制);失败 loudly
+        // 降级([XR-SUBTITLE] 日志 + onSubtitleUnavailable),渲染主链路照常。
+        subtitleAssembly()
         // onReady 投主线程:实现方建 Filament Engine/渲染器并 set frameSink
         val readyInfo = SessionInfo(
             eglContext = egl.contextObject(),
             colorFormat = nativeGetColorFormat(handle),
             leftEye = eyeInfo(handle, 0),
             rightEye = eyeInfo(handle, 1),
+            // P2 深度层:每眼深度纹理名(null=未就绪,消费方按无深度处理);
+            // 真实逐像素深度待后续波次 corelib RT 池导入
+            leftEyeDepth = eyeDepthInfoOrNull(handle, 0),
+            rightEyeDepth = eyeDepthInfoOrNull(handle, 1),
         )
         mainHandler.post { if (running) listener?.onReady(readyInfo) }
 
@@ -195,7 +304,6 @@ class OpenXrHost(
         var segCount = 0
         var failedFrames = 0
         var lastSegLogNs = System.nanoTime()
-        var frameActive = false
         try {
             while (running) {
                 val beginStart = System.nanoTime()
@@ -209,6 +317,10 @@ class OpenXrHost(
                     RC_FRAME_READY -> {
                         frameActive = true
                         framesReady++
+                        // P2 字幕 quad 位姿:双眼中点 + yaw-billboard 纯数学
+                        // (XrSubtitleQuadPose),XR 线程 begin 后即喂、end 段组层
+                        // 读取(同线程无竞争);失败只丢本帧位姿,层不挂。
+                        feedSubtitleQuadPose(poseFov)
                         val frame = XrFrame(
                             frameIndex = framesReady,
                             predictedDisplayTime = times[0],
@@ -248,10 +360,43 @@ class OpenXrHost(
 
                         val renderStart = System.nanoTime()
                         awaitRenderCompletion(handoff, frame.frameIndex)
-                        val renderWaitNs = System.nanoTime() - renderStart
+                        var renderWaitNs = System.nanoTime() - renderStart
                         val result = handoff.result
-                        // 未渲染/失败时只交透视,绝不能用新 pose 解释旧 swapchain 图像。
-                        nativeEndXRFrame(handle, result?.ok == true)
+                        // 等级②(§10 #2 退路②):主线程 renderFrame 只做 CPU 段已返回
+                        // (XrStereoRenderer.deferGpuWaitToXrThread=true),GPU 完成
+                        // 等待改由本 XR 线程跨线程执行——filament 1.68.3 FFence::wait
+                        // 为 condition_variable 机制(signalFence 由驱动线程发出),
+                        // 任意线程可等;Engine.flushAndWait = 驱动线程 glFinish +
+                        // CPU Fence,GPU 完成保证与第①级相同。主线程因此在 CPU 段
+                        // 结束即自由,可立刻跑下一帧的 tick/CPU。
+                        // 等待器与 defer 标志由同一装配决策成对写入(xrapp
+                        // XrBrainHost → 本类 companion crossThreadGpuWaiter);
+                        // null = 第①级(GPU 等待已在主线程 renderFrame 内完成)。
+                        // 等待时长并入「主线程等待」分段(= XR 线程栅栏等待),
+                        // G5 分段结构 tick/CPU/GPU/栅栏等待不变。
+                        val waiter = crossThreadGpuWaiter
+                        var gpuConfirmed = true
+                        // 仅在本帧真的跑过渲染段(result 非 null)时才需要跨线程
+                        // 等栅栏;被取消的帧(加载窗口 sink 未接)无 GPU 写入,不空等。
+                        if (waiter != null && result != null) {
+                            if (loggedGpuWaiter !== waiter) {
+                                loggedGpuWaiter = waiter
+                                Log.i(LOG_TAG, "FRAME-SYNC: 等级②生效(XR 线程等 Filament 栅栏," +
+                                    "主线程先跑下一帧;默认档仍第①级,升级由佩戴态 G5 实测决定)")
+                            }
+                            val fenceStart = System.nanoTime()
+                            gpuConfirmed = try {
+                                waiter.waitForGpuCompletion()
+                            } catch (t: Throwable) {
+                                Log.e(LOG_TAG, "等级②跨线程 GPU 等待异常", t)
+                                false
+                            }
+                            renderWaitNs += System.nanoTime() - fenceStart
+                        }
+                        // 未渲染/失败/栅栏未确认时只交透视,绝不能用新 pose 解释
+                        // 旧 swapchain 图像(等级②下等待失败也不降权提前 release
+                        // ——等待为 WAIT_FOR_EVER,失败即渲染器已销毁/引擎异常)。
+                        nativeEndXRFrame(handle, result?.ok == true && gpuConfirmed)
                         frameActive = false
                         pendingRender = null
 
@@ -297,6 +442,13 @@ class OpenXrHost(
                     awaitRenderCompletion(handoff, framesReady)
                 }
                 if (frameActive) nativeEndXRFrame(handle, false)
+                // P2 字幕面板:先于 nativeStop 销毁 surface swapchain + GlobalRef
+                // (spec:STOPPING 前停写 Surface 已由 stop() 的 quiesce 满足)
+                try {
+                    nativeSubtitleShutdown(handle)
+                } catch (t: Throwable) {
+                    Log.e(LOG_TAG, "SUBTITLE: nativeSubtitleShutdown 异常", t)
+                }
                 pendingRender = null
                 nativeStop(handle)
             } catch (t: Throwable) {
@@ -345,6 +497,79 @@ class OpenXrHost(
         return SessionInfo.EyeInfo(w, h, ids)
     }
 
+    // ── P2 字幕/聊天面板(XR_KHR_android_surface_swapchain,xr_subtitle.cpp)────
+
+    /**
+     * XR 线程,nativeCreate 成功后调:装配缝([Companion.subtitleListener])已接
+     * 才创建 surface swapchain——C++ 侧 xrCreateSwapchainAndroidSurfaceKHR 由
+     * runtime 一次创建 XrSwapchain 与 Android Surface(1.1.65 refpage:format/
+     * sampleCount/faceCount/arraySize/mipCount 必须为 0),Surface 主线程转交
+     * Canvas 消费方。失败(扩展未启用/创建被拒/异常)loudly 降级,渲染主链路
+     * 照常;本会话不重试(与 xr_depth 同款 setupAttempted 纪律)。
+     */
+    private fun subtitleAssembly() {
+        val l = subtitleListener ?: return
+        val size = try {
+            l.desiredSurfaceSize()
+        } catch (t: Throwable) {
+            Log.w(LOG_TAG, "SUBTITLE: desiredSurfaceSize 异常,字幕面板停用: ${t.message}")
+            return
+        }
+        val cfg = XrSubtitleQuadPose.Config.DEFAULT
+        val surface: Any? = try {
+            nativeEnableSubtitlePanel(xrHandle, size.first, size.second,
+                cfg.widthMeters, cfg.heightMeters)
+        } catch (t: Throwable) {
+            Log.e(LOG_TAG, "SUBTITLE: nativeEnableSubtitlePanel 异常", t)
+            null
+        }
+        if (surface == null) {
+            Log.w(LOG_TAG, "SUBTITLE: 字幕层未就绪(几何 distance=${cfg.distanceMeters}m " +
+                "size=${cfg.widthMeters}×${cfg.heightMeters}m;原因见 logcat [XR-SUBTITLE])")
+            mainHandler.post { if (running) l.onSubtitleUnavailable("见 logcat [XR-SUBTITLE]") }
+            return
+        }
+        val s = surface as? Surface
+        if (s == null) {
+            Log.e(LOG_TAG, "SUBTITLE: 返回对象不是 android.view.Surface(${surface.javaClass}),停用")
+            mainHandler.post { if (running) l.onSubtitleUnavailable("Surface 类型异常") }
+            return
+        }
+        subtitleActive = true
+        Log.i(LOG_TAG, "SUBTITLE: surface swapchain 就绪(${size.first}×${size.second}),Surface 已交装配缝")
+        mainHandler.post { if (running) l.onSubtitleSurface(s, size.first, size.second) }
+    }
+
+    /**
+     * XR 线程,begin 就绪后调:双眼中点(左/右眼位姿平均)交纯数学
+     * [XrSubtitleQuadPose.fromHeadPose] 算 quad 位姿喂 C++;未接通/无效位姿只跳
+     * 本帧,层不挂(单测在 XrSubtitleQuadPoseTest 覆盖数学,本方法只做搬运)。
+     */
+    private fun feedSubtitleQuadPose(poseFov: FloatArray) {
+        if (!subtitleActive) return
+        // outPoseFov 布局契约(xr_frame.cpp 文件头):每眼 11 floats × 2,
+        // [0..10]=左眼 [11..21]=右眼,0..2 位姿 / 3..6 四元数
+        val mx = (poseFov[0] + poseFov[11]) * 0.5f
+        val my = (poseFov[1] + poseFov[12]) * 0.5f
+        val mz = (poseFov[2] + poseFov[13]) * 0.5f
+        val q = XrSubtitleQuadPose.fromHeadPose(
+            mx, my, mz, poseFov[3], poseFov[4], poseFov[5], poseFov[6],
+            XrSubtitleQuadPose.Config.DEFAULT)
+        if (!q.valid) return
+        nativeSetSubtitleQuadPose(xrHandle, q.px, q.py, q.pz, q.qx, q.qy, q.qz, q.qw)
+    }
+
+    /**
+     * P2 深度层:每眼深度 swapchain 信息([SessionInfo.EyeInfo],格式低 16 位在
+     * formatCode)。布局契约与 nativeGetEyeInfo 同构再带格式尾缀:
+     * [w, h, count, tex0..texN-1, formatLow16],故 count == size - 4。
+     * null = 深度层未就绪(扩展未启用/创建降级/一击停用),消费方按无深度处理。
+     */
+    private fun eyeDepthInfoOrNull(handle: Long, eye: Int): SessionInfo.EyeInfo? =
+        XrEyeDepthLayout.parseOrNull(nativeGetEyeDepthInfo(handle, eye))?.let {
+            SessionInfo.EyeInfo(it.width, it.height, it.textureIds, formatCode = it.formatCode)
+        }
+
     private external fun nativeCreate(appContext: Context, eglDisplay: Long, eglContext: Long): Long
     private external fun nativeBeginXRFrame(
         handle: Long, outPoseFov: FloatArray, outImgIdx: IntArray, outTimes: LongArray): Int
@@ -358,6 +583,90 @@ class OpenXrHost(
     fun setOpaqueLayer(on: Boolean) = nativeSetOpaqueLayer(on)
     private external fun nativeSetOpaqueLayer(on: Boolean)
 
+    // ── P2 批次二旋钮(两子项互相独立;XR 线程 nativeCreate 前/后均可调)──────
+
+    /**
+     * P2「固定注视点渲染」旋钮(缺省 [XrFoveationProfile.DEFAULT] = 开/MEDIUM/0,
+     * dynamic=DISABLED 固定口径)。未 start() 前调用只存配置,会话建立时生效;
+     * 会话已在则重建 profile 立即生效。配置非法抛 IllegalArgumentException。
+     * 扩展缺失/创建/应用失败:logcat [XR-FOV] loudly 降级停用,渲染主链路照常。
+     */
+    fun setFoveationProfile(profile: XrFoveationProfile = XrFoveationProfile.DEFAULT) {
+        profile.validated()
+        nativeSetFoveationProfile(xrHandle, profile.enabled, profile.level.code,
+            profile.verticalOffset)
+    }
+
+    private external fun nativeSetFoveationProfile(
+        handle: Long, enabled: Boolean, level: Int, verticalOffset: Float)
+
+    /**
+     * P2「提交深度层做位置重投影」旋钮(缺省 [XrDepthLayerConfig.DEFAULT] = 开,
+     * nearZ=0.05/farZ=100,与 corelib 渲染投影 §3.4 n/f=0.05/s、100/s 对齐)。
+     * 未 start() 前调用只存配置;关闭即时生效(下一帧起不带深度层)。配置非法
+     * 抛 IllegalArgumentException。扩展缺失/创建失败/runtime 拒绝:logcat
+     * [XR-DEPTH] loudly 降级停用(一击),渲染主链路照常。
+     */
+    fun setDepthLayerEnabled(config: XrDepthLayerConfig = XrDepthLayerConfig.DEFAULT) {
+        config.validated()
+        nativeSetDepthLayer(xrHandle, config.enabled, config.nearZ, config.farZ)
+    }
+
+    private external fun nativeSetDepthLayer(handle: Long, enabled: Boolean, nearZ: Float,
+                                             farZ: Float)
+    private external fun nativeGetEyeDepthInfo(handle: Long, eye: Int): IntArray?
+
+    // ── P2 字幕/聊天面板(JNI 契约在 xr_subtitle.cpp;FeatureFlags 关时全程不触
+    //    碰。assembly/runLoop 挂点见本文件 [subtitleAssembly]/[feedSubtitleQuadPose]
+    //    /stop()/runLoop finally)──
+
+    /** 置 desired=true 并创建 surface swapchain,返回 Surface jobject(null=降级)。 */
+    private external fun nativeEnableSubtitlePanel(
+        handle: Long, width: Int, height: Int, widthMeters: Float, heightMeters: Float): Any?
+
+    /** 喂 quad 层位姿(STAGE 米;数学在 [XrSubtitleQuadPose],每帧 begin 后调用)。 */
+    private external fun nativeSetSubtitleQuadPose(
+        handle: Long, px: Float, py: Float, pz: Float, qx: Float, qy: Float, qz: Float, qw: Float)
+
+    /** teardown(xrEndSession 之前):销毁 surface swapchain + GlobalRef。 */
+    private external fun nativeSubtitleShutdown(handle: Long)
+
+    /**
+     * 等级②跨线程 GPU 完成等待器(§10 #2 退路②,由 corelib 渲染层
+     * XrStereoRenderer.waitForGpuCompletionCrossThread 实现——本模块不依赖
+     * corelib,经 xrapp 装配桥接线):XR 线程在主线程渲染段返回后、release
+     * 图像前调用。语义必须与第①级的 `flushAndWait` 等价:驱动线程 glFinish +
+     * CPU Fence,返回 true 才允许 release 并提交本帧。
+     */
+    interface CrossThreadGpuWaiter {
+        /** XR 线程调用,阻塞至 GPU 完成。false = 失败(本帧按未渲染降级为透视)。 */
+        fun waitForGpuCompletion(): Boolean
+    }
+
+    /**
+     * P2「字幕/聊天面板」装配缝(docs/xr-openxr-feasibility.md §6 P2 表;
+     * XR_KHR_android_surface_swapchain)。实现方(xrapp SubtitlePanel)用 Canvas
+     * 把会话文本画进 runtime 创建的 Surface,C++(xr_subtitle.cpp)把它作为
+     * XrCompositionLayerQuad 提交。回调线程:除 [quiesceBeforeTeardown] 在
+     * stop() 主线程同步执行外,其余均在主线程(post 自 XR 线程)。
+     */
+    interface SubtitleListener {
+        /** 请求的 Surface 像素尺寸(xrCreateSwapchainAndroidSurfaceKHR 的 w/h)。 */
+        fun desiredSurfaceSize(): Pair<Int, Int>
+
+        /** Surface 就绪(主线程):实现方自此可 lockCanvas 绘制。 */
+        fun onSubtitleSurface(surface: Surface, width: Int, height: Int)
+
+        /** 字幕层未就绪(扩展未启用/创建失败;主线程,消费方落 state 不静默)。 */
+        fun onSubtitleUnavailable(reason: String)
+
+        /**
+         * teardown 前停写 Surface(spec:STOPPING 前必须停写;stop() 主线程同步
+         * 调用,返回后不得再有 lockCanvas 写入)。
+         */
+        fun quiesceBeforeTeardown()
+    }
+
     companion object {
         const val LOG_TAG = "AvatarXR"
 
@@ -366,6 +675,29 @@ class OpenXrHost(
 
         /** G5 帧分段日志窗口。 */
         const val SEG_LOG_WINDOW_NS = 10_000_000_000L
+
+        /**
+         * 等级②装配桥(跨模块静态,属临时装配缝;正式装配缝 = 渲染器随宿主
+         * 实例注入,待 xrapp 装配波次收口):xrapp(XrBrainHost,读
+         * XRFeatureFlags.XR_FENCE_PIPELINE_LEVEL)在 bindStereoRenderer 装配点
+         * 与 XrStereoRenderer.deferGpuWaitToXrThread **成对**写入/清除——
+         * 非 null = 当前渲染器已 defer GPU 等待,XR 线程在 release 前调用
+         * [CrossThreadGpuWaiter.waitForGpuCompletion];null = 第①级(GPU 等待
+         * 已在主线程 renderFrame 内完成)。会话重建时整对重写;渲染器销毁后
+         * waitForGpuCompletion 返回 false(帧降级为透视,不静默带病提交)。
+         * 泄漏收口:[stop] 尾部自清(XR 线程全停后;此前只靠下次装配覆写,
+         * Activity 销毁后静态根持有已销毁渲染器的整条引用链)。
+         */
+        @Volatile var crossThreadGpuWaiter: CrossThreadGpuWaiter? = null
+
+        /**
+         * P2 字幕面板装配缝(临时装配缝,与 [crossThreadGpuWaiter] 同款模式;
+         * 正式装配缝 = 宿主实例注入,归装配波次收口):xrapp(XrBrainHost,读
+         * XRFeatureFlags.XR_SUBTITLE_PANEL)在装配期写入,runLoop 的
+         * subtitleAssembly/feedSubtitleQuadPose/stop()/finally teardown 四个挂点
+         * 消费。null = 功能关闭(FeatureFlags 关或未装配,全程零开销)。
+         */
+        @Volatile var subtitleListener: SubtitleListener? = null
 
         init {
             System.loadLibrary("avatarxr")

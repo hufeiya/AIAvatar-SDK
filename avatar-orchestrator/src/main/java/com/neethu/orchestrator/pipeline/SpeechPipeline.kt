@@ -136,6 +136,14 @@ class SpeechPipeline(
     /** Suspend until every submitted sentence has been played, failed, or cancelled. */
     suspend fun awaitTurnComplete() = turnComplete.await()
 
+    /**
+     * 是否仍有已提交未收口的句子(合成中/排队中/播放中)。phase 自愈哨兵
+     * (2026-11-14 真机:TurnCompleted 与末句起播同毫秒竞态,末句播完后无人把
+     * SPEAKING 拉回 IDLE,PTT 被半双工门卡死 9s+)用它判断「真的没有声音了」,
+     * 合成在途也算在途——流式句间隙不会误判成播完。
+     */
+    fun hasPendingPlayback(): Boolean = synchronized(lock) { inFlightCount > 0 }
+
     /** Abort everything: in-flight synthesis, pending clips and active playback. */
     fun cancelTurn(reason: String) {
         val jobs: List<Job>

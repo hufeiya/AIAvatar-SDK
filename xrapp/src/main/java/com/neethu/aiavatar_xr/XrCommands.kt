@@ -22,8 +22,9 @@ import com.neethu.corelib.xr.XrWorldMapping
  * | walk_to | `<x> <z>` | STAGE 米制坐标走过去,到达后转身面向用户 |
  * | come | 无 | 走到用户前约 1 m |
  * | place | 无 | 重新放置到当前头部前方 1.5 m(契约 A reanchorToHead 收口) |
- * | floor | `<±cm>` | 地面高度偏移(待应用,契约缺口见 applyFloor) |
- * | scale | `<f>` | 等身缩放系数(待应用,契约缺口见 applyScale) |
+ * | anchor | `<save|list|goto|remove> <名>` | 用户命名空间锚点(§6 P2):存虚拟人当前位置为名字/列出/走过去/删除;持久化 `demo_settings/xr_anchor_book_v1`,随存/删刷新 move_to 工具枚举 |
+ * | floor | `<±cm>` | 地面高度偏移**真生效**(XrAvatarMount.applyFloorOffsetCm:碰撞地面重挂+虚拟人根位随移;绝对值口径,重复发送不叠加) |
+ * | scale | `<f>` | 等身缩放**真生效**(XrAvatarMount.applyAvatarScale;f=相对标定等身的目标系数,1.0=回到标定;走动中被拒) |
  * | play_anim | `<id>` | VRMA 动画(实现为挂成 idle 循环,见 applyPlayAnim) |
  * | opaque | 无 | 诊断 A/B:不透明投影层 ↔ 透视 |
  * | help | 无 | 命令表 |
@@ -48,12 +49,28 @@ class XrCommands(
     /** 装配期已调 setVirtualFloor(true, null)(任务 3),state 里给核对点。 */
     var virtualFloorArmed: Boolean = false
 
-    /** floor ±cm 待应用值(契约缺口,未应用——见 applyFloor)。 */
+    /**
+     * floor ±cm 最后一条**未生效**的请求(挂载未就绪/corelib 拒绝时记录,重发
+     * 即重试;成功后清空)。生效值看 [floorOffsetCmApplied]。
+     */
     var floorOffsetCmRequested: Float? = null
         private set
 
-    /** scale <f> 待应用值(契约缺口,未应用)。 */
+    /** floor ±cm 最后一次实际生效值(STAGE 米制绝对偏移,cm 口径)。 */
+    var floorOffsetCmApplied: Float? = null
+        private set
+
+    /** scale <f> 最后一条**未生效**的请求(同上;生效值看 [scaleApplied])。 */
     var scaleRequested: Float? = null
+        private set
+
+    /**
+     * scale 累计生效系数(相对标定等身;1.0=标定)。`scale <f>` 按「目标系数」
+     * 口径折算成增量乘子发给 corelib 缝(见 applyScale),重复发送不叠加。
+     * 注意:XR 会话重建(模型重载)后 corelib 根矩阵回到标定值,本字段不复位,
+     * 届时以 `scale 1.0` 重置一次即可。
+     */
+    var scaleApplied: Float = 1f
         private set
 
     /** play_anim 当前挂载的 assets 路径。 */
@@ -139,41 +156,199 @@ class XrCommands(
             }
             "floor" -> applyFloor(arg)
             "scale" -> applyScale(arg)
+            "anchor" -> applyAnchor(arg)
             "play_anim" -> applyPlayAnim(arg)
             "help" -> printHelp()
             else -> logErr("未知命令 '$name'(help 查命令表)")
         }
     }
 
-    /** floor ±cm:虚拟人地面高度偏移(±cm)。 */
+    // ── 锚点(§6 P2「用户命名空间锚点」;存取正本在 XrBrainHost.anchorBook)──────
+
+    /**
+     * anchor 子命令(锚点=虚拟人当前位置,STAGE 米;存/删随发随刷新 move_to
+     * 枚举,走过去与 walk_to 同一条契约 A 链):
+     * ```
+     * anchor save <名>    存虚拟人当前位置为名字(先指地走把人挪到位再存)
+     * anchor list         列出全部锚点
+     * anchor goto <名>    走到该锚点(到达后转身面向用户)
+     * anchor remove <名>  删除
+     * ```
+     */
+    private fun applyAnchor(arg: String) {
+        val book = brain()?.anchorBook
+        if (book == null) {
+            logErr("anchor: 命令层未就绪(大脑未装配)")
+            return
+        }
+        val sub = arg.substringBefore(' ', "").trim().lowercase()
+        val rest = stripWrappingQuotes(arg.substringAfter(' ', "").trim())
+        when (sub) {
+            "save" -> anchorSave(book, rest)
+            "list" -> anchorList(book)
+            "goto" -> anchorGoto(book, rest)
+            "remove" -> anchorRemove(book, rest)
+            else -> logErr(
+                "anchor: 用法 anchor save <名> | anchor list | anchor goto <名> | " +
+                    "anchor remove <名>",
+            )
+        }
+    }
+
+    /** anchor save:读虚拟人当前位姿(世界单位)→ 逆映射回 STAGE 米 → 存书。 */
+    private fun anchorSave(book: XrAnchorBook, rawName: String) {
+        val name = stripWrappingQuotes(rawName)
+        if (name.isBlank()) {
+            logErr("anchor save: 缺名字,例: anchor save 沙发")
+            return
+        }
+        val m = mount()
+        if (m == null) {
+            logErr("anchor save: 渲染挂载未就绪")
+            return
+        }
+        val mp = mapping()
+        if (mp == null) {
+            logErr("anchor save: 世界映射未标定")
+            return
+        }
+        val snap = m.getWalkState()
+        if (snap == null) {
+            logErr("anchor save: 尚无虚拟人位姿(模型/首帧未就绪)")
+            return
+        }
+        val stage = FloatArray(3)
+        mp.unmapPoint(snap.x, snap.y, snap.z, stage)
+        when (val r = book.save(name, stage[0], stage[2])) {
+            is XrAnchorBook.SaveResult.Saved -> {
+                logOk(
+                    "anchor: 已${if (r.replaced) "覆盖" else "保存"}「${r.anchor.name}」= " +
+                        "STAGE (%.2f, %.2f) m(虚拟人当前位置)".format(
+                            r.anchor.xStageMeters, r.anchor.zStageMeters),
+                )
+                brain()?.refreshMoveToTool()
+            }
+            XrAnchorBook.SaveResult.InvalidName ->
+                logErr("anchor save: 名字无效(空白或超 ${XrAnchorBook.MAX_NAME_CHARS} 字)")
+            XrAnchorBook.SaveResult.ReservedName ->
+                logErr("anchor save: 「${XrAnchorBook.RESERVED_NAME}」是保留名(=走到用户面前),换个名字")
+            XrAnchorBook.SaveResult.BookFull ->
+                logErr("anchor save: 锚点已满(${XrAnchorBook.MAX_ANCHORS} 个),先 anchor remove 删一个")
+            XrAnchorBook.SaveResult.InvalidCoords ->
+                logErr("anchor save: 位姿非法(非有限值)")
+        }
+    }
+
+    private fun anchorList(book: XrAnchorBook) {
+        if (book.size == 0) {
+            logOk("anchor list: 无锚点(先指地走把人挪到位,再 anchor save <名>)")
+            return
+        }
+        logOk(
+            "anchor list: ${book.size} 个 → " + book.entries.joinToString(" | ") {
+                "「${it.name}」(%.2f,%.2f)m".format(it.xStageMeters, it.zStageMeters)
+            },
+        )
+    }
+
+    private fun anchorGoto(book: XrAnchorBook, rawName: String) {
+        val name = stripWrappingQuotes(rawName)
+        if (name.isBlank()) {
+            logErr("anchor goto: 缺名字,例: anchor goto 沙发")
+            return
+        }
+        val anchor = book.resolve(name)
+        if (anchor == null) {
+            logErr("anchor goto: 没有「$name」;可用: ${anchorChoicesText(book)}")
+            return
+        }
+        val m = mount()
+        if (m == null) {
+            logErr("anchor goto: 渲染挂载未就绪")
+            return
+        }
+        if (m.walkToStage(anchor.xStageMeters, anchor.zStageMeters, true)) {
+            logOk("anchor goto: 走向「${anchor.name}」(${("%.2f,%.2f".format(anchor.xStageMeters, anchor.zStageMeters))} m),到达后转身面向用户")
+        } else {
+            logErr("anchor goto: 暂不可走(未就绪/已在走)")
+        }
+    }
+
+    private fun anchorRemove(book: XrAnchorBook, rawName: String) {
+        val name = stripWrappingQuotes(rawName)
+        if (name.isBlank()) {
+            logErr("anchor remove: 缺名字,例: anchor remove 沙发")
+            return
+        }
+        if (book.remove(name)) {
+            logOk("anchor remove: 已删「$name」(move_to 枚举已刷新)")
+            brain()?.refreshMoveToTool()
+        } else {
+            logErr("anchor remove: 没有「$name」;可用: ${anchorChoicesText(book)}")
+        }
+    }
+
+    private fun anchorChoicesText(book: XrAnchorBook): String =
+        (listOf(XrBrainHost.PSEUDO_ANCHOR_USER) + book.enumChoices())
+            .joinToString("、")
+            .ifBlank { XrBrainHost.PSEUDO_ANCHOR_USER }
+
+    // ── floor/scale(批次二:corelib 写入缝已开,XrAvatarMount.applyFloorOffsetCm
+    //    /applyAvatarScale;批次一遗留 #3 的「只记录 pending」收口)────────────────
+
+    /** floor ±cm:虚拟人地面高度偏移(±cm,绝对值口径;挂载未就绪时记录重发)。 */
     private fun applyFloor(arg: String) {
         val cm = arg.toFloatOrNull()
         if (cm == null) {
             logErr("floor: 需一个数值参数(±cm),例: --es cmd \"floor -5\"")
             return
         }
-        floorOffsetCmRequested = cm
-        // 契约缺口如实说明:契约 A 只有 setVirtualFloor(enabled,bounds) 与
-        // virtualFloorYStage() 读取,没有「虚拟人世界地面偏移」的写入缝;且该
-        // 偏移必须只挪虚拟人(不能改 XrWorldMapping.worldFloorY——它同时映射
-        // 相机位姿,改它=整体平移,视觉无效)。这里仅记录待应用值,等 corelib
-        // 缝落地再接(ImplReport.contractDelta)。
-        logErr("floor: 待应用 ${cm}cm 已记录;当前 corelib 无虚拟人地面偏移写入缝" +
-            "(契约 A 缺口,未生效——见 ImplReport.contractDelta)")
+        val m = mount()
+        if (m == null) {
+            floorOffsetCmRequested = cm
+            logErr("floor: 渲染挂载未就绪,待应用 ${cm}cm 已记录(挂载后重发即重试)")
+            printState()
+            return
+        }
+        if (m.applyFloorOffsetCm(cm)) {
+            floorOffsetCmRequested = null
+            floorOffsetCmApplied = cm
+            logOk("floor: ${cm}cm 已生效(碰撞地面重挂+虚拟人根位随移;绝对值口径,重复发送不叠加)")
+        } else {
+            floorOffsetCmRequested = cm
+            logErr("floor: corelib 拒绝(无映射/虚拟地面未开),待应用 ${cm}cm 已记录;原因见 logcat")
+        }
         printState()
     }
 
-    /** scale <f>:等身缩放系数(1.0=标定等身)。 */
+    /**
+     * scale <f>:等身缩放,f = 相对标定等身的**目标系数**(1.0=回到标定;help
+     * 口径)。corelib 缝是「当前根矩阵 × 增量乘子」——按 [scaleApplied] 折算
+     * 成增量发下去,重复发送不叠加。
+     */
     private fun applyScale(arg: String) {
         val f = arg.toFloatOrNull()
         if (f == null || f <= 0f) {
             logErr("scale: 需一个正浮点参数,例: --es cmd \"scale 1.05\"")
             return
         }
-        scaleRequested = f
-        // 同 floor:模型根变换缩放无公共缝(XrAvatarMount 未暴露),记录待应用。
-        logErr("scale: 待应用 x$f 已记录;当前 corelib 无模型缩放公共缝" +
-            "(契约缺口,未生效——见 ImplReport.contractDelta)")
+        val m = mount()
+        if (m == null) {
+            scaleRequested = f
+            logErr("scale: 渲染挂载未就绪,待应用 x$f 已记录(挂载后重发即重试)")
+            printState()
+            return
+        }
+        val current = scaleApplied
+        val incremental = f / current
+        if (m.applyAvatarScale(incremental)) {
+            scaleRequested = null
+            scaleApplied = f
+            logOk("scale: x$f 已生效(相对当前 x$current 发增量 x$incremental;走动步态标定不复算,视觉步速随缩放)")
+        } else {
+            scaleRequested = f
+            logErr("scale: corelib 拒绝(走动中/模型未加载),待应用 x$f 已记录;原因见 logcat")
+        }
         printState()
     }
 
@@ -232,7 +407,8 @@ class XrCommands(
     fun buildStateLines(): List<String> = buildList {
         val m = mount()
         val mp = mapping()
-        add("XR宿主 s1 | ${XRFeatureFlags.describe()}")
+        val book = brain()?.anchorBook
+        add("XR宿主 s1 | ${XRFeatureFlags.describe()} freeDialog=${XrBrainHost.XR_FREE_DIALOG}")
         add("brain: " + (brain()?.describeState()?.replace("\n", " ") ?: "未装配"))
         add("avatar: placement=" + (mp?.let {
             "(%.2f,%.2f)m yaw=%.0f°".format(
@@ -242,11 +418,23 @@ class XrCommands(
             " walking=" + (m?.isWalking() ?: "N/A") +
             " floorYStage=" + (m?.virtualFloorYStage()?.let { "%.2fm".format(it) } ?: "未开") +
             " virtualFloorArmed=$virtualFloorArmed")
-        add("pending(契约缺口,未生效): floor=${floorOffsetCmRequested ?: "-"}cm " +
-            "scale=${scaleRequested ?: "-"} anim=${activeAnimAsset ?: "-"}")
+        add("floor/scale 生效: floor=" + (floorOffsetCmApplied?.let { "${it}cm" } ?: "-") +
+            " scale=x$scaleApplied | pending(未生效): " +
+            "floor=" + (floorOffsetCmRequested?.let { "${it}cm" } ?: "-") +
+            " scale=" + (scaleRequested?.let { "x$it" } ?: "-") +
+            " anim=${activeAnimAsset ?: "-"}")
+        add("anchors: " + (book?.let { b ->
+            if (b.size == 0) {
+                "无(anchor save <名> 存虚拟人当前位置)"
+            } else {
+                "${b.size} 个 → " + b.entries.take(STATE_ANCHOR_PREVIEW).map {
+                    "${it.name}(%.1f,%.1f)".format(it.xStageMeters, it.zStageMeters)
+                }.joinToString(" ") + (if (b.size > STATE_ANCHOR_PREVIEW) " +${b.size - STATE_ANCHOR_PREVIEW}" else "")
+            }
+        } ?: "命令层未就绪"))
         add("xrCmd: executed=$commandsExecuted | ${describeInteraction()}")
         add("controls: PTT=右手 A/B(左手 X/Y 同效)按住,响一声=开录、两声=已收录、低音=没录上 | 指地走=右手握把+扳机 | 重新放置=左手握把+扳机 | " +
-            "命令=place/opaque/state/send_chat/speak/walk_to/come/floor/scale/play_anim/help")
+            "命令=place/opaque/state/send_chat/speak/walk_to/come/floor/scale/anchor/play_anim/help")
     }
 
     /** 交互层计数(state 行用;MainActivity 装配后注入)。 */
@@ -255,7 +443,8 @@ class XrCommands(
     private fun printHelp() {
         log(
             "XR_CMD 命令表: state | send_chat <text> | speak <text> | walk_to <x> <z> | " +
-                "come | place | floor <±cm> | scale <f> | play_anim <id> | opaque | help " +
+                "come | place | floor <±cm> | scale <f> | anchor save/list/goto/remove <名> | " +
+                "play_anim <id> | opaque | help " +
                 "(多词参数: adb shell am broadcast -a com.neethu.aiavatar_xr.XR_CMD " +
                 "--es cmd \"speak '你好 世界'\")"
         )
@@ -289,5 +478,8 @@ class XrCommands(
     companion object {
         private const val TAG = "AvatarXR"
         private val WHITESPACE = Regex("\\s+")
+
+        /** state 锚点行预览条数(超出打 +N)。 */
+        private const val STATE_ANCHOR_PREVIEW = 6
     }
 }

@@ -2,6 +2,8 @@ package com.neethu.aiavatar_xr
 
 import android.os.Handler
 import android.os.Looper
+import com.neethu.avatarxr.XrHandGesture
+import com.neethu.avatarxr.XrHandGestureListener
 import com.neethu.avatarxr.XrInputListener
 
 /**
@@ -13,6 +15,7 @@ import com.neethu.avatarxr.XrInputListener
  * | 右手 握把按住+扳机按下沿 | 射线指地 → walkToStage(x,z,true) | 任务 3;右手=指地走 |
  * | 左手 握把按住+扳机按下沿 | 重新放置 reanchorToHead() | 任务 3;契约 B 无摇杆按下事件,按 ask「或自定组合」落成对称组合,已写进 state 说明 |
  * | 摇杆/位姿 | 记录(位姿供射线,摇杆暂未消费) | 位姿=STAGE 米制 |
+ * | 手势:抬手+掌心摆动(P2 挥手) | 挥手回应:打招呼动画挂 play_anim 链路 | 见 [onWaveGreet];识别(抬手+掌心摆动+防抖)在 avatar-xr 的 XrHandWaveDetector 状态机,本类只消费事件 |
  *
  * 线程纪律(铁律 5):本监听全部回调在 **XR 线程**,这里只做边沿检测与射线
  * 数学(STAGE 米制,零锁),动作一律 `main.post` 投递主线程执行(查地面/
@@ -30,7 +33,14 @@ class XrInteraction(
     private val onPointGround: (xStage: Float, zStage: Float) -> Unit,
     /** 主线程回调:非失败性提示(地面未开/暂不可走等,进 state lastNotice)。 */
     private val onNotice: (String) -> Unit,
-) : XrInputListener {
+    /**
+     * 挥手回应主线程触发点(P2「挥手回应」):既有 play_anim 链路的落点——
+     * `mount.setIdleAnimationFromAssets(WAVE_ANIM_ASSET)`(与 XR_CMD play_anim
+     * 同一条挂 idle 链)。null=触发点未接线(装配侧未传),手势只识别+打点+
+     * 计数并如实记「未接线」,不假装成功。有默认值,装配侧可增量接线。
+     */
+    private val onWaveGreet: (() -> Unit)? = null,
+) : XrInputListener, XrHandGestureListener {
 
     private val main = Handler(Looper.getMainLooper())
 
@@ -58,12 +68,9 @@ class XrInteraction(
     // ── 契约 B:XrInputListener(XR 线程回调)─────────────────────────────────
 
     override fun onPrimaryButton(hand: Int, pressed: Boolean) {
-        // PTT 用右手(hand=1);左手主键未分配动作,打点留观
-        if (hand == HAND_RIGHT) {
-            main.post { if (pressed) onPttPress() else onPttRelease() }
-        } else {
-            log("INPUT: 左手主键 ${if (pressed) "按下" else "松开"}(未分配动作)")
-        }
+        // PTT 双手同效(与 state 帮助文案一致:右手 A/B、左手 X/Y;此前左手
+        // 打点「未分配动作」,2026-11-13 佩戴实测按 X 无反应后对齐)
+        main.post { if (pressed) onPttPress() else onPttRelease() }
     }
 
     override fun onTrigger(hand: Int, pressed: Boolean) {
@@ -93,6 +100,29 @@ class XrInteraction(
         p[3] = qx; p[4] = qy; p[5] = qz; p[6] = qw
         hasPose[hand] = true
         poseUpdates++
+    }
+
+    // ── 手势事件(P2「挥手回应」,XR 线程回调)───────────────────────────────
+    // 识别(抬手+掌心摆动+防抖:时长/摆幅/反转迟滞/冷却)在 avatar-xr 的
+    // XrHandWaveDetector 纯 JVM 状态机;本类只消费已识别事件。
+
+    var waveRequests: Int = 0
+        private set
+    var waveDroppedNoHook: Int = 0
+        private set
+
+    override fun onHandGesture(hand: Int, gesture: XrHandGesture) {
+        if (gesture != XrHandGesture.WAVE) return
+        waveRequests++
+        val hook = onWaveGreet
+        if (hook == null) {
+            waveDroppedNoHook++
+            log("GESTURE: hand=$hand 挥手已识别,但动画触发点未接线(onWaveGreet=null),"
+                + "忽略(不假装成功;接线方式见 WAVE_ANIM_ASSET 注释)")
+            return
+        }
+        log("GESTURE: hand=$hand 挥手 → 挥手回应($WAVE_ANIM_ASSET 经 play_anim 链路)")
+        main.post { hook() }
     }
 
     // ── 组合键边沿(XR 线程)───────────────────────────────────────────────────
@@ -154,7 +184,7 @@ class XrInteraction(
     /** state 快照用摘要。 */
     fun describeState(): String =
         "poseUpdates=$poseUpdates pointReq=$pointRequests(pointMissNoFloor=$pointMissesNoFloor) " +
-            "reanchorReq=$reanchorRequests"
+            "reanchorReq=$reanchorRequests waveReq=$waveRequests(waveNoHook=$waveDroppedNoHook)"
 
     companion object {
         private const val HAND_COUNT = 2
@@ -162,5 +192,13 @@ class XrInteraction(
         private const val HAND_LEFT = 0
         private const val HAND_RIGHT = 1
         private const val HIT_FMT = "%.2f"
+
+        /**
+         * 挥手回应动画(app/src/main/assets/animations 正本里的打招呼类 VRMA,
+         * 经既有 play_anim 链路挂载)。已随 xrapp/build.gradle.kts copyXrAvatar
+         * 打进 APK(include 一行);未打包(如裁剪 assets)时 onWaveGreet 内
+         * play_anim 会如实报「assets 里没有」。
+         */
+        const val WAVE_ANIM_ASSET = "animations/Greeting While Standing.vrma"
     }
 }

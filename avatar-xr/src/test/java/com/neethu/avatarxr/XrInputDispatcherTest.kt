@@ -178,8 +178,8 @@ class XrInputDispatcherTest {
         val l = RecordingListener(throwOn = "primary")
         d.listener = l
         d.dispatchButton(XrInputDispatcher.ACTION_PRIMARY, XrInputDispatcher.HAND_RIGHT, active = true, state = true)
-        assertEquals(1, errors.size)          // 异常被吞且上报
-        assertTrue(errors[0].contains("IllegalStateException"))
+        // 2026-11-13 起 dispatchButton 附加 isActive 首观察诊断打点,这里只断言异常上报本身
+        assertEquals(1, errors.count { it.contains("IllegalStateException") })   // 异常被吞且上报
         d.dispatchButton(XrInputDispatcher.ACTION_TRIGGER, XrInputDispatcher.HAND_RIGHT, active = true, state = true)
         assertEquals(listOf("trigger(${XrInputDispatcher.HAND_RIGHT},true)"), l.events)  // 分发链路存活
     }

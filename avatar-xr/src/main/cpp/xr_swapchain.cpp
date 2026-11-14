@@ -1,7 +1,12 @@
 // xr_swapchain.cpp —— 格式枚举与选择、每眼一条 swapchain、图像/FBO 枚举
 // 对应 docs/xr-openxr-feasibility.md §4.3 "xr_swapchain.cpp:每眼一条、格式选择、
 // 图像枚举"。S0.1 直接渲进 swapchain 图像,色彩路线 A(§3.3):优先 SRGB8_ALPHA8。
+// P2 批次二:颜色 swapchain 创建链入 foveation 支持位(XR_FB_foveation 家族,见
+// xr_foveation.h);创建后依次挂注视点 setup(xr_foveation.cpp)与深度 swapchain
+// 构建(xr_depth.cpp),teardown 对称挂 xrDestroyEyeSwapchains 开头。
 #include "xr_common.h"
+#include "xr_foveation.h"
+#include "xr_depth.h"
 
 namespace {
 const char* glFormatName(int64_t f) {
@@ -104,7 +109,28 @@ void xrCreateEyeSwapchains(JNIEnv* env) {
         sci.sampleCount = v.recommendedSwapchainSampleCount;
         sci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
                          XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
-        CHECK_XR(env, xrCreateSwapchain(app().session, &sci, &es.handle));
+        // P2 固定注视点:swapchain 声明 foveation 支持位(SCALED_BIN,Pico FFR 为
+        // bin 缩放实现),不带此位 swapchain 不支持 foveation,xrUpdateSwapchainFB
+        // 应用 profile 会被拒。runtime 拒绝时回退不带链重建:颜色主链路绝不被
+        // P2 增强项拖垮。
+        bool fovChained = xrFoveationWantsSwapchainFlags();
+        if (fovChained) {
+            XrSwapchainCreateInfoFoveationFB fci{XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB};
+            fci.flags = XR_SWAPCHAIN_CREATE_FOVEATION_SCALED_BIN_BIT_FB;
+            sci.next = &fci;
+        }
+        XrResult rsc = xrCreateSwapchain(app().session, &sci, &es.handle);
+        if (XR_FAILED(rsc) && fovChained) {
+            LOGW("[XR-FOV] eye[%u] swapchain 带 foveation 支持位创建失败(%s),回退不带链重建",
+                 eye, xrResultName(rsc));
+            xrFoveationSetSwapchainFlagsRejected();
+            sci.next = nullptr;
+            rsc = xrCreateSwapchain(app().session, &sci, &es.handle);
+        }
+        if (XR_FAILED(rsc)) {
+            xrThrow(env, __FILE__, __LINE__, rsc, "xrCreateSwapchain(eye 颜色)");
+            return;
+        }
         es.width = sci.width;
         es.height = sci.height;
 
@@ -139,9 +165,19 @@ void xrCreateEyeSwapchains(JNIEnv* env) {
         }
     }
     LOGI("swapchain:两眼全部就绪");
+    // P2 批次二:颜色 swapchain 就绪后挂注视点 setup 与深度 swapchain 构建。
+    // 两者任何失败只 loudly 降级停用(内部已兜),不拖垮颜色主链路。
+    xrFoveationSetup(env);
+    env->ExceptionClear();
+    xrDepthCreateSwapchains(env);
+    env->ExceptionClear();
 }
 
 void xrDestroyEyeSwapchains(JNIEnv* env) {
+    // P2 批次二 teardown 先行:深度 swapchain / 注视点 profile 都是会话作用域,
+    // 必须先于颜色 swapchain 与 xrDestroySession 销毁
+    xrDepthDestroySwapchains();
+    xrFoveationTeardown();
     for (auto& es : app().eyes) {
         if (es.handle == XR_NULL_HANDLE) continue;
         if (!es.fbos.empty()) {

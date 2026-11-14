@@ -601,6 +601,15 @@ class AvatarSession(
                 )
                 scope.launch(Dispatchers.Main.immediate) {
                     emit(AvatarEvent.SentenceEnded(item.sequence, item.text))
+                    // phase 自愈哨兵(2026-11-14):TurnCompleted 与末句起播竞态时,
+                    // 回合流的 IDLE 先行、末句播完无人收尾 → 卡死 SPEAKING(PTT
+                    // 被半双工门拒绝)。整段真播完(无任何在途句)却仍标 SPEAKING
+                    // = 竞态受害者,拉回 IDLE;流式句间隙合成在途计数>0 不误判。
+                    if (_phase.value == ConversationPhase.SPEAKING &&
+                        !pipeline.hasPendingPlayback()
+                    ) {
+                        _phase.value = ConversationPhase.IDLE
+                    }
                 }
             }
 

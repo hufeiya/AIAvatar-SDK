@@ -12,6 +12,9 @@ add_library(avatarxr SHARED
         xr_passthrough.cpp
         xr_input.cpp
         xr_frame.cpp
+        xr_foveation.cpp
+        xr_depth.cpp
+        xr_subtitle.cpp
         jni_bridge.cpp)
 
 target_link_libraries(avatarxr PRIVATE

@@ -122,6 +122,14 @@ class MainActivity : Activity() {
             },
             onPointGround = { x, z -> walkViaContract(x, z) },
             onNotice = { msg -> brain.notice(msg) },
+            // P2 挥手回应:既有 play_anim 链路的落点(识别在 avatar-xr 的
+            // XrHandWaveDetector;动画文件经 copyXrAvatar 打进 xrapp assets)
+            onWaveGreet = {
+                val ok = mount?.setIdleAnimationFromAssets(XrInteraction.WAVE_ANIM_ASSET) ?: false
+                if (!ok) {
+                    Log.w(TAG, "WAVE: 挥手回应动画挂载失败(缺 ${XrInteraction.WAVE_ANIM_ASSET}?)")
+                }
+            },
         )
         interaction = inter
 
@@ -255,6 +263,9 @@ class MainActivity : Activity() {
             hostScene = avatarMount.scene,        // 双眼渲 SoulLink 场景
             hostRenderer = avatarMount.renderer,  // §3.2:modelViewer.renderer 照常渲
             swapchainColorFormat = info.colorFormat,  // 导入格式跟随协商结果(§3.3)
+            // C7 落位:接影总闸由红线开关门控(XR_SHADOW_CATCHER=false = 双眼阴影
+            // 关 + 接影面片不建,「默认开」端到端生效;--ei shadow 仍可后置覆盖)
+            shadowCatcherEnabled = XRFeatureFlags.XR_SHADOW_CATCHER,
         )
         stereoRenderer = renderer
         renderer.initialize(info.leftEye.width, info.leftEye.height)
@@ -263,8 +274,9 @@ class MainActivity : Activity() {
 
         // C5:双眼 View 挂进 SoulLinkRenderer(观感设置对两眼同步应用)
         avatarMount.attachEyeViews(renderer.eyeViews)
-        // Pico 双眼阴影会增加渲染负载；默认关闭，可用 --ei shadow 1 对照。
-        if (intent.getIntExtra("shadow", 0) == 0) {
+        // Pico 双眼阴影会增加渲染负载:默认跟随 XR_SHADOW_CATCHER 红线开关(真开
+        // =接影面片可见),--ei shadow 0/1 仍可显式对照覆盖。
+        if (intent.getIntExtra("shadow", if (XRFeatureFlags.XR_SHADOW_CATCHER) 1 else 0) == 0) {
             renderer.eyeViews.forEach { it.setShadowingEnabled(false) }
             Log.i(TAG, "KNOBS: eye shadows disabled")
         }

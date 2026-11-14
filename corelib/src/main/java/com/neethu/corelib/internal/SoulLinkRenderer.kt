@@ -1,6 +1,7 @@
 package com.neethu.corelib.internal
 
 import android.content.Context
+import android.content.res.AssetManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Handler
@@ -69,6 +70,8 @@ import com.neethu.corelib.ToneMappingMode
 import com.neethu.corelib.WalkStartResult
 import com.neethu.corelib.WalkSnapshot
 import com.neethu.corelib.accessory.AccessoryManager
+import com.neethu.corelib.xr.XrShadowCatcherGround
+import com.neethu.corelib.xr.XrShadowFollow
 import com.neethu.corelib.xr.XrWorldMapping
 import com.neethu.corelib.accessory.AccessoryHost
 import com.neethu.corelib.accessory.AccessorySpec
@@ -109,7 +112,29 @@ internal class SoulLinkRenderer(
      * 驱动，见 XrAvatarMount）。手机端默认 false，路径逐位不变。
      */
     private val xrMode: Boolean = false,
+    /**
+     * C3 RenderSurface 注入（docs/xr-openxr-feasibility.md §4.2 C3、§2.3
+     * 「surfaceView 24 处引用」行）：渲染面抽象——触摸、尺寸/宽高比、销毁守卫
+     * 全走此接口。null（默认）= [SurfaceViewRenderSurface]，逐位转发
+     * [surfaceView] 读取面，手机路径行为零变化；XR 装配传 XrEyeRenderSurface
+     * （眼 RT 尺寸、无触摸、不绑 View 生命周期，见 internal/RenderSurface.kt）。
+     */
+    renderSurfaceOverride: RenderSurface? = null,
 ) : DefaultLifecycleObserver {
+
+    // ── XR 接缝 C3:RenderSurface + 资产读取收口 ─────────────────────────
+    // 10 处「只取 context.assets」的资产读取全部改走构造参数 context
+    // （方案 C3 行原话「10 处 assets 改用构造参数里的 context」）。逐位等价
+    // 论证：三处装配（AvatarSurfaceView:59 / AvatarView:49 / XrAvatarMount:81）
+    // 传给本类的 context 与 SurfaceView 构造 context 是同一实例
+    // （View.getContext() 原样返回构造传入 context），Context.getAssets()
+    // 每次返回同一缓存的 AssetManager——构造期持引用与原先逐次
+    // surfaceView.context.assets 取到同一对象，字节流逐位一致。
+    private val surfaceAssets: AssetManager = context.assets
+
+    /** C3 渲染面：override（XR 眼 RT）优先，缺省逐位委托 surfaceView（手机）。 */
+    private val renderSurface: RenderSurface =
+        renderSurfaceOverride ?: SurfaceViewRenderSurface(surfaceView)
 
     // Owned camera manipulator. Constructing it ourselves (instead of letting
     // ModelViewer build its default) exposes programmatic camera control —
@@ -286,7 +311,7 @@ internal class SoulLinkRenderer(
         override fun accReadSourceBytes(source: String): ByteArray {
             val file = java.io.File(source)
             if (file.isFile) return file.inputStream().use { it.readBytes() }
-            return surfaceView.context.assets.open(source).use { it.readBytes() }
+            return surfaceAssets.open(source).use { it.readBytes() }
         }
     }
 
@@ -318,7 +343,7 @@ internal class SoulLinkRenderer(
             resolveBonePosition(boneName, out)
 
         override fun vfxReadAssetBytes(path: String): ByteArray? = runCatching {
-            surfaceView.context.assets.open(path).use { it.readBytes() }
+            surfaceAssets.open(path).use { it.readBytes() }
         }.getOrNull()
 
         override fun vfxPushMToonStageLight(
@@ -739,6 +764,15 @@ internal class SoulLinkRenderer(
 
         private const val SPOT_FALLOFF_METERS = 15f
 
+        /**
+         * C7 接影地面半边长（米）：覆盖虚拟人最大姿态投影（臂展 ~0.5 m 半径）
+         * × 1.2 余量；PCF 阴影只在此面片内可见，走动后跟随补位。
+         */
+        private const val SHADOW_GROUND_RADIUS_M = 0.6f
+
+        /** C7 接影最大不透明度：全阴影处透视世界变暗到 1−此值（晴天满影观感）。 */
+        private const val SHADOW_MAX_OPACITY = 0.85f
+
         /** 头发风外力：风速→加速度增益与安全限幅（模型单位/秒²；Verlet 稳定优先）。 */
         private const val SPRINGBONE_WIND_GAIN = 1.1f
         private const val SPRINGBONE_WIND_MAX = 1.3f
@@ -994,6 +1028,12 @@ internal class SoulLinkRenderer(
         // beginFrame 之前，本帧新就绪的 renderable 当帧入景）
         if (xrMode) pumpAvatarLoadXr()
 
+        // XR C7 完整版（§3.6）：接影地面跟随 + 三盏 SPOT 灯 rig 刚性平移。
+        // 放在 tick 最尾（本帧 root 平移/转身已写入并 commit，跟随读到位姿真值；
+        // 位于渲染层 beginFrame 之前，当帧生效）。手机端 xrMode=false 不可达，
+        // 行为逐位不变。
+        if (xrMode) xrShadowFollowTick()
+
     }
 
     private fun updateFps(frameTimeNanos: Long) {
@@ -1014,7 +1054,9 @@ internal class SoulLinkRenderer(
         setupSkybox()
         applyRenderSettings(config.renderSettings)
         if (config.enableTouch) {
-            surfaceView.setOnTouchListener { _, event ->
+            // C3:触摸注册走 RenderSurface 接口(手机=SurfaceView 原样转发,
+            // 监听器语义/分发不变;XR=XrEyeRenderSurface no-op,不提供触摸)。
+            renderSurface.setTouchListener(android.view.View.OnTouchListener { _, event ->
                 if (isDragMode) {
                     when (event.actionMasked) {
                         android.view.MotionEvent.ACTION_DOWN -> {
@@ -1062,7 +1104,7 @@ internal class SoulLinkRenderer(
                     modelViewer.onTouchEvent(event)
                     true
                 }
-            }
+            })
         }
     }
 
@@ -1164,6 +1206,11 @@ internal class SoulLinkRenderer(
         // The MToon math ignores scene lights; it takes the key light as a
         // material parameter instead (direction TOWARD the light).
         applyMToonKeyLight()
+
+        // XR C7 灯随：本方法会按 authored 平移重建 key（shadow 档位变化）或新建
+        // fill/rim（rig 档位切换），刚跟随过的平移偏移会被写回原点——在此回放
+        // 当前偏移。xrLightRigOffset 恒 null（手机端/未锚定）= no-op，行为不变。
+        xrReapplyLightRigOffset()
     }
 
     /** Push the studio key light into the MToon materials (no-op when inactive). */
@@ -1280,6 +1327,160 @@ internal class SoulLinkRenderer(
     internal var xrTargetViews: List<View>? = null
 
     private fun targetViews(): List<View> = xrTargetViews ?: listOf(modelViewer.view)
+
+    // ── XR 接缝 C7 完整版:接影地面 + 三盏 SPOT 灯 rig 跟随（§3.6）─────────
+    // 手机端（xrMode=false）以下字段恒空、方法不可达（唯一驱动点 tick 尾的
+    // xrShadowFollowTick 带 xrMode 门），行为逐位不变。纯数学半边在
+    // XrShadowFollow（JVM 单测），Filament 半边在 XrShadowCatcherGround。
+    //
+    // 灯随口径（§3.6「保持原相对偏移、跟着虚拟人平移」）：三盏灯 rig 围绕
+    // MODEL_CENTER 排布（手机端 = bbox 中心），XR 端刚性平移使其参考点始终
+    // 对准虚拟人 bbox 中心——各灯 position/target 相对偏移逐位不变（纯平移
+    // 不改方向，MToon key light 方向天然一致），照度不缩放（candela/d² 按
+    // 世界单位，保持手机端同款）。顺带修复批次一遗留错位：XR 模型锚在世界
+    // 原点而 rig 仍瞄准 z=−4（MODEL_CENTER），跟随首次锚定即把 rig 拉回
+    // 虚拟人身边。
+
+    /** 接影地面（C7；创建失败/被关 = null——双眼照常渲，只是没有接触阴影）。 */
+    private var xrShadowGround: XrShadowCatcherGround? = null
+
+    /**
+     * 接影地面开关（默认开 = 「XR_SHADOW_CATCHER 把默认改为开」的 corelib 落
+     * 位；xrapp 侧把 XRFeatureFlags.XR_SHADOW_CATCHER 接进来的正式缝归装配层
+     * wave，见方案 §4.2 C7）。false = 不创建/不跟随（已创建的实例由
+     * teardownRenderingState 统一销毁）。
+     */
+    internal var xrShadowCatcherEnabled: Boolean = true
+
+    /** 灯 rig 当前平移偏移（世界单位；null = 尚未锚定到虚拟人，全部 no-op）。 */
+    private var xrLightRigOffset: FloatArray? = null
+
+    /** 米↔世界单位映射（setVirtualFloor 时存；地面高/面片半径换算用）。 */
+    private var xrShadowMapping: XrWorldMapping? = null
+
+    // 复用缓冲（tick 尾路径零分配；主线程串行）
+    private val xrRootMatrix = FloatArray(16)
+    private val xrCenterScratch = FloatArray(3)
+    private val xrOffsetScratch = FloatArray(3)
+    private val xrLightTranslationScratch = FloatArray(3)
+    private val xrLightMatrixScratch = FloatArray(16)
+    private val xrSunDirectionScratch = FloatArray(3)
+
+    /**
+     * XR 帧尾（tick 最尾、本帧 root 写入已 commit）：读虚拟人 bbox 中心
+     * （root 矩阵作用于资产 bbox 中心，含 VRM0 Y-180 翻转与 turnTo 转身），
+     * 接影地面跟随 + 灯 rig 刚性平移。tickStride 门之上（随 tick 节拍，
+     * XR 现值 36Hz——位移是慢变量，足够）。灯随不受 [xrShadowCatcherEnabled]
+     * 门控（两盏独立开关：双眼阴影/接影归 XrStereoRenderer.shadowCatcherEnabled
+     * + 本开关，灯随是 §3.6 独立交付项，XR 模式恒开）。
+     */
+    private fun xrShadowFollowTick() {
+        val asset = modelViewer.asset ?: return
+        val engine = modelViewer.engine
+        val rootInstance = engine.transformManager.getInstance(asset.root)
+        if (rootInstance == 0) return
+        engine.transformManager.getTransform(rootInstance, xrRootMatrix)
+        val bbox = asset.boundingBox
+        XrShadowFollow.transformPoint(
+            xrRootMatrix, bbox.center[0], bbox.center[1], bbox.center[2], xrCenterScratch)
+        val centerX = xrCenterScratch[0]
+        val centerY = xrCenterScratch[1]
+        val centerZ = xrCenterScratch[2]
+        val mapping = xrShadowMapping
+        val metersPerUnit = mapping?.metersPerWorldUnit ?: 1f
+        // 地面高（世界单位）= **当前虚拟地面**（setVirtualFloor/applyFloorOffsetCm
+        // 维护的 virtualFloorStageY;未开 = STAGE y=0）的映射位——与模型根/
+        // 碰撞地面同一基准（SoulLinkRenderer.kt setVirtualFloor 的
+        // metersToWorldUnits(floorStageYMeters) + worldFloorY 同式），`floor ±cm`
+        // 抬/降地面后面片跟着走,不再钉在 STAGE 0。面片再下沉 ~5mm 杀 z-fighting
+        val floorWorldY =
+            (mapping?.metersToWorldUnits(virtualFloorStageY ?: 0f) ?: 0f) +
+                (mapping?.worldFloorY ?: 0f)
+        val planeY = floorWorldY - XrShadowFollow.PLANE_DROP_METERS * metersPerUnit
+
+        // 接影地面首 tick 创建（§3.6 接触阴影）：半边长 0.6 m（虚拟人臂展余量），
+        // 影灯方向 = key 灯行进方向（接触阴影与 MToon 主光一致），PCF 1024 在
+        // XrShadowCatcherGround 内落实
+        if (xrShadowCatcherEnabled && xrShadowGround == null) {
+            XrShadowFollow.sunDirection(
+                KEY_POSITION[0], KEY_POSITION[1], KEY_POSITION[2],
+                KEY_TARGET[0], KEY_TARGET[1], KEY_TARGET[2], xrSunDirectionScratch)
+            xrShadowGround = XrShadowCatcherGround.create(
+                engine,
+                modelViewer.scene,
+                halfExtentWorldUnits = SHADOW_GROUND_RADIUS_M / metersPerUnit,
+                maxOpacity = SHADOW_MAX_OPACITY,
+                sunDirectionXYZ = xrSunDirectionScratch,
+            )
+        }
+        if (xrShadowCatcherEnabled) {
+            xrShadowGround?.updateAt(centerX, planeY, centerZ)
+        }
+
+        // 灯 rig 刚性平移：offset = 虚拟人中心 − 手机端 rig 参考点（MODEL_CENTER，
+        // = bbox 中心）。与上次应用值差超死区才写 TransformManager（3 盏灯）。
+        XrShadowFollow.rigOffset(centerX, centerY, centerZ, MODEL_CENTER, xrOffsetScratch)
+        val previous = xrLightRigOffset
+        val moved = previous == null || XrShadowFollow.movedBeyondEpsilon(
+            previous[0], previous[1], previous[2],
+            xrOffsetScratch[0], xrOffsetScratch[1], xrOffsetScratch[2],
+            XrShadowFollow.MOVE_EPSILON_WORLD_UNITS)
+        if (moved) {
+            xrApplyLightRigOffset(xrOffsetScratch)
+            if (previous == null) {
+                xrLightRigOffset = floatArrayOf(
+                    xrOffsetScratch[0], xrOffsetScratch[1], xrOffsetScratch[2])
+            } else {
+                previous[0] = xrOffsetScratch[0]
+                previous[1] = xrOffsetScratch[1]
+                previous[2] = xrOffsetScratch[2]
+            }
+        }
+
+        // 本尾段写过的变换（面片 + 三盏灯）立即 commit：tick 主体的 commit 在
+        // 本段之前已跑，不补一刀则这些写入要拖到下个 stride 帧才生效（面片
+        // 跟随滞后一个 stride ≈ 28ms，快速走动时影子脱脚）。commit 幂等，
+        // 蒙皮早在 updateBoneMatrices 读过，不受影响。
+        engine.transformManager.commitLocalTransformTransaction()
+    }
+
+    /**
+     * applyLighting 尾钩：灯 rig 重建（key 的 shadow 档位变化重建 key、rig 档位
+     * 切换重建 fill/rim）会把灯平移写回 authored 原点——回放当前跟随偏移。
+     * 偏移未锚定（null，含手机端恒态）= no-op。
+     */
+    private fun xrReapplyLightRigOffset() {
+        val offset = xrLightRigOffset ?: return
+        xrApplyLightRigOffset(offset)
+    }
+
+    /**
+     * 把 [offset] 应用到三盏灯实体的平移列（= authored + offset）。灯实体的
+     * 变换由 [createLightEntity] 写为单位旋转 + authored 平移，且无人改旋转——
+     * 这里直接重写完整矩阵（免读回），耦合点即本类内这两处。
+     */
+    private fun xrApplyLightRigOffset(offset: FloatArray) {
+        xrApplyLightRigOffsetTo(keyLightEntity, KEY_POSITION, offset)
+        xrApplyLightRigOffsetTo(fillLightEntity, FILL_POSITION, offset)
+        xrApplyLightRigOffsetTo(rimLightEntity, RIM_POSITION, offset)
+    }
+
+    private fun xrApplyLightRigOffsetTo(entity: Int, authored: FloatArray, offset: FloatArray) {
+        if (entity == 0) return
+        val tm = modelViewer.engine.transformManager
+        val instance = tm.getInstance(entity)
+        if (instance == 0) return
+        for (k in 0..15) xrLightMatrixScratch[k] = 0f
+        xrLightMatrixScratch[0] = 1f
+        xrLightMatrixScratch[5] = 1f
+        xrLightMatrixScratch[10] = 1f
+        xrLightMatrixScratch[15] = 1f
+        XrShadowFollow.lightTranslation(authored, offset, xrLightTranslationScratch)
+        xrLightMatrixScratch[12] = xrLightTranslationScratch[0]
+        xrLightMatrixScratch[13] = xrLightTranslationScratch[1]
+        xrLightMatrixScratch[14] = xrLightTranslationScratch[2]
+        tm.setTransform(instance, xrLightMatrixScratch)
+    }
 
     private fun applyViewSettings() {
         val settings = renderSettings
@@ -1490,6 +1691,8 @@ internal class SoulLinkRenderer(
         sceneCollision.attach(colliders, floorWorldY)
         virtualFloorEnabled = true
         virtualFloorStageY = floorStageYMeters
+        // C7 接影/灯随缓存（换算地面高与面片半径;同一条装配序先于首帧）
+        xrShadowMapping = mapping
         android.util.Log.i(
             "SoulLinkRenderer",
             "virtual floor ON: floorY=%.3fm(=%.3fu) bounds=%s colliders=%s".format(
@@ -1633,7 +1836,7 @@ internal class SoulLinkRenderer(
     fun loadSkybox(assetsPath: String, yawDeg: Float = 0f): Boolean {
         val manager = skyboxManager ?: return false
         val bitmap = runCatching {
-            surfaceView.context.assets.open(assetsPath).use { input ->
+            surfaceAssets.open(assetsPath).use { input ->
                 decodePanoramaBitmap(input.readBytes())
             }
         }.getOrNull() ?: return false
@@ -1699,7 +1902,7 @@ internal class SoulLinkRenderer(
      * @throws Exception if the model cannot be loaded.
      */
     fun loadModel(assetsPath: String, autoRenderMode: Boolean = false) {
-        val assets = surfaceView.context.assets
+        val assets = surfaceAssets
         assets.open(assetsPath).use { input ->
             loadModelBytes(input.readBytes(), autoRenderMode)
         }
@@ -2092,7 +2295,7 @@ internal class SoulLinkRenderer(
 
     fun loadEnvironment(iblPath: String) {
         try {
-            val assets = surfaceView.context.assets
+            val assets = surfaceAssets
             assets.open(iblPath).use { input ->
                 val bytes = input.readBytes()
                 val buffer = ByteBuffer.wrap(bytes)
@@ -2249,7 +2452,7 @@ internal class SoulLinkRenderer(
      */
     fun loadVrmaAnimation(assetsPath: String): Boolean {
         return try {
-            val assets = surfaceView.context.assets
+            val assets = surfaceAssets
             assets.open(assetsPath).use { input ->
                 val bytes = input.readBytes()
                 parseVrmaBytes(bytes, assetsPath)
@@ -2307,7 +2510,7 @@ internal class SoulLinkRenderer(
     fun setVrmaIdleAnimation(assetsPath: String): Boolean {
         if (idleSource == assetsPath) return true
         return try {
-            val assets = surfaceView.context.assets
+            val assets = surfaceAssets
             assets.open(assetsPath).use { input ->
                 parseVrmaIdleBytes(input.readBytes(), assetsPath)
             }
@@ -2460,7 +2663,7 @@ internal class SoulLinkRenderer(
         }
 
         try {
-            val assets = surfaceView.context.assets
+            val assets = surfaceAssets
             assets.open(assetsPath).use { input ->
                 val bytes = input.readBytes()
                 val buffer = ByteBuffer.wrap(bytes)
@@ -2473,7 +2676,7 @@ internal class SoulLinkRenderer(
                     // 防遮挡候选：优先剖切 sidecar（<场景>.cutaway.json 声明组），
                     // 缺失回退节点名前缀发现（墙体/玻璃/天花板/背景）
                     val cutaway = runCatching {
-                        surfaceView.context.assets.open(
+                        surfaceAssets.open(
                             assetsPath.substringBeforeLast('.') + ".cutaway.json",
                         ).use { it.readBytes().toString(Charsets.UTF_8) }
                     }.getOrNull()
@@ -2627,13 +2830,14 @@ internal class SoulLinkRenderer(
      * 直接 SIGABRT（gltfio 1.68.3 ResourceLoader.cpp:488，真机实证）。
      * PreconditionPanic 是 native abort，Java 层捕获不了，只能保证不再进去：
      * - destroyed：本次 renderer 已清理过，重复调用直接跳过；
-     * - !isAttachedToWindow：view 已拆 ⇒ ModelViewer 内建 listener 必已把
-     *   引擎销毁（两路径谁先谁后都成立），同样不能碰任何引擎调用。
+     * - !renderSurface.isAlive（C3，手机端=SurfaceView.isAttachedToWindow）：
+     *   view 已拆 ⇒ ModelViewer 内建 listener 必已把引擎销毁（两路径谁先谁后
+     *   都成立），同样不能碰任何引擎调用。
      */
     private var destroyed = false
 
     override fun onDestroy(owner: LifecycleOwner) {
-        if (destroyed || !surfaceView.isAttachedToWindow) return
+        if (destroyed || !renderSurface.isAlive) return
         destroyed = true
         teardownRenderingState()
     }
@@ -2666,6 +2870,12 @@ internal class SoulLinkRenderer(
         // （坑 13 顺序；引擎随 ModelViewer detach listener shutdown 前必须跑完）
         vfxManager?.destroy()
         vfxManager = null
+        // C7 接影地面：摘实体 → 毁 VB/IB → 毁 MI → 毁材质（同款顺序；手机端
+        // 恒 null = no-op）。灯随偏移一并复位（下次会话重新锚定）。
+        xrShadowGround?.destroy()
+        xrShadowGround = null
+        xrLightRigOffset = null
+        xrShadowMapping = null
         // 天空盒（skybox/cubemap/位图/转换器；同样要求引擎在位）
         skyboxManager?.destroy()
         skyboxManager = null
@@ -3021,7 +3231,7 @@ internal class SoulLinkRenderer(
      * 提取器时必须显式给速度。烘焙位移低于阈值的素材按原地处理。
      */
     private fun parseWalkGait(assetPath: String, baseSpeed: Float, kind: WalkGaitKind): WalkGait? {
-        val bytes = surfaceView.context.assets.open(assetPath).use { it.readBytes() }
+        val bytes = surfaceAssets.open(assetPath).use { it.readBytes() }
         val animation = vrmaParser.parse(ByteBuffer.wrap(bytes))
         if (animation == null || animation.duration <= 0f) {
             android.util.Log.e("SoulLinkRenderer", "Walk gait parse failed: $assetPath")
@@ -4202,8 +4412,8 @@ internal class SoulLinkRenderer(
     fun zoomCamera(spreadPx: Float) {
         cancelShotTransition()
         cameraManipulator.scroll(
-            surfaceView.width / 2,
-            surfaceView.height / 2,
+            renderSurface.widthPx / 2,
+            renderSurface.heightPx / 2,
             -spreadPx * ZOOM_SPEED_PER_PIXEL
         )
     }
@@ -4221,8 +4431,8 @@ internal class SoulLinkRenderer(
     }
 
     private fun grabCamera(dxPx: Float, dyPx: Float, strafe: Boolean) {
-        val cx = surfaceView.width / 2
-        val cy = surfaceView.height / 2
+        val cx = renderSurface.widthPx / 2
+        val cy = renderSurface.heightPx / 2
         cameraManipulator.grabBegin(cx, cy, strafe)
         cameraManipulator.grabUpdate(cx + dxPx.roundToInt(), cy + dyPx.roundToInt())
         cameraManipulator.grabEnd()
@@ -4424,8 +4634,8 @@ internal class SoulLinkRenderer(
             onCameraShotInterrupted?.invoke()
             return
         }
-        val w = surfaceView.width
-        val h = surfaceView.height
+        val w = renderSurface.widthPx
+        val h = renderSurface.heightPx
         if (w <= 0 || h <= 0) return
         val dt = ((nowNanos - lastFrameTimeNanos) / 1_000_000_000.0f).coerceIn(0.001f, 0.05f)
         val step = 1f - exp(-dt * (if (follow) FOLLOW_APPROACH_RATE else SHOT_APPROACH_RATE))
@@ -4707,8 +4917,8 @@ internal class SoulLinkRenderer(
             currentCameraPitchRad = camPitch,
             followSpeedMps = followSpeedMps ?: locomotionEngine.snapshot().speed,
             spanMeters = dist3(head, hips).coerceIn(0.25f, 1.5f),
-            viewAspect = if (surfaceView.height > 0) {
-                surfaceView.width.toFloat() / surfaceView.height.toFloat()
+            viewAspect = if (renderSurface.heightPx > 0) {
+                renderSurface.widthPx.toFloat() / renderSurface.heightPx.toFloat()
             } else 16f / 9f,
             face = faceAnchor(),
         )
@@ -4983,8 +5193,8 @@ internal class SoulLinkRenderer(
             feet = feet,
             eye = eye,
             gaze = gaze,
-            aspect = if (surfaceView.height > 0) {
-                surfaceView.width.toFloat() / surfaceView.height.toFloat()
+            aspect = if (renderSurface.heightPx > 0) {
+                renderSurface.widthPx.toFloat() / renderSurface.heightPx.toFloat()
             } else 16f / 9f,
             tierDistanceMeters = tier,
             bodyMoving = bodyMoving,

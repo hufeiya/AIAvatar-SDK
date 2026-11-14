@@ -8,8 +8,12 @@ import com.neethu.orchestrator.facade.TtsEngine
 /**
  * XR 宿主的 AI 配置读取:与手机 demo **同一个 SharedPreferences 名与同一套
  * 键名**(`demo_settings`,push-api-keys 脚本写入,键正本
- * app/src/main/java/com/neethu/aiavatar_sdk/AiChat.kt),XR 侧只读不写
- * (头显无设置页)。
+ * app/src/main/java/com/neethu/aiavatar_sdk/AiChat.kt),AI 配置键 XR 侧只读
+ * 不写(头显无设置页)。
+ *
+ * 例外:XR 命名锚点是 XR 侧自有运行期数据([XrAnchorBook] 持久化,键
+ * `xr_anchor_book_v1`),本类提供读写口——不属于 push-api-keys 的 AI 配置键,
+ * 手机端不读这个键。
  *
  * 解析规则委托 SDK 目录正本 `com.neethu.orchestrator.facade`(ChatProvider 的
  * 端点/模型清单/默认值单一事实源),这里只做「prefs 键 → ChatProvider/TtsEngine」
@@ -127,6 +131,16 @@ class XrAiPrefs private constructor(
             "ttsProvider=$ttsProviderResolved ttsKey=${apiKeyForTts().isNotBlank()} " +
             "voice=$voice asrModel=$asrModel"
 
+    // ── XR 命名锚点持久化(批次二 P2;XR 侧运行期数据,手机端不读这个键)──────
+
+    /** 锚点书 JSON 快照(null=从未存过;编码正本 [XrAnchorBook.encode])。 */
+    fun loadAnchorBookJson(): String? = sp.getString(KEY_XR_ANCHOR_BOOK, null)
+
+    /** 锚点书全量回写(每次存/删覆盖整份;apply 异步落盘,主线程安全)。 */
+    fun saveAnchorBookJson(json: String) {
+        sp.edit().putString(KEY_XR_ANCHOR_BOOK, json).apply()
+    }
+
     companion object {
         /** prefs 名:与手机 demo 同名(push_api_keys.sh 第二参数的默认值)。 */
         const val PREFS_NAME = "demo_settings"
@@ -149,6 +163,9 @@ class XrAiPrefs private constructor(
         private const val KEY_AI_VOICE = "ai_voice"
         private const val KEY_AI_ASR_MODEL = "ai_asr_model"
         private const val KEY_AI_ASR_ENGINE = "ai_asr_engine"
+
+        /** XR 命名锚点书键(XR 侧自有,见类 KDoc 例外段)。 */
+        private const val KEY_XR_ANCHOR_BOOK = "xr_anchor_book_v1"
 
         fun load(context: Context): XrAiPrefs =
             XrAiPrefs(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))

@@ -2,10 +2,23 @@
 //   begin(XR 线程): xrWaitFrame → xrBeginFrame → xrLocateViews → 每眼
 //                   acquire/wait 图像 → 填位姿/FOV/图像索引 交主线程
 //   (主线程):       tick → 设两眼相机 → Filament render 左/右 → flushAndWait
-//   end(XR 线程):   release 两眼图像 → xrEndFrame(透视层[若 FB]+投影层)
+//   end(XR 线程):   填深度(清 far,若深度层启用)→ release 两眼图像 →
+//                   xrEndFrame(透视层[若 FB]+投影层[+深度信息链])
 // S0.1 的"帧内容=清纯色"已被主线程 Filament 渲染取代;跨上下文同步用
 // 主线程 flushAndWait(§3.2 S0 同步等级 ①,超预算再按 §10 #2 升级)。
+// P2 批次二:深度层(XR_KHR_composition_layer_depth,xr_depth.cpp)挂点——
+// begin 段颜色图像拿稳后 acquire/wait 深度图像;end 段颜色 release 后清深度、
+// release 深度、把 XrCompositionLayerDepthInfoKHR 挂进两眼 view next 链;带深度
+// 层的 xrEndFrame 被 runtime 拒绝时一击停用(丢当帧,下一帧起不带深度重试)。
+// end 返回口径在 xr_common.h 原三种之上新增第三种返回 3 的情形:深度层被拒
+// (xr_common.h 归并行工位不改,语义以本文件与 xr_depth.cpp 注释为准)。
+// P2 批次二:字幕/聊天面板(XR_KHR_android_surface_swapchain,xr_subtitle.cpp)
+// quad 层挂点——end 段组层时把 XrCompositionLayerQuad 追加在投影层之后
+// (passthrough 垫底 → 投影 → 字幕);被 runtime 拒绝时一击停用(丢当帧,下一帧
+// 起不带 quad 重试),与深度层同款降级纪律。
 #include "xr_common.h"
+#include "xr_depth.h"
+#include "xr_subtitle.h"
 
 #include <cmath>
 
@@ -150,6 +163,11 @@ int xrBeginXRFrame(JNIEnv* env, jfloatArray outPoseFov, jintArray outImgIdx,
         }
     }
 
+    // ── 4.5 深度层 acquire/wait(P2):颜色图像拿稳后取深度图像使用权。
+    // 失败只 loudly 降级停用(xr_depth.cpp 内部兜住),绝不影响颜色主链路。
+    xrDepthAcquireFrame(env);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+
     // ── 5. 填握手数据交主线程(布局契约见文件头)───────────────────────────
     jfloat* pf = env->GetFloatArrayElements(outPoseFov, nullptr);
     for (uint32_t eye = 0; eye < 2; ++eye) {
@@ -187,6 +205,14 @@ int xrBeginXRFrame(JNIEnv* env, jfloatArray outPoseFov, jintArray outImgIdx,
 int xrEndXRFrame(JNIEnv* env, bool rendered) {
     if (!app().handshake.active) return 3;  // begin 未就绪/已结束:无事可做
 
+    // ── 0. 填深度图像(P2):主线程 GPU 已完成,XR 线程上下文清深度到 far。
+    // 必须发生在 xrReleaseSwapchainImage 之前(runtime 要求提交的图像先写完先
+    // release),glFinish 保证写完成后才 release(xr_depth.cpp)。
+    if (rendered) {
+        xrDepthFillFrame(env);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+
     // ── 1. release 两眼图像(主线程已等待 Filament GPU 完成)────────────────
     //  ⚠2026-11-09 实测:release 延后到 endFrame 之后,首个提交即
     //  XR_ERROR_LAYER_INVALID——Pico runtime 强制「引用的图像必须先 release
@@ -202,6 +228,8 @@ int xrEndXRFrame(JNIEnv* env, bool rendered) {
             app().handshake.acquired[eye] = false;
         }
     }
+    // 深度图像无条件释放(哪怕本帧未渲染/深度已停用——acquire 过就必须 release)
+    xrDepthReleaseFrame();
 
     // ── 2. 组层提交:透视层(FB 通路,垫底)+ 投影层 ─────────────────────────
     if (XR_FAILED(releaseError)) {
@@ -233,13 +261,29 @@ int xrEndXRFrame(JNIEnv* env, bool rendered) {
                                   ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT
                                   : 0;
 
-        XrCompositionLayerBaseHeader* layers[2] = {};
+        // P2 深度层:本帧 acquire+filled 成功才把 XrCompositionLayerDepthInfoKHR
+        // 挂进两眼 view next 链(nearZ/farZ 与渲染投影一致,见 xr_depth.cpp)
+        bool depthAttached = false;
+        if (rendered && xrDepthFrameEnabled() && depthLayer().frame.filled) {
+            xrDepthAttachViews(projViews.data());
+            depthAttached = true;
+        }
+
+        XrCompositionLayerBaseHeader* layers[3] = {};
         uint32_t layerCount = 0;
         if (app().passthroughActive)
             layers[layerCount++] =
                     reinterpret_cast<XrCompositionLayerBaseHeader*>(&app().passthroughLayer);
         if (rendered)
             layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj);
+
+        // P2 字幕/聊天面板:quad 层挂投影层之后(扩展未启用/未创建/位姿未喂/
+        // 一击停用时 xrSubtitleAttachLayer 返回 false,零影响)
+        bool subtitleAttached = false;
+        if (xrSubtitleAttachLayer(layers + layerCount)) {
+            ++layerCount;
+            subtitleAttached = true;
+        }
 
         XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
         ei.displayTime = app().handshake.displayTime;
@@ -251,6 +295,16 @@ int xrEndXRFrame(JNIEnv* env, bool rendered) {
             app().handshake.active = false;
             if (re == XR_ERROR_SESSION_NOT_RUNNING) {
                 LOGW("xrEndFrame: 会话已不在运行(竞态,丢弃本帧)");
+                return 3;
+            }
+            // 深度层一击停用:runtime 拒绝带深度层的提交时,丢当帧并停用深度,
+            // 下一帧起不带深度重试——不升级为会话致命(P2 增强项不拖垮主链路)
+            if (depthAttached && xrDepthDisableForSession("xrEndFrame 拒绝带深度层的提交")) {
+                return 3;
+            }
+            // 字幕 quad 层一击停用(同款纪律)
+            if (subtitleAttached &&
+                xrSubtitleDisableForSession("xrEndFrame 拒绝带 quad 层的提交")) {
                 return 3;
             }
             xrThrow(env, __FILE__, __LINE__, re, "xrEndFrame");

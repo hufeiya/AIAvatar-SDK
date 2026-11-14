@@ -25,6 +25,13 @@ class XrVoiceInput(private val context: Context) {
     val isRecording: Boolean get() = recorder != null
 
     /**
+     * 自上次调用以来的峰值绝对幅度(0..32767;未在录=0,官方口径:setAudioSource
+     * 之后即可调,首次调用返回 0)。免按说话档轮询喂给 [XrFreeDialogFsm] 做
+     * 语音/静默判定;PTT 路径不读它,行为不变。
+     */
+    fun currentMaxAmplitude(): Int = recorder?.maxAmplitude ?: 0
+
+    /**
      * 开始录音到新临时文件;麦克风被占/权限缺失等失败时抛 [IllegalStateException]
      * (调用方转成可观察错误,不静默)。
      */

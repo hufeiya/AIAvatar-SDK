@@ -1,6 +1,8 @@
 package com.neethu.corelib.xr
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.SurfaceView
 import com.google.android.filament.Engine
@@ -241,6 +243,71 @@ class XrAvatarMount private constructor(
             Log.i(TAG, "setIdleAnimation($assetsPath): $ok")
         }
 
+    // ── 加载后台化（S0 遗留 13/19;XRFeatureFlags.XR_BACKGROUND_LOAD 配置位,
+    //    MainActivity.setupRenderer 调用点接线归装配波次）────────────────────
+
+    /** 主线程回调 Handler（装配/契约 A 同线程;构造于主线程）。 */
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** 加载互斥门（纯 JVM 可单测;同一挂载同一时刻只允许一个加载任务）。 */
+    private val loadGate = XrAvatarLoadGate()
+
+    /** 当前后台加载线程（[destroy] 收口用;null = 无）。 */
+    @Volatile private var loadThread: Thread? = null
+
+    /**
+     * 后台线程加载 VRM（S0 遗留 13/19:主线程加载 1.2~10.2 s 期间帧空过/首屏
+     * 黑）。管线与 [loadAvatarFromAssets] **同一条**（GlbMorphPatcher →
+     * GlbBoneCuller → MToon 检出换装 → transformToUnitCube → 落地/标定）,
+     * 只是整体搬上专用加载线程;完成后经主线程回调交还装配权。
+     *
+     * **线程边界（本方法的合同）**:
+     * - 加载窗口内,**加载线程是 SoulLinkRenderer/Filament 引擎状态的唯一
+     *   拥有者**——主线程不得触碰本桥任何方法:tick（宿主此刻尚未接
+     *   tickHandler/frameSink,XR 循环对 sink==null 的帧按既有路径立即取消,
+     *   全节拍提交透视空帧 = 加载窗口可见纯透视、不黑屏、不空转）、
+     *   bindStereoRenderer/setVirtualFloor/契约 A/AvatarActor 全部延后到
+     *   回调之后（xrapp 现装配序本就如此,只是把 loadAvatarFromAssets 换成
+     *   本方法+回调内的后续装配）;
+     * - 加载结果经主线程 Handler post 交还（post 建立 happens-before,加载
+     *   线程的全部写入对回调内的装配可见）;[onResult] 的 `info` 非 null =
+     *   成功,`error` 非 null = 失败（宿主决定降级/退出,不静默黑屏）;
+     * - 互斥:[loadGate] 保证同一挂载同时只有一个加载任务;重复调用返回
+     *   false 不排队;[destroy] 先 join 加载线程再清 Filament 资产（§10 #9
+     *   顺序不被后台线程破坏）。
+     *
+     * @return false = 已有加载在进行（本次拒绝）。
+     */
+    fun loadAvatarFromAssetsAsync(
+        assetsPath: String,
+        onResult: (info: MountInfo?, error: Throwable?) -> Unit,
+    ): Boolean {
+        if (!loadGate.tryBegin()) {
+            Log.w(TAG, "loadAvatarFromAssetsAsync refused: 已有加载在进行($assetsPath)")
+            return false
+        }
+        Log.i(TAG, "loadAvatarFromAssetsAsync: 后台加载开始 $assetsPath" +
+            "（主线程不阻塞;加载窗口 XR 保节拍交透视）")
+        val thread = Thread({
+            var info: MountInfo? = null
+            var error: Throwable? = null
+            try {
+                info = loadAvatarFromAssets(assetsPath)
+            } catch (t: Throwable) {
+                error = t
+                Log.e(TAG, "loadAvatarFromAssetsAsync: 后台加载失败 $assetsPath", t)
+            } finally {
+                loadGate.markFinished()
+                // 主线程回调(装配序后续步——建 mapping/renderer/frameSink 等
+                // ——全部移入此回调,时序与同步版逐位一致)。
+                mainHandler.post { onResult(info, error) }
+            }
+        }, "AvatarXR-Load")
+        loadThread = thread
+        thread.start()
+        return true
+    }
+
     /** 静态隔离实验同时关闭程序化呼吸，避免 idle=0 仍有骨骼运动。 */
     override fun setBreathEnabled(enabled: Boolean) = soulLink.setBreathEnabled(enabled)
 
@@ -270,6 +337,16 @@ class XrAvatarMount private constructor(
 
     // ── C4 对视缝 + C6 虚拟地面/走动（契约 A + 装配缝,全部主线程）────────
 
+    /**
+     * 渲染层绑定装配点钩子（[bindStereoRenderer] 末尾、主线程回调一次）。
+     * xrapp 装配波次经它在渲染器就位瞬间做档位装配（XrBrainHost.
+     * armFrameSyncLevel:读 XRFeatureFlags.XR_FENCE_PIPELINE_LEVEL,成对写入
+     * XrStereoRenderer.deferGpuWaitToXrThread 与 OpenXrHost.
+     * crossThreadGpuWaiter——等级②两端必须同点决策,防「defer 开而等待器缺」
+     * 的装配错误）。null = 无消费方（本钩子只旁路观察,不影响绑定语义）。
+     */
+    var onStereoBound: ((stereo: XrStereoRenderer) -> Unit)? = null
+
     /** C4 头部位姿源（[bindStereoRenderer] 建;null = 未绑定,走动/重锚不可用）。 */
     private var headPoseSource: XrHeadCameraPoseSource? = null
 
@@ -298,6 +375,12 @@ class XrAvatarMount private constructor(
         soulLink.attachXrCameraPoseSource(source)
         stereo.onStereoFrame = { frame -> source.updateFromFrame(frame) }
         Log.i(TAG, "bindStereoRenderer: XR head pose source attached (C4), mapping k=${stereo.mapping.unitCubeScaleK}")
+        // 装配点钩子（档位装配桥消费方;异常隔离——钩子故障不阻断渲染装配）。
+        try {
+            onStereoBound?.invoke(stereo)
+        } catch (t: Throwable) {
+            Log.e(TAG, "onStereoBound 装配钩子异常（继续绑定）", t)
+        }
     }
 
     /**
@@ -311,19 +394,179 @@ class XrAvatarMount private constructor(
      *                           （Pico 常态 XR_SPACE_BOUNDS_UNAVAILABLE,只挂
      *                           地板不挂墙）。非法矩形（min≥max/非有限）等效 null。
      */
-    fun setVirtualFloor(enabled: Boolean, boundsStageMeters: FloatArray?) {
+    fun setVirtualFloor(
+        enabled: Boolean,
+        boundsStageMeters: FloatArray?,
+        floorOffsetStageMeters: Float = 0f,
+    ) {
+        armedFloorStageY = if (enabled) floorOffsetStageMeters else 0f
+        armedBoundsStageMeters = if (enabled) boundsStageMeters?.copyOf() else null
         soulLink.setVirtualFloor(
             enabled = enabled,
-            floorStageYMeters = 0f,
+            floorStageYMeters = floorOffsetStageMeters,
             boundsStageMeters = boundsStageMeters,
             mapping = worldMapping,
         )
-        Log.i(TAG, "setVirtualFloor($enabled, bounds=${boundsStageMeters?.toList() ?: "null"})")
+        Log.i(TAG, "setVirtualFloor($enabled, bounds=${boundsStageMeters?.toList() ?: "null"} " +
+            "floorY=${floorOffsetStageMeters}m)")
     }
 
     /** 当前虚拟地面 y（STAGE 米）;未开启 = null（契约 A）。STAGE 参考系地面
      *  恒 y=0,本值即开启标志。 */
     fun virtualFloorYStage(): Float? = soulLink.virtualFloorStageY
+
+    // ── XR_CMD floor/scale 写入缝（批次一遗留 #3,全部主线程）──────────────
+    //  XrCommands 的 floor ±cm / scale <f> 只记录待应用值的契约缺口在此收口;
+    //  XrCommands.kt 的接线归下一波对话工位(notes 已写调用方式)。
+
+    /** [setVirtualFloor]/[applyFloorOffsetCm] 缓存的地面高（STAGE 米,复设换算基准）。 */
+    private var armedFloorStageY: Float = 0f
+
+    /** [setVirtualFloor] 缓存的 bounds（复设沿用同一边界;null = 无界）。 */
+    private var armedBoundsStageMeters: FloatArray? = null
+
+    /**
+     * 「虚拟人世界地面偏移」写入口（XR_CMD `floor ±cm` 的 corelib 收口）：
+     * **只挪虚拟人,不动相机映射**——不能改 [XrWorldMapping.worldFloorY]
+     * （它同时映射相机位姿,改它 = 整体平移,视觉无效,批次一遗留 #3 原结论）。
+     * 两步联动:
+     * 1. [setVirtualFloor] 复设:碰撞世界重挂,floorStageY = 新地面高（走动的
+     *    地面吸附经 collisionFilter 跟随新碰撞地面,无第二次跳变）;
+     * 2. 模型根平移 Y 按新旧地面差移动（米→世界单位经 [XrWorldMapping]）:
+     *    站立态视觉即刻生效;走动帧由地面吸附接管同一高度。
+     *
+     * 偏移为**绝对值**（相对 STAGE 地面 y=0）,重复调用取差值移根,不叠加。
+     * 主线程调用（契约 A 同线程纪律）。
+     *
+     * @param offsetCm 相对 STAGE 地面的偏移（厘米,正 = 抬高）。
+     * @return false = 未绑映射 / 虚拟地面未开启（先用契约 A setVirtualFloor
+     *         武装,见装配序）。
+     */
+    fun applyFloorOffsetCm(offsetCm: Float): Boolean {
+        val mapping = worldMapping
+        if (mapping == null) {
+            Log.w(TAG, "applyFloorOffsetCm refused: bindStereoRenderer 未调用(无映射)")
+            return false
+        }
+        if (!soulLink.virtualFloorEnabled) {
+            Log.w(TAG, "applyFloorOffsetCm refused: 虚拟地面未开启(先 setVirtualFloor(true,..))")
+            return false
+        }
+        if (!offsetCm.isFinite()) {
+            Log.w(TAG, "applyFloorOffsetCm refused: 非有限偏移 $offsetCm")
+            return false
+        }
+        val newFloorY = offsetCm / 100f
+        val oldFloorY = armedFloorStageY
+        setVirtualFloor(enabled = true, boundsStageMeters = armedBoundsStageMeters,
+            floorOffsetStageMeters = newFloorY)
+        shiftAvatarRootYWorldUnits(mapping.metersToWorldUnits(newFloorY - oldFloorY))
+        Log.i(TAG, "applyFloorOffsetCm(%.1fcm): floorY=%.3fm(Δ%.3fm) 根平移 Y 已随移".format(
+            offsetCm, newFloorY, newFloorY - oldFloorY))
+        return true
+    }
+
+    /** 根变换平移列 Y 移动（世界单位;主线程,与 loadAvatarFromAssets 同一写点）。 */
+    private fun shiftAvatarRootYWorldUnits(dyWorldUnits: Float) {
+        if (dyWorldUnits == 0f) return
+        val asset = soulLink.xrFilamentAsset
+        if (asset == null) {
+            Log.w(TAG, "shiftAvatarRootY refused: 模型未加载")
+            return
+        }
+        val tm = engine().transformManager
+        val rootInst = tm.getInstance(asset.root)
+        if (rootInst == 0) {
+            Log.w(TAG, "shiftAvatarRootY refused: VRM root 无 TransformManager 组件")
+            return
+        }
+        val mat = FloatArray(16)
+        tm.getTransform(rootInst, mat)
+        mat[13] += dyWorldUnits
+        tm.setTransform(rootInst, mat)
+    }
+
+    /**
+     * 根节点水平传送回世界出生点 w₀ 并复位朝向(重新放置的传送半边,主线程):
+     * 平移列 x/z 置为 [XrWorldMapping.worldOriginX/Z],Y 保持(地面/楼层偏移已
+     * 烘在当前值里);3×3 旋转复位成「等比缩放 × 单位阵」(yaw 0=面向相机,与
+     * 重锚后相机恒在世界 +Z 侧的出生不变量一致),已应用的 [applyAvatarScale]
+     * 缩放取列向量模长保留。走动中不调用(reanchorToHead 已挡)。
+     */
+    private fun teleportAvatarRootToWorldOrigin() {
+        val mapping = worldMapping ?: return
+        val asset = soulLink.xrFilamentAsset
+        if (asset == null) {
+            Log.w(TAG, "teleportAvatarRoot refused: 模型未加载")
+            return
+        }
+        val tm = engine().transformManager
+        val rootInst = tm.getInstance(asset.root)
+        if (rootInst == 0) {
+            Log.w(TAG, "teleportAvatarRoot refused: VRM root 无 TransformManager 组件")
+            return
+        }
+        val mat = FloatArray(16)
+        tm.getTransform(rootInst, mat)
+        val c0 = sqrt(mat[0] * mat[0] + mat[1] * mat[1] + mat[2] * mat[2])
+        val scale = if (c0 > 1e-6f) c0 else 1f
+        val keepY = mat[13]
+        java.util.Arrays.fill(mat, 0f)
+        mat[0] = scale; mat[5] = scale; mat[10] = scale; mat[15] = 1f
+        mat[12] = mapping.worldOriginX
+        mat[13] = keepY
+        mat[14] = mapping.worldOriginZ
+        tm.setTransform(rootInst, mat)
+        Log.i(TAG, "REANCHOR: 根节点已传送回出生点 w₀=(%.2f,·,%.2f)u 并复位朝向".format(
+            mapping.worldOriginX, mapping.worldOriginZ))
+    }
+
+    /**
+     * 「模型根缩放」写入口（XR_CMD `scale <f>` 的 corelib 收口,1.0 = 标定
+     * 等身）：根变换 3×3 等比缩放 ×[scaleFactor],并保持「包围盒脚底世界 y +
+     * 水平锚点」不动（[XrAvatarRootMath.scaleKeepingFeetAndAnchor],纯数学
+     * 可单测）。相机映射不动（瞳距/近远平面不变）= 纯模型视觉缩放。
+     *
+     * 已知口径注:走动标定速度取 setWalkGait 时的 hipsRenderScale,缩放后不
+     * 复算——步态视觉步长/速度随之缩放,调试旋钮按此口径接受（日志提示）。
+     * 走动中拒绝（根变换每帧被走动链覆写,中途缩放会 fighting）。
+     *
+     * @return false = 参数非法 / 在走 / 模型未加载。
+     */
+    fun applyAvatarScale(scaleFactor: Float): Boolean {
+        if (!scaleFactor.isFinite() || scaleFactor <= 0f) {
+            Log.w(TAG, "applyAvatarScale refused: 非法系数 $scaleFactor(须为正有限值)")
+            return false
+        }
+        if (isWalking()) {
+            Log.w(TAG, "applyAvatarScale refused: 走动中(等停下再试)")
+            return false
+        }
+        val asset = soulLink.xrFilamentAsset
+        if (asset == null) {
+            Log.w(TAG, "applyAvatarScale refused: 模型未加载")
+            return false
+        }
+        val tm = engine().transformManager
+        val rootInst = tm.getInstance(asset.root)
+        if (rootInst == 0) {
+            Log.w(TAG, "applyAvatarScale refused: VRM root 无 TransformManager 组件")
+            return false
+        }
+        val mat = FloatArray(16)
+        tm.getTransform(rootInst, mat)
+        val bbox = asset.boundingBox
+        val scaled = XrAvatarRootMath.scaleKeepingFeetAndAnchor(
+            mat, bbox.center, bbox.halfExtent, scaleFactor)
+        tm.setTransform(rootInst, scaled)
+        Log.i(TAG, ("applyAvatarScale(x%.3f): rootK %.4f -> %.4f feetY/anchor 保持 " +
+            "mat12..14=(%.3f,%.3f,%.3f);步态标定速度未复算,视觉速度随缩放").format(
+            scaleFactor,
+            XrAvatarRootMath.columnScale(mat),
+            XrAvatarRootMath.columnScale(scaled),
+            scaled[12], scaled[13], scaled[14]))
+        return true
+    }
 
     /**
      * 走到 STAGE (x,z) 米制点，到达后按需转身面向用户（契约 A）。
@@ -411,6 +654,19 @@ class XrAvatarMount private constructor(
         source.headStagePose(headStage)
         val yaw = headYawRad(headStage)
         mapping.reanchorFromHead(headStage[0], headStage[2], yaw)
+        // 传送回出生点(2026-11-14 佩戴反馈「怎么重置都离非常远」的修复):
+        // reanchorFromHead 本身只重算 STAGE→世界映射(虚拟人世界位不变)——人物
+        // 一旦走远(世界位离开 w₀),重置只改输入映射、视觉上人物仍停在走远处。
+        // 批次一时人物刚出生在 w₀,重置=「回到面前 1.5m」的观感成立;走远后即
+        // 破产。补齐语义:非走动态把根节点水平传送回 w₀(世界出生点)并复位
+        // 朝向(yaw 0=面向相机,重锚后相机恒落世界 +Z 侧),Y 与已应用缩放保持。
+        // 走动中拒绝传送(根变换每帧被走动链覆写,中途传送会 fighting),映射
+        // 照常重算,等停下再按一次即可。
+        if (!isWalking()) {
+            teleportAvatarRootToWorldOrigin()
+        } else {
+            Log.i(TAG, "REANCHOR: 走动中,只重算映射不传送(等停下再按一次)")
+        }
         Log.i(TAG, "REANCHOR: head=(%.3f,%.3f)m yaw=%.1f° -> a=(%.3f,%.3f)m θ=%.1f°".format(
             headStage[0], headStage[2], Math.toDegrees(yaw.toDouble()),
             mapping.placementMetersX, mapping.placementMetersZ,
@@ -572,8 +828,25 @@ class XrAvatarMount private constructor(
     /**
      * 销毁 Filament 侧资产（幂等）。**不销毁 engine**——宿主在本方法之后调
      * engine.destroy()，再走 XR 侧 teardown（§10 #9 顺序）。
+     *
+     * 加载后台化收口:后台加载线程若仍在跑，先 join（有界）再清资产——避免
+     * destroyForXr 与加载线程并发触碰 SoulLink/Filament 状态（§10 #9 顺序
+     * 不被后台线程破坏）。join 超时 = 加载线程异常滞留,照常清理并打 WARN
+     * （有界加载理论上 < 15 s,超时只可能是病态）。
      */
     fun destroy() {
+        loadThread?.let { t ->
+            try {
+                t.join(LOAD_THREAD_JOIN_TIMEOUT_MS)
+                if (t.isAlive) {
+                    Log.w(TAG, "destroy: 后台加载线程 ${LOAD_THREAD_JOIN_TIMEOUT_MS}ms 未退出,继续清理" +
+                        "（destroyForXr 可能与加载并发,病态）")
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        loadThread = null
         soulLink.destroyForXr()
         Log.i(TAG, "destroy: SoulLinkRenderer XR 半场清理完成(engine 归宿主)")
     }
@@ -589,6 +862,17 @@ class XrAvatarMount private constructor(
 
         /** 「过来」的社交距离（米,方案 §5:用户位置沿视线水平退 1m,不贴脸）。 */
         const val COME_DISTANCE_METERS = 1.0f
+
+        /** 后台加载线程 join 上限（毫秒;[destroy] 收口用,超过按病态处理）。 */
+        const val LOAD_THREAD_JOIN_TIMEOUT_MS = 20_000L
+
+        /**
+         * 首帧前默认 eye 高（米）的只读出口:唯一事实源是本模块内部类
+         * XrHeadCameraPoseSource.DEFAULT_EYE_HEIGHT_METERS（internal,宿主摸不
+         * 到）。宿主若需同值做换算（如 xrapp 空间音频距离缩放的眼高假设）引用
+         * 本访问器,勿手抄副本——corelib 改默认眼高后手抄处不会跟。
+         */
+        val defaultEyeHeightMeters: Float get() = XrHeadCameraPoseSource.DEFAULT_EYE_HEIGHT_METERS
 
         /** 拉起 XR 模式 SoulLinkRenderer（C1 注入 + 主构造 ModelViewer 不绑视图）。 */
         fun create(context: Context, engine: Engine, config: AvatarConfig = AvatarConfig()): XrAvatarMount =

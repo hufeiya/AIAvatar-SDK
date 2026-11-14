@@ -76,6 +76,46 @@ struct XrInputDispatcherRef {
     jmethodID mDispatchButton{nullptr};   // (IIZZ)V  action,hand,active,state
     jmethodID mDispatchJoystick{nullptr}; // (IZFF)V  hand,active,x,y
     jmethodID mDispatchPose{nullptr};     // (IZFFFFFFF)V  hand,valid,px,py,pz,qx,qy,qz,qw
+    // P2 手部追踪:hand,tracking,headValid,jointFlags,data(可空——旧分发器没有
+    // 该方法时手柄照常,只有手部追踪停用)
+    jmethodID mDispatchHandJoints{nullptr}; // (IIZZI[F)V
+};
+
+// ── 手部追踪(P2「挥手回应」,XR_EXT_hand_tracking,xr_input.cpp)──────────────
+// 三级探测,任何一级失败只降级停用手部追踪,手柄路径(XrInputState 其余字段)
+// 照常,且每级都 loudly 落 [XR-HAND] 日志,不静默假成功:
+//   ① 实例扩展启用(查 enabledExtensions——xr_instance.cpp 的 wanted 清单决定,
+//      runtime「可用」≠「已启用」);② 系统能力(XrSystemHandTrackingPropertiesEXT
+//      .supportsHandTracking);③ xrCreateHandTrackerEXT 双手创建成功。
+// 坑位纪律:XR_HAND_JOINT_COUNT_EXT 是编译期常量(26),joints 数组由调用方分配
+// ——非 capacity 协商型枚举,无 PICO「capacity>0+null 会 SIGSEGV」坑;但本文件
+// 其余 Enumerate/pathToString 类调用仍一律两段式。
+// 数据布局契约(与 Kotlin XrInputDispatcher 的 HAND_* 常量一一对应):
+//   jfloatArray[kHandDataFloats] = 头部 xyz(kHeadFloats)+ 每关节
+//   [px,py,pz,qx,qy,qz,qw,radius](kJointFloats),头部取 VIEW 空间原点定位到
+//   worldSpace(抬手判定的参照),关节经 xrLocateHandJointsEXT 定位到同一
+//   worldSpace——与手柄 aim pose 同一 STAGE/LOCAL 米制。
+static constexpr size_t kHandHeadFloats = 3;
+static constexpr size_t kHandJointFloats = 8;  // pos3 + quat4 + radius1
+static constexpr size_t kHandDataFloats =
+        kHandHeadFloats + XR_HAND_JOINT_COUNT_EXT * kHandJointFloats;
+
+struct XrHandTrackingState {
+    bool setupAttempted{false};   // 本会话已尝试过手部初始化(失败也不再重试)
+    bool enabled{false};          // 三级探测全过才 true;false=手柄模式照常
+    bool systemSupports{false};   // ② XrSystemHandTrackingPropertiesEXT 探测结果
+    XrHandTrackerEXT tracker[2]{XR_NULL_HANDLE, XR_NULL_HANDLE};  // [0]=left [1]=right
+    PFN_xrCreateHandTrackerEXT pfnCreateTracker{nullptr};
+    PFN_xrDestroyHandTrackerEXT pfnDestroyTracker{nullptr};
+    PFN_xrLocateHandJointsEXT pfnLocateJoints{nullptr};
+    // 每帧复用的关节缓冲(26 关节),免逐帧分配
+    std::vector<XrHandJointLocationEXT> joints[2];
+    // 投递给 Kotlin 的复用缓冲:数组本体在 Java 堆(GlobalRef),C++ 每帧只
+    // SetFloatArrayRegion 后整体投递,稳态零分配
+    jfloatArray jointDataJava[2]{nullptr, nullptr};
+    float jointData[2][kHandDataFloats] = {};
+    uint64_t framesLocated[2]{0, 0};     // 诊断:定位成功帧数
+    bool locateWarned[2]{false, false};  // 定位失败告警每手只发一次(会话内)
 };
 
 struct XrInputState {
@@ -88,13 +128,32 @@ struct XrInputState {
     XrAction gripAction{XR_NULL_HANDLE};
     XrAction joystickAction{XR_NULL_HANDLE};   // thumbstick x/y
     XrAction poseAction{XR_NULL_HANDLE};       // grip pose
+    // value 备用动作(2026-11-13 真机排查引入):PICO runtime 对 neo3 profile 的
+    // trigger/squeeze 只激活 value 组件、click 绑定恒 isActive=false 时,从模拟量
+    // (>0.5=按下)折算布尔态,与 click 来源合并;两路都活时行为不变
+    XrAction triggerValueAction{XR_NULL_HANDLE};
+    XrAction gripValueAction{XR_NULL_HANDLE};
+    // value 折算的施密特迟滞锁存([0]=trigger,[1]=grip × 手):模拟量在 0.5 附近
+    // 抖动会产生假按下沿(2026-11-14 真机:5 秒连发 8 次 REANCHOR),>0.6 锁存/
+    // <0.4 释放,click 来源的瞬时沿不受影响
+    bool valueLatched[2][2]{{false, false}, {false, false}};
     XrPath handPath[2]{XR_NULL_PATH, XR_NULL_PATH};   // /user/hand/left, /user/hand/right
     XrSpace poseSpace[2]{XR_NULL_HANDLE, XR_NULL_HANDLE};  // grip pose 的 action space
     bool sessionNotFocusedLogged{false};       // SESSION_NOT_FOCUSED 只解释一次
     XrTime lastWarnTime{0};                    // 告警节流(displayTime 域,5 s 一条)
+    // 交互 profile 变更监控(PICO 手部/手柄模式互切会换 profile,静默换档=
+    // 动作 isActive 整体翻转的常见根因):每 90 帧比对一次,变了才打日志
+    uint32_t profileWatchSeq{0};
+    XrPath lastWatchedProfile[2]{XR_NULL_PATH, XR_NULL_PATH};
+    // aim pose isActive 沿观察(2026-11-14 手柄位姿失效排查):与按钮同款纪律,
+    // 只沿触发打日志
+    bool poseActiveSeen[2]{false, false};
+    bool lastPoseActive[2]{false, false};
     std::atomic<XrInputDispatcherRef*> dispatcher{nullptr};
     std::mutex retiredMutex;
     std::vector<XrInputDispatcherRef*> retired;  // 旧分发器引用,XR 线程回收
+    // 手部追踪(P2 挥手):与手柄路径互相独立——手柄初始化失败不影响手部采样
+    XrHandTrackingState handTracking;
 };
 
 // ── 全局会话状态(S0.1 单会话单实例,进程内唯一)──────────────────────────
@@ -192,16 +251,19 @@ void xrDestroyEyeSwapchains(JNIEnv* env);
 // xr_passthrough.cpp
 void xrSetupPassthrough(JNIEnv* env);
 void xrDestroyPassthrough(JNIEnv* env);
-// xr_input.cpp —— 契约 B 手柄输入。原则:input 子系统任何失败/异常只打
-// logcat 前缀 [XR-INPUT] 并降级停用,绝不抛出 Java 异常拖垮渲染主链路。
+// xr_input.cpp —— 契约 B 手柄输入 + P2 手部追踪(XR_EXT_hand_tracking)。
+// 原则:input 子系统任何失败/异常只打 logcat 前缀([XR-INPUT] 手柄 / [XR-HAND]
+// 手部)并降级停用,绝不抛出 Java 异常拖垮渲染主链路;两条路径互相独立——
+// 手柄初始化失败手部照常,手部探测失败手柄照常。
 // 注:OpenXR 没有"枚举全部 interaction profile"的 API(xrEnumerateInteractionProfiles
 // 不存在,openxr.h 已核实 0 命中),探测方式 = 候选 profile 逐个建议绑定(每个
 // 结果 loudly 落日志)+ xrGetCurrentInteractionProfile dump 每只手当前生效 profile。
-void xrInputSetup(JNIEnv* env);                       // 动作集+候选 profile 绑定+attach+action space
-void xrInputPoll(JNIEnv* env, XrTime displayTime);    // 每帧轮询(帧循环挂点,xr_frame.cpp 调)
+// 手部追踪三级探测见 XrHandTrackingState 注释;关节数据布局契约见 kHandDataFloats。
+void xrInputSetup(JNIEnv* env);                       // 动作集+候选 profile 绑定+attach+action space + 手部追踪探测
+void xrInputPoll(JNIEnv* env, XrTime displayTime);    // 每帧轮询(帧循环挂点,xr_frame.cpp 调;含手部采样)
 void xrInputSetDispatcher(JNIEnv* env, jobject d);    // Kotlin 分发器换手(可 null)
 void xrInputDumpCurrentProfiles(JNIEnv* env);         // 当前生效 profile(手柄识别/profile 变更时)
-void xrInputShutdown(JNIEnv* env);                    // teardown(先于 xrDestroySession)
+void xrInputShutdown(JNIEnv* env);                    // teardown(先于 xrDestroySession;含手部 tracker)
 
 // xr_frame.cpp —— S0.2 两段式帧握手(§3.2):begin 由 XR 线程执行到
 // acquire+wait 图像为止,把位姿/FOV/图像索引交给主线程渲 Filament;end 在主

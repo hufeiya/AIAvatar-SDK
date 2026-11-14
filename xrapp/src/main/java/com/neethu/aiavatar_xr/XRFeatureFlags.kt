@@ -15,21 +15,61 @@ object XRFeatureFlags {
     const val XR_PASSTHROUGH: Boolean = true
 
     /**
-     * 空间音频 v1(**批次二**,未实现):AudioTrackPlaybackQueue 立体声 +
-     * 等功率声像 + 距离衰减(§5)。当前 TTS 恒走单声道直放,此开关只出现在
-     * state 快照里作提示。
+     * 空间音频 v1(批次二):AudioTrackPlaybackQueue 立体声 + 等功率声像 +
+     * 距离衰减(§5)。**true = 批次二启用**(消费路径由空间音频工位接线;
+     * 接线缺失时按单声道直放降级,不阻塞主流程)。
      */
-    const val XR_SPATIAL_AUDIO: Boolean = false
+    const val XR_SPATIAL_AUDIO: Boolean = true
 
     /**
-     * 接触阴影接影地面(**批次二**,未实现):UNLIT+shadowMultiplier 隐形接影
-     * 地面(C7 完整版,§3.6)。当前双眼 View 阴影默认关
-     * (MainActivity KNOBS: eye shadows disabled),此开关只出现在 state 快照里。
+     * 接触阴影接影地面(C7 完整版已落,§3.6):UNLIT+shadowMultiplier 隐形
+     * 接影地面 + 定向影灯(PCF 1024 / 禁 PCSS)。**已接线**(xrapp 装配侧把本值
+     * 传进 XrStereoRenderer.shadowCatcherEnabled 总闸,并作 `--ei shadow` 旋钮
+     * 的默认值):true = 双眼阴影开 + 接影面片可见;false = 双眼阴影关 + 接影
+     * 面片不建。`--ei shadow 0/1` 仍可显式后置覆盖做对照。
      */
-    const val XR_SHADOW_CATCHER: Boolean = false
+    const val XR_SHADOW_CATCHER: Boolean = true
 
-    /** state 快照用的一行摘要。 */
+    /**
+     * 跨上下文同步档位(批次二帧节拍,docs/xr-openxr-feasibility.md §10 风险 2
+     * 三级退路 + §11 待定 #4):1 = 第①级「主线程 flushAndWait」(**默认**,S0
+     * 装机口径,行为逐位不变);2 = 第②级「XR 线程等 Filament 栅栏(Fence.wait
+     * 跨线程),主线程先跑下一帧」。是否把默认升到 2 由**佩戴态 G5 分段真值**
+     * 决定(本轮无佩戴数据,维持 1);装配决策在 XrBrainHost.armFrameSyncLevel
+     * ——经 OpenXrHost.crossThreadGpuWaiter 装配桥 + XrStereoRenderer.
+     * deferGpuWaitToXrThread 成对写入;非法值如实回落第①级并打日志。
+     */
+    const val XR_FENCE_PIPELINE_LEVEL: Int = 1
+
+    /**
+     * 模型加载后台化(批次二,S0 遗留 13/19):true = 装配波次改走
+     * XrAvatarMount.loadAvatarFromAssetsAsync(加载移出主线程,加载窗口 XR 保
+     * 节拍交透视、主线程不卡 1.2~10.2s);false = 现行同步加载逐位不变。
+     * **接线归装配波次**(MainActivity.setupRenderer 调用点改写),开启前需
+     * 佩戴态冒烟验证(加载线程与 tick/FaceDriver 的装配序见 async KDoc)。
+     * ⚠接线未落地(装配路径仍是同步 loadAvatarFromAssets):翻 true 装配路径
+     * 不会变,[describe] 如实标 not-wired 防止 state 快照误导。
+     */
+    const val XR_BACKGROUND_LOAD: Boolean = false
+
+    /**
+     * 字幕/聊天面板(批次二 P2,docs/xr-openxr-feasibility.md §6 P2 表):
+     * XR_KHR_android_surface_swapchain 把 Android Surface(Canvas 会话文本,
+     * [SubtitlePanel])渲成 XrCompositionLayerQuad(avatar-xr xr_subtitle.cpp)。
+     * **true = 默认开**:装配期建 SubtitlePanel 并创建 surface swapchain;扩展
+     * 未启用/创建失败/runtime 拒绝一律 loudly 降级([XR-SUBTITLE] 日志 + state),
+     * 渲染主链路照常。**false = 一键关**:装配缝不注册,全程不触碰 native 面,
+     * 零开销。启用前提已落:xr_instance.cpp wanted 清单含
+     * XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME(required=false,runtime
+     * 不提供时仍 loudly 降级,不 fatal)。
+     */
+    const val XR_SUBTITLE_PANEL: Boolean = true
+
+    /** state 快照用的一行摘要(backgroundLoad 接线落地前如实标 not-wired)。 */
     fun describe(): String =
-        "passthrough=$XR_PASSTHROUGH spatialAudio=$XR_SPATIAL_AUDIO(批次二) " +
-            "shadowCatcher=$XR_SHADOW_CATCHER(批次二)"
+        "passthrough=$XR_PASSTHROUGH spatialAudio=$XR_SPATIAL_AUDIO " +
+            "shadowCatcher=$XR_SHADOW_CATCHER " +
+            "fenceLevel=$XR_FENCE_PIPELINE_LEVEL " +
+            "backgroundLoad=$XR_BACKGROUND_LOAD(not-wired) " +
+            "subtitlePanel=$XR_SUBTITLE_PANEL"
 }

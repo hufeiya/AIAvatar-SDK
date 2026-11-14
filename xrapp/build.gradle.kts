@@ -14,6 +14,8 @@ val copyXrAvatar by tasks.registering(Sync::class) {
     }
     from(rootProject.file("app/src/main/assets/animations")) {
         include("Female Normal Walk.vrma")
+        // P2 挥手回应(XrInteraction.WAVE_ANIM_ASSET):识别到挥手挂 play_anim 链
+        include("Greeting While Standing.vrma")
         into("animations")
     }
     into(layout.buildDirectory.dir("generated/xrAssets"))
@@ -57,4 +59,6 @@ dependencies {
     implementation("com.google.android.filament:filament-android:1.68.3")
     // Utils.init()(原生库加载,含 gltfio)在 filament-utils
     implementation("com.google.android.filament:filament-utils-android:1.68.3")
+    // P2 C3 纯 JVM 单测(XrFreeDialogFsmTest/XrAnchorBookTest),与各模块同款 junit4
+    testImplementation(libs.junit)
 }

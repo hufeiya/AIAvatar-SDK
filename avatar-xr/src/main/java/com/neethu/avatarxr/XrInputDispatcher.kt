@@ -8,6 +8,8 @@ package com.neethu.avatarxr
  *   (isActive + 当前值)经 JNI 投进本类;
  * - 本类维护每(动作,手)的按下状态沿,产出契约 B 的按下/松开事件,并转发
  *   摇杆/位姿的每帧采样;
+ * - P2 手部追踪(XR_EXT_hand_tracking)走独立通道 [dispatchHandJoints] →
+ *   [handJointsListener](无事件沿,每帧转发;OpenXrHost 挂 [XrHandWaveDetector]);
  * - 监听回调整体 try-catch:任何异常只记 [onError],绝不拖垮渲染主链路
  *   (C++ 侧另有 ExceptionCheck/轮询 try-catch 双重兜底)。
  *
@@ -25,10 +27,30 @@ class XrInputDispatcher(private val onError: (String) -> Unit = {}) {
         /** hand 参数编码(契约 B)。 */
         const val HAND_LEFT = 0
         const val HAND_RIGHT = 1
+
+        // ── 手部关节数据布局契约(P2 手势;与 C++ xr_common.h kHand* 常量一致)──
+        /** 关节数(XR_HAND_JOINT_COUNT_EXT;索引 = XrHandJointEXT 枚举值)。 */
+        const val HAND_JOINT_COUNT = 26
+        /** 每关节 float 数:[px,py,pz,qx,qy,qz,qw,radius]。 */
+        const val HAND_JOINT_FLOATS = 8
+        /** 头部参照 float 数:[hx,hy,hz](VIEW 空间原点定位到 worldSpace,米制)。 */
+        const val HAND_HEAD_FLOATS = 3
+        /** dispatchHandJoints 的 data 最小长度 = 头部 + 26 关节 × 8。 */
+        const val HAND_DATA_FLOATS = HAND_HEAD_FLOATS + HAND_JOINT_COUNT * HAND_JOINT_FLOATS
+        /** XrHandJointEXT:PALM=0(姿态 −Z=掌心法线,挥手「掌心摆动」判定用)。 */
+        const val HAND_JOINT_PALM = 0
+        /** XrHandJointEXT:WRIST=1(挥手「抬手」判定用)。 */
+        const val HAND_JOINT_WRIST = 1
     }
 
     /** 消费方监听(OpenXrHost.inputListener 写入时同步到这里);XR 线程读。 */
     @Volatile var listener: XrInputListener? = null
+
+    /**
+     * 手部关节原始采样监听(P2 手势):OpenXrHost 装配期挂 [XrHandWaveDetector],
+     * XR 线程读。无监听时样本直接丢弃(手势链路未装配,零开销)。
+     */
+    @Volatile var handJointsListener: XrHandJointsListener? = null
 
     /** 每(布尔动作,手)的按下状态沿;仅在 XR 线程访问。 */
     private class Edge {
@@ -37,6 +59,14 @@ class XrInputDispatcher(private val onError: (String) -> Unit = {}) {
     }
 
     private val edges = Array(3) { Array(2) { Edge() } }
+
+    // isActive 沿观察(诊断仪表,2026-11-13 手柄输入失效排查引入):动作
+    // isActive=false = runtime 不再激活该动作(绑定失效/profile 切换/手柄休眠),
+    // 是「组合键无响应」的头号嫌疑;只沿触发打日志,不逐帧刷屏。仅 XR 线程访问。
+    private val actionNames = arrayOf("primary", "trigger", "grip")
+    private val lastActive = Array(3) { BooleanArray(2) }
+    private val activeSeen = Array(3) { BooleanArray(2) }
+    private val poseSeen = BooleanArray(2)
 
     /**
      * C++ 布尔动作原始状态(action 索引 + isActive + state)→ 按下/松开事件沿。
@@ -50,6 +80,13 @@ class XrInputDispatcher(private val onError: (String) -> Unit = {}) {
         if (listener == null) return
         if (action !in ACTION_PRIMARY..ACTION_GRIP) return
         if (hand !in HAND_LEFT..HAND_RIGHT) return
+        if (!activeSeen[action][hand] || active != lastActive[action][hand]) {
+            onError("[XR-INPUT] ${actionNames[action]} ${if (hand == HAND_LEFT) "L" else "R"} " +
+                "isActive=$active state=$state" +
+                (if (activeSeen[action][hand]) "(isActive 翻转)" else "(首观察)"))
+        }
+        lastActive[action][hand] = active
+        activeSeen[action][hand] = true
         val edge = edges[action][hand]
         val pressed = active && state
         if (!edge.valid) {
@@ -80,7 +117,39 @@ class XrInputDispatcher(private val onError: (String) -> Unit = {}) {
     ) {
         if (listener == null || !valid) return
         if (hand !in HAND_LEFT..HAND_RIGHT) return
+        if (!poseSeen[hand]) {
+            poseSeen[hand] = true
+            onError("[XR-INPUT] aim pose 首次送达 hand=${if (hand == HAND_LEFT) "L" else "R"} " +
+                "p=(%.2f,%.2f,%.2f)".format(px, py, pz))
+        }
         fire { it.onControllerPose(hand, px, py, pz, qx, qy, qz, qw) }
+    }
+
+    /**
+     * 手部关节原始采样(C++ xr_input.cpp 每帧投递,P2 手势链路;无事件沿概念,
+     * 每帧转发)。tracking=false(runtime 定位失败/该手未跟踪)照常转发——
+     * 消费方([XrHandWaveDetector])把它当「手丢失」清窗信号,与布尔沿的
+     * isActive=false 清理卡住按下同款纪律。数据长度不足契约直接拒收并记
+     * [onError],不向下游投半份数据。
+     */
+    fun dispatchHandJoints(
+        hand: Int,
+        tracking: Boolean,
+        headValid: Boolean,
+        jointFlags: Int,
+        data: FloatArray,
+    ) {
+        if (hand !in HAND_LEFT..HAND_RIGHT) return
+        val l = handJointsListener ?: return
+        if (data.size < HAND_DATA_FLOATS) {
+            onError("[XR-INPUT] dispatchHandJoints data 长度 ${data.size} < $HAND_DATA_FLOATS(布局契约不符),整帧拒收")
+            return
+        }
+        try {
+            l.onHandJoints(hand, tracking, headValid, jointFlags, data)
+        } catch (t: Throwable) {
+            onError("[XR-INPUT] handJoints listener 回调异常(已吞,渲染不受影响): ${t.javaClass.name}: ${t.message}")
+        }
     }
 
     private fun fireButton(action: Int, hand: Int, pressed: Boolean) {

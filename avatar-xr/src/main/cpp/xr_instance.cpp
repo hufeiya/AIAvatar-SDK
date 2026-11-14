@@ -140,15 +140,31 @@ void xrCreateInstanceAndProbe(JNIEnv* env) {
     // 请求清单:两个 KHR 是 Android+GLES 渲染的硬前提;其余按可用性选。
     // PICO 厂商扩展:凡可用的全部启用(不调用,只为让 blend mode/能力枚举
     // 反映完整状态,并把结论记录下来)。
+    // P2 批次二新增(均非必需,未启用时对应子项 loudly 降级停用):
+    //   注视点 = FB_foveation + FB_foveation_configuration + FB_swapchain_update_state
+    //   深度层 = KHR_composition_layer_depth(S0 dump:44 行确认 runtime 可用)
+    //   挥手   = EXT_hand_tracking(xr_input.cpp xrHandSetup 探测①;手势波检测全链路)
+    //   字幕   = KHR_android_surface_swapchain(xr_subtitle.cpp;XR_SUBTITLE_PANEL)
     std::vector<const char*> enabled;
-    const std::array<const char*, 5> wanted = {
+    // ⚠ 手部追踪(2026-11-14 重新启用):此前 A/B「启用=手柄点击全灭」的结论
+    //   是在 multi-suggest 替换 bug(绑定只剩 4 条 value)的坏状态下测的,被
+    //   污染不可信。绑定改为单次全量合并后重测互斥假设;若真机确认互斥,再
+    //   摘除并以 FeatureFlags 定去留(挥手手势依赖本扩展)。
+    const std::array<const char*, 11> wanted = {
             XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,   // 必需
             XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME,          // 必需
             XR_EXT_DEBUG_UTILS_EXTENSION_NAME,
             XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME,
             XR_FB_PASSTHROUGH_EXTENSION_NAME,                // §3.5 候选 2
+            XR_FB_FOVEATION_EXTENSION_NAME,                  // P2 固定注视点
+            XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME,    // P2 固定注视点(等级参数)
+            XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME,     // P2 注视点 profile 应用路径
+            XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME,   // P2 深度层位置重投影
+            XR_EXT_HAND_TRACKING_EXTENSION_NAME,             // P2 挥手回应(手部关节)
+            XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME, // P2 字幕/聊天面板 quad 层
     };
-    std::vector<bool> required = {true, true, false, false, false};
+    std::vector<bool> required = {true, true, false, false, false, false, false, false,
+                                  false, false, false};
     for (size_t i = 0; i < wanted.size(); ++i) {
         if (hasExtension(wanted[i])) {
             enabled.push_back(wanted[i]);
@@ -205,6 +221,24 @@ void xrCreateInstanceAndProbe(JNIEnv* env) {
             hasExtension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) &&
             std::find(enabled.begin(), enabled.end(),
                       XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) != enabled.end();
+
+    // P2 批次二:注视点/深度层扩展启用状态落日志(可用≠已启用,以 enabled 为准)
+    {
+        auto isEnabled = [&enabled](const char* n) {
+            return std::find(enabled.begin(), enabled.end(), n) != enabled.end();
+        };
+        const bool f = isEnabled(XR_FB_FOVEATION_EXTENSION_NAME);
+        const bool fc = isEnabled(XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME);
+        const bool fu = isEnabled(XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME);
+        const bool d = isEnabled(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
+        const bool h = isEnabled(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+        const bool s = isEnabled(XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME);
+        LOGI("  P2 扩展启用状态:固定注视点=%s(FB_foveation=%d foveation_configuration=%d "
+             "swapchain_update_state=%d)深度层=%s(composition_layer_depth=%d)挥手=%s"
+             "(hand_tracking=%d)字幕=%s(surface_swapchain=%d;0=未启用子项降级)",
+             (f && fc && fu) ? "✓" : "✗", (int)f, (int)fc, (int)fu, d ? "✓" : "✗", (int)d,
+             h ? "✓" : "✗", (int)h, s ? "✓" : "✗", (int)s);
+    }
 
 
     // debug messenger:能拿到 runtime 的校验/告警信息(EXT 函数走 GetProcAddr)

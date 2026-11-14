@@ -12,6 +12,12 @@ import android.media.AudioTrack
  * Stop semantics match AIRI's playback manager: `stopAll` clears the waiting
  * queue and pauses+flushes the active track from the calling thread (instant
  * silence), after which the writer loop unwinds and reports the interruption.
+ *
+ * 空间音频 v1（docs/xr-openxr-feasibility.md §5）：[spatialEnabled] +
+ * [spatialPose] 同时就位时按 `CHANNEL_OUT_STEREO` 建 track、写循环按块做
+ * 等功率声像+距离衰减（[SpatialPan]）；任一缺席 = 现行单声道路径逐位不变。
+ * PCM 语义不变——[PlaybackItem.pcm] 恒为 mono 16-bit，立体声化只发生在写入
+ * 面（一 mono 帧 → 一 L/R 帧，不复制不丢弃，帧数口径不变）。
  */
 class AudioTrackPlaybackQueue : PlaybackQueue {
 
@@ -23,6 +29,21 @@ class AudioTrackPlaybackQueue : PlaybackQueue {
     private var writer: Thread? = null
     @Volatile private var stopRequested = false
     @Volatile private var released = false
+
+    // ── 空间音频 v1（§5；xrapp 宿主在 XRFeatureFlags.XR_SPATIAL_AUDIO=true 时
+    //    把本队列注入 AvatarSession(playbackQueue=)，并经主线程 tick 喂位姿。
+    //    手机路径从不触碰这两个字段——false / 未喂位姿 = 现行单声道逐位不变）──
+
+    /** 空间化总开关（装配期一次，不运行中翻转）；false = 恒走现行单声道路径。 */
+    @Volatile var spatialEnabled: Boolean = false
+
+    /**
+     * 「虚拟人头相对用户头」的方位/距离快照（§5 原文：方位由主线程 tick 写入
+     * `@Volatile` 字段）。主线程 tick 每次构造新的不可变 [SpatialPan.Pose]
+     * 发布（整读整用，无撕裂）；写循环**每块**现读做声像。null = 尚未喂过，
+     * 起 item 按现行单声道播（未定位不立体声化）。
+     */
+    @Volatile var spatialPose: SpatialPan.Pose? = null
 
     private object NoPlayback : ActivePlayback {
         override val item get() = throw IllegalStateException("no active playback")
@@ -137,7 +158,11 @@ class AudioTrackPlaybackQueue : PlaybackQueue {
     }
 
     private fun playItem(item: PlaybackItem) {
-        val track = createTrack(item.sampleRateHz) ?: run {
+        // 通道数按 item 起播瞬间定死（整段必须一致，中途换配置会撕裂流）：
+        // 开关 on 且位姿已喂 → 立体声按块声像；否则现行单声道。增益在写循环
+        // 内每块重读 @Volatile 位姿（§5「写循环里每一块按方位角做声像」）。
+        val stereo = spatialEnabled && spatialPose != null
+        val track = createTrack(item.sampleRateHz, stereo) ?: run {
             listener?.onPlaybackEnded(item) // treat as failed-silent end
             return
         }
@@ -145,11 +170,15 @@ class AudioTrackPlaybackQueue : PlaybackQueue {
         activePlayback = playback
         listener?.onPlaybackStarted(item)
 
+        val chunkFrames = 4096
+        // 立体声块缓冲/增益表整 item 复用（单声道路径不分配，保持现状零开销）
+        val stereoBlock = if (stereo) ShortArray(chunkFrames * 2) else null
+        val panGains = if (stereo) FloatArray(2) else null
+
         var interrupted = false
         try {
             track.play()
             val pcm = item.pcm
-            val chunkFrames = 4096
             var offset = 0
             while (offset < pcm.size) {
                 if (stopRequested || released) {
@@ -157,9 +186,18 @@ class AudioTrackPlaybackQueue : PlaybackQueue {
                     break
                 }
                 val n = minOf(chunkFrames, pcm.size - offset)
-                val written = track.write(pcm, offset, n, AudioTrack.WRITE_BLOCKING)
+                val written = if (stereo) {
+                    writeStereoBlock(track, pcm, offset, n, stereoBlock!!, panGains!!)
+                } else {
+                    track.write(pcm, offset, n, AudioTrack.WRITE_BLOCKING)
+                }
                 if (written < 0) break
-                offset += written
+                // 单声道：write 计数 = 帧。立体声：write 计数 = short，而一 mono
+                // 帧 → 一 L/R 帧（不复制不丢弃）→ playbackHead 的帧数口径不变，
+                // 口型时钟（positionSeconds）不受影响（§5 原文约束）。立体声
+                // write 返回恒偶（帧=4 字节），奇数只可能是通道错配，按失败断。
+                if (stereo && (written and 1) != 0) break
+                offset += if (stereo) written shr 1 else written
             }
             if (!interrupted) {
                 // WRITE_BLOCKING returning only means the PCM reached the track's
@@ -226,10 +264,46 @@ class AudioTrackPlaybackQueue : PlaybackQueue {
         }
     }
 
-    private fun createTrack(sampleRateHz: Int): AudioTrack? = try {
+    /**
+     * 立体声块：mono 帧 `[offset, offset+frames)` 按当前方位铺成 L/R 帧写入
+     * [track]。增益每块现读 [spatialPose]（§5 每块声像；极小概率在此间隙被
+     * 清空 = 用居中缺省过渡，不崩）。一 mono 帧 → 一 L/R 帧，产出帧数与 mono
+     * 相同 → playbackHead / drainPlayback / positionSeconds 口径全不变。
+     * 返回 [AudioTrack.write] 的 **short** 计数（立体声下 ≠ 帧数，调用方折算）。
+     */
+    private fun writeStereoBlock(
+        track: AudioTrack,
+        pcm: ShortArray,
+        offset: Int,
+        frames: Int,
+        block: ShortArray,
+        gains: FloatArray,
+    ): Int {
+        val pose = spatialPose ?: SpatialPan.Pose.CENTER
+        SpatialPan.gains(pose, gains)
+        var o = 0
+        for (i in 0 until frames) {
+            val s = pcm[offset + i]
+            // 增益 ∈ [0,1]（SpatialPan.gains 保证）→ 乘积不越 Short 界；coerce
+            // 是对浮点边界的显式护栏。toInt() 向零取整，两侧对称无直流偏置。
+            block[o++] = (s * gains[0]).toInt().coerceIn(-32768, 32767).toShort()
+            block[o++] = (s * gains[1]).toInt().coerceIn(-32768, 32767).toShort()
+        }
+        return track.write(block, 0, frames * 2, AudioTrack.WRITE_BLOCKING)
+    }
+
+    /**
+     * [stereo] = false 与空间化收口前**逐位一致**（CHANNEL_OUT_MONO、同参同序
+     * 同缓冲公式）；true = §5 空间音频 v1 的 CHANNEL_OUT_STEREO——其余参数同
+     * 公式。注：立体声帧 4 字节，同字节缓冲的时长减半（~0.1-0.3s → 减半），
+     * WRITE_BLOCKING 节拍与 drain 的 20ms 轮询容差不受影响。
+     */
+    private fun createTrack(sampleRateHz: Int, stereo: Boolean): AudioTrack? = try {
+        val channelMask =
+            if (stereo) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRateHz,
-            AudioFormat.CHANNEL_OUT_MONO,
+            channelMask,
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(4096)
         AudioTrack(
@@ -240,7 +314,7 @@ class AudioTrackPlaybackQueue : PlaybackQueue {
             AudioFormat.Builder()
                 .setSampleRate(sampleRateHz)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .setChannelMask(channelMask)
                 .build(),
             minBuf * 2,
             AudioTrack.MODE_STREAM,

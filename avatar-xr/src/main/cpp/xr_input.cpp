@@ -1,6 +1,9 @@
 // xr_input.cpp —— 契约 B 手柄输入:动作集 "player" + 动作
 //   primary(按钮 click,PTT 用)、trigger、grip、joystick(x/y)、
 //   handPose(左右手 aim pose 空间,−Z=指向;指地走射线按此语义求交)。
+// P2 手部追踪(XR_EXT_hand_tracking):双手 26 关节每帧采样投 Kotlin,
+//   挥手判定(抬手+掌心摆动)在 Kotlin 状态机 XrHandWaveDetector(纯 JVM 可单测);
+//   三级探测失败一律降级到手柄模式,日志前缀 [XR-HAND],绝不静默。
 //
 // 探测与绑定(docs/xr-openxr-feasibility.md §4.3 "xr_input.cpp:动作集(扳机、握把、
 // A 键、摇杆、手柄位姿)"):
@@ -15,19 +18,22 @@
 //      runtime 实际生效的 profile(顶层路径),手柄识别/profile 变更时打日志
 //      ——按钮实体最终以这个 dump 为准(契约 B 注释)。
 //
-// 分工:C++ 每帧轮询(xrSyncActions → xrGetActionState*)只取**原始状态**,
-// 经 JNI 投给 Kotlin 侧 XrInputDispatcher——按下/松开事件沿、事件分发、
-// 监听者异常隔离都在 Kotlin(纯 JVM,可单测)。
+// 分工:C++ 每帧轮询(xrSyncActions → xrGetActionState*、xrLocateHandJointsEXT)
+// 只取**原始状态**,经 JNI 投给 Kotlin 侧 XrInputDispatcher——按下/松开事件沿、
+// 事件分发、手势状态机、监听者异常隔离都在 Kotlin(纯 JVM,可单测)。
 //
 // 平台坑对齐(docs/xr-s0-jitter-debug-handoff.md §3):
-//   - 降级:动作集/绑定/attach 任一失败 → LOGE 明确原因 + 停用输入,会话/渲染照常;
-//   - 枚举类调用(xrPathToString 等)一律两段式,不赌 capacity;
+//   - 降级:动作集/绑定/attach 任一失败 → LOGE 明确原因 + 停用手柄输入,会话/渲染
+//     照常;手部追踪三级探测任一失败 → 停用手部,手柄照常(两条路径互相独立);
+//   - 枚举类调用(xrPathToString 等)一律两段式,不赌 capacity;手部关节数组的
+//     XR_HAND_JOINT_COUNT_EXT 是编译期常量,非 capacity 协商型,无此坑(见 xr_common.h);
 //   - 回调都发生在 XR 线程的 JNI 调用栈内(线程已 attach,env 直接可用);
 //     若未来从非 JNI 线程回调,须先 AttachCurrentThread(JavaVM 在 app().vm);
 //   - 监听者异常双层兜底:Kotlin dispatcher 内 try-catch + C++ 每次调用后
 //     ExceptionCheck/Clear,外加轮询整体 try-catch,任何异常不进渲染主链路。
 #include "xr_common.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 
@@ -81,6 +87,14 @@ void checkPending(JNIEnv* env) {
     }
 }
 
+// 每次 JNI 回调后兜底(手部通道):同 checkPending,日志区分来源
+void checkPendingHand(JNIEnv* env) {
+    if (env->ExceptionCheck()) {
+        LOGE("[XR-HAND] 分发回调抛出异常(已清除,渲染主链路不受影响)");
+        env->ExceptionClear();
+    }
+}
+
 // ── 分发器引用换手(原子指针 + 退役延迟回收)────────────────────────────────
 XrInputDispatcherRef* createDispatcherRef(JNIEnv* env, jobject d) {
     auto* ref = new XrInputDispatcherRef();
@@ -89,7 +103,17 @@ XrInputDispatcherRef* createDispatcherRef(JNIEnv* env, jobject d) {
     ref->mDispatchButton = env->GetMethodID(cls, "dispatchButton", "(IIZZ)V");
     ref->mDispatchJoystick = env->GetMethodID(cls, "dispatchJoystick", "(IZFF)V");
     ref->mDispatchPose = env->GetMethodID(cls, "dispatchPose", "(IZFFFFFFF)V");
+    // P2 手部通道:缺方法只停手部追踪,不影响手柄(与旧分发器向后兼容)。
+    // ⚠ 描述符必须与 Kotlin 实际签名逐字一致:dispatchHandJoints(Int, Boolean,
+    //   Boolean, Int, FloatArray) = (IZZI[F)V——此前写成 (IIZZI[F)V 多一个 I,
+    //   GetMethodID 恒失败,手部通道整段哑火(2026-11-13 真机定位)。
+    ref->mDispatchHandJoints = env->GetMethodID(cls, "dispatchHandJoints", "(IZZI[F)V");
     env->DeleteLocalRef(cls);
+    if (ref->mDispatchHandJoints == nullptr) {
+        LOGW("[XR-HAND] XrInputDispatcher 缺少 dispatchHandJoints 方法 → "
+             "手部追踪事件通道停用(手柄路径照常)");
+        env->ExceptionClear();
+    }
     if (ref->mDispatchButton == nullptr || ref->mDispatchJoystick == nullptr ||
         ref->mDispatchPose == nullptr) {
         LOGE("[XR-INPUT] XrInputDispatcher 缺少 dispatchButton/dispatchJoystick/"
@@ -193,10 +217,18 @@ int suggestBindings() {
 
     // ── ② 探测 PICO 自有 profile(契约:primary 优先右手 A/B 类,次选 X/Y)。
     //    PICO OpenXR 文档已知名 = pico/neo3_controller(Pico 4 手柄同用)。
-    //    全量集任何一条路径不被认就整组被拒 → 落 KHR 风格保守集再试。
+    //    ⚠⚠ 同一 profile 多次 xrSuggestInteractionProfileBindings 是「整组替换」
+    //    语义,不是按 (action,路径) 对合并!批次二曾把 B/Y 追加(2 条)与 value
+    //    备用(4 条)各自独立 suggest,每次都把上一组整组换掉——最终生效的只剩
+    //    最后一次的小集合,活/死动作逐会话轮换(primary 活=其余死 ↔ value 活=
+    //    其余死),2026-11-14 isActive 仪表+三会话历史对拍实锤。因此 neo3 必须
+    //    单次 suggest 装下全部动作(B/Y 与 value 的路径此前各自 OK 被接受过,
+    //    合并 18 条的逐条路径均为 runtime 已认)。
     std::vector<BindEntry> picoFull = {
             {in.primaryAction, "/user/hand/right/input/a/click"},   // 右手 A = primary(PTT)
-            {in.primaryAction, "/user/hand/left/input/x/click"},    // 左手 X = primary
+            {in.primaryAction, "/user/hand/right/input/b/click"},   // 右手 B(同效)
+            {in.primaryAction, "/user/hand/left/input/x/click"},    // 左手 X(同效)
+            {in.primaryAction, "/user/hand/left/input/y/click"},    // 左手 Y(同效)
             {in.triggerAction, "/user/hand/left/input/trigger/click"},
             {in.triggerAction, "/user/hand/right/input/trigger/click"},
             {in.gripAction, "/user/hand/left/input/squeeze/click"},
@@ -207,6 +239,10 @@ int suggestBindings() {
             {in.joystickAction, "/user/hand/right/input/thumbstick/y"},
             {in.poseAction, "/user/hand/left/input/aim/pose"},
             {in.poseAction, "/user/hand/right/input/aim/pose"},
+            {in.triggerValueAction, "/user/hand/left/input/trigger/value"},  // value 备用:
+            {in.triggerValueAction, "/user/hand/right/input/trigger/value"}, // 模拟量>0.5
+            {in.gripValueAction, "/user/hand/left/input/squeeze/value"},     // 折算按下,
+            {in.gripValueAction, "/user/hand/right/input/squeeze/value"},    // 与 click 取或
     };
     std::vector<BindEntry> picoConservative = {
             {in.primaryAction, "/user/hand/left/input/menu/click"},
@@ -219,27 +255,14 @@ int suggestBindings() {
             {in.poseAction, "/user/hand/right/input/aim/pose"},
     };
     const char* picoProfile = "/interaction_profiles/pico/neo3_controller";
-    if (suggestSingleProfile(picoProfile, "PICO 全量(A/X+摇杆)", picoFull) == 1) {
+    if (suggestSingleProfile(picoProfile, "PICO 全量(单次合并 18 条)", picoFull) == 1) {
         bound++;
+        LOGI("[XR-INPUT] PICO 全量单次合并就位:A/B/X/Y+trigger/squeeze click+value+摇杆+aim pose");
     } else if (suggestSingleProfile(picoProfile, "PICO 保守(KHR 风格)", picoConservative) == 1) {
         bound++;
-        LOGW("[XR-INPUT] PICO profile 只吃保守集:joystick/A/B 不可用,primary=menu、trigger=select");
+        LOGW("[XR-INPUT] PICO profile 只吃保守集:joystick/A/B/value 不可用,primary=menu、trigger=select");
     } else {
         LOGW("[XR-INPUT] PICO 自有 profile(%s)两套绑定全被拒", picoProfile);
-    }
-
-    // ── ②b B/Y 并入 primary(真机 R3 用户反馈:只绑 A/X 时按 B/Y 无反应,
-    //    「PTT 不灵」错觉)。单独一次 suggest:OpenXR 同 profile 多次 suggest
-    //    按 (action,路径) 对合并,不同路径绑同一 action = 任一源激活都触发;
-    //    本组若被拒不影响上面已就位的绑定,零回归。
-    std::vector<BindEntry> picoAltPrimary = {
-            {in.primaryAction, "/user/hand/right/input/b/click"},
-            {in.primaryAction, "/user/hand/left/input/y/click"},
-    };
-    if (suggestSingleProfile(picoProfile, "PICO B/Y 追加 primary", picoAltPrimary) == 1) {
-        LOGI("[XR-INPUT] B/Y 已并入 primary(PTT 双键:A/B、X/Y 任一触发)");
-    } else {
-        LOGW("[XR-INPUT] B/Y 追加被拒,PTT 保持 A/X 单键");
     }
 
     // ── ③ 兼容候选:oculus/touch_controller(部分 PICO OS 版本认它)。
@@ -288,10 +311,272 @@ void dumpCurrentProfiles(JNIEnv* env) {
     (void)env;
 }
 
+// profile 变更监控(诊断仪表,2026-11-13 手柄输入失效排查引入):PICO 在
+// 手柄/手部模式间互切会静默换 interaction profile,动作 isActive 随之整体
+// 翻转——每 90 帧比对一次,只在与上次记录不同(含首次)时打一条日志。
+void watchProfileChanges(JNIEnv* env) {
+    XrInputState& in = app().input;
+    if ((++in.profileWatchSeq % 90) != 0) return;
+    for (int hand = 0; hand < 2; ++hand) {
+        XrInteractionProfileState st{XR_TYPE_INTERACTION_PROFILE_STATE};
+        XrResult r = xrGetCurrentInteractionProfile(app().session, in.handPath[hand], &st);
+        if (XR_FAILED(r)) continue;
+        if (st.interactionProfile == in.lastWatchedProfile[hand]) continue;
+        LOGI("[XR-INPUT] profile 变更 [%s]: %s → %s",
+             hand == 0 ? "left" : "right",
+             in.lastWatchedProfile[hand] == XR_NULL_PATH ? "(首次)" : pathToString(in.lastWatchedProfile[hand]).c_str(),
+             pathToString(st.interactionProfile).c_str());
+        in.lastWatchedProfile[hand] = st.interactionProfile;
+    }
+    (void)env;
+}
+
+// ── P2 手部追踪(XR_EXT_hand_tracking)─────────────────────────────────────────
+// 探测三级全过才 enabled(见 xr_common.h XrHandTrackingState 注释);任何一级
+// 失败只降级停用手部,手柄路径(上面契约 B 全部逻辑)照常,绝不静默假成功。
+
+bool extensionsContain(const std::vector<std::string>& list, const char* name) {
+    return std::find(list.begin(), list.end(), std::string(name)) != list.end();
+}
+
+// 三级探测 + 双手 tracker 创建 + 复用缓冲就位
+void xrHandSetup(JNIEnv* env) {
+    XrInputState& in = app().input;
+    XrHandTrackingState& ht = in.handTracking;
+    try {
+        if (ht.setupAttempted) return;
+        ht.setupAttempted = true;
+
+        // ① 实例扩展:runtime「可用」(availableExtensions)≠「已启用」
+        //    (enabledExtensions 由 xrCreateInstance 的 wanted 清单决定)。
+        //    未启用=该实例上调 xrCreateHandTrackerEXT 必拿 FUNCTION_UNSUPPORTED,
+        //    如实说明原因,降级手柄模式——绝不静默。
+        const char* kExtName = XR_EXT_HAND_TRACKING_EXTENSION_NAME;
+        if (!extensionsContain(app().enabledExtensions, kExtName)) {
+            if (extensionsContain(app().availableExtensions, kExtName)) {
+                LOGW("[XR-HAND] XR_EXT_hand_tracking runtime 可用但实例创建未请求"
+                     "(xr_instance.cpp wanted 清单未含,属集成缺口)→ 手部追踪停用,"
+                     "手柄模式照常");
+            } else {
+                LOGW("[XR-HAND] runtime 不提供 XR_EXT_hand_tracking → 手部追踪停用,"
+                     "手柄模式照常");
+            }
+            return;
+        }
+
+        // ② 系统能力(xrGetSystemProperties 挂扩展结构体查询,只读、可重复调)
+        XrSystemHandTrackingPropertiesEXT htp{XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
+        XrSystemProperties props{XR_TYPE_SYSTEM_PROPERTIES};
+        props.next = &htp;
+        XrResult r = xrGetSystemProperties(app().instance, app().systemId, &props);
+        if (XR_FAILED(r)) {
+            LOGW("[XR-HAND] xrGetSystemProperties(挂 HandTrackingProperties)失败:%s → "
+                 "手部追踪停用,手柄模式照常", xrResultName(r));
+            return;
+        }
+        ht.systemSupports = htp.supportsHandTracking != XR_FALSE;
+        if (!ht.systemSupports) {
+            LOGW("[XR-HAND] 系统属性 supportsHandTracking=false → 手部追踪停用,手柄模式照常");
+            return;
+        }
+
+        // ③ 扩展函数指针(xrGetInstanceProcAddr;扩展未启用时拿不到)
+        PFN_xrVoidFunction p = nullptr;
+        struct FnDef { const char* name; PFN_xrVoidFunction* out; };
+        FnDef fns[3] = {
+                {"xrCreateHandTrackerEXT", reinterpret_cast<PFN_xrVoidFunction*>(&ht.pfnCreateTracker)},
+                {"xrDestroyHandTrackerEXT", reinterpret_cast<PFN_xrVoidFunction*>(&ht.pfnDestroyTracker)},
+                {"xrLocateHandJointsEXT", reinterpret_cast<PFN_xrVoidFunction*>(&ht.pfnLocateJoints)},
+        };
+        for (const auto& f : fns) {
+            if (XR_FAILED(xrGetInstanceProcAddr(app().instance, f.name, &p)) || p == nullptr) {
+                LOGW("[XR-HAND] xrGetInstanceProcAddr(%s) 失败 → 手部追踪停用,手柄模式照常", f.name);
+                return;
+            }
+            *f.out = p;
+            p = nullptr;
+        }
+
+        // 双手 tracker(XR_HAND_JOINT_SET_DEFAULT_EXT=26 关节)
+        for (int h = 0; h < 2; ++h) {
+            XrHandTrackerCreateInfoEXT ci{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
+            ci.hand = (h == 0) ? XR_HAND_LEFT_EXT : XR_HAND_RIGHT_EXT;
+            ci.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+            XrResult cr = ht.pfnCreateTracker(app().session, &ci, &ht.tracker[h]);
+            if (XR_FAILED(cr)) {
+                LOGW("[XR-HAND] xrCreateHandTrackerEXT(%s) 失败:%s → 手部追踪停用,手柄模式照常",
+                     h == 0 ? "left" : "right", xrResultName(cr));
+                return;
+            }
+        }
+
+        // 复用缓冲:26 关节本体制 + Java 堆投递数组(GlobalRef,teardown 回收)
+        for (int h = 0; h < 2; ++h) {
+            ht.joints[h].assign(XR_HAND_JOINT_COUNT_EXT, XrHandJointLocationEXT{});
+            jfloatArray arr = env->NewFloatArray((jsize)kHandDataFloats);
+            if (arr == nullptr) {
+                LOGW("[XR-HAND] NewFloatArray(%zu) 失败 → 手部追踪停用,手柄模式照常",
+                     kHandDataFloats);
+                env->ExceptionClear();
+                return;
+            }
+            ht.jointDataJava[h] = static_cast<jfloatArray>(env->NewGlobalRef(arr));
+            env->DeleteLocalRef(arr);
+        }
+
+        ht.enabled = true;
+        LOGI("[XR-HAND] 手部追踪就绪:双手 tracker OK,关节数=%u,基准空间=%s(米制,"
+             "与手柄 aim pose 同源),挥手判定(抬手+掌心摆动+防抖)在 Kotlin 状态机",
+             (unsigned)XR_HAND_JOINT_COUNT_EXT, app().worldSpaceName);
+    } catch (...) {
+        LOGE("[XR-HAND] 手部初始化异常 → 手部追踪停用(手柄/渲染不受影响)");
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        ht.enabled = false;
+    }
+}
+
+// 每帧双手采样:头部参照(VIEW 空间原点)+ 26 关节 × [pos3+quat4+radius1]
+// 打包投 Kotlin。定位失败/未跟踪照投(tracking=false)= Kotlin 状态机的
+// 「手丢失」清窗信号(与手柄 isActive=false 清理卡住按下同款纪律);
+// 每帧失败只告警一次/手,轮询异常整体吞掉,绝不进渲染主链路。
+void xrHandPoll(JNIEnv* env, XrTime displayTime) {
+    XrHandTrackingState& ht = app().input.handTracking;
+    if (!ht.enabled) return;
+    XrInputDispatcherRef* d = app().input.dispatcher.load(std::memory_order_acquire);
+    if (d == nullptr || d->mDispatchHandJoints == nullptr) return;
+    try {
+        // 头部参照:抬手判定用「腕高 − 头高」,VIEW 空间原点=头,定位到
+        // worldSpace(与 views/手柄位姿同一预测显示时刻,STAGE/LOCAL 米制)
+        bool headValid = false;
+        float head[3] = {0.0f, 0.0f, 0.0f};
+        if (app().viewSpace != XR_NULL_HANDLE && app().worldSpace != XR_NULL_HANDLE) {
+            XrSpaceLocation hl{XR_TYPE_SPACE_LOCATION};
+            XrResult hr = xrLocateSpace(app().viewSpace, app().worldSpace, displayTime, &hl);
+            constexpr XrSpaceLocationFlags kValid =
+                    XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            if (XR_SUCCEEDED(hr) && (hl.locationFlags & kValid) == kValid) {
+                headValid = true;
+                head[0] = hl.pose.position.x;
+                head[1] = hl.pose.position.y;
+                head[2] = hl.pose.position.z;
+            }
+        }
+
+        for (int h = 0; h < 2; ++h) {
+            if (ht.tracker[h] == XR_NULL_HANDLE) continue;
+            XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+            li.baseSpace = app().worldSpace;
+            li.time = displayTime;
+            XrHandJointLocationsEXT locs{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+            locs.isActive = XR_FALSE;
+            locs.jointCount = XR_HAND_JOINT_COUNT_EXT;
+            locs.jointLocations = ht.joints[h].data();
+            XrResult r = ht.pfnLocateJoints(ht.tracker[h], &li, &locs);
+            const bool ok = XR_SUCCEEDED(r) && locs.isActive != XR_FALSE;
+            if (XR_FAILED(r) && !ht.locateWarned[h]) {
+                ht.locateWarned[h] = true;
+                LOGW("[XR-HAND] xrLocateHandJointsEXT(%s) 失败:%s(每手只告警一次,"
+                     "降级为该手丢失,Kotlin 状态机清窗)", h == 0 ? "left" : "right",
+                     xrResultName(r));
+            }
+            // 关节有效位:bit j = 腕/掌等第 j 关节位置+朝向均 VALID(Kotlin 状态机
+            // 只读 PALM/WRIST 两位,其余仍全量投递供后续手势扩充)
+            uint32_t jointFlags = 0;
+            if (ok) {
+                constexpr XrSpaceLocationFlags kJointValid =
+                        XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+                for (uint32_t j = 0; j < XR_HAND_JOINT_COUNT_EXT; ++j) {
+                    if ((ht.joints[h][j].locationFlags & kJointValid) == kJointValid)
+                        jointFlags |= (1u << j);
+                }
+            }
+            // 填复用缓冲:头部 xyz + 每关节 [px,py,pz,qx,qy,qz,qw,radius]
+            float* buf = ht.jointData[h];
+            buf[0] = head[0]; buf[1] = head[1]; buf[2] = head[2];
+            for (uint32_t j = 0; j < XR_HAND_JOINT_COUNT_EXT; ++j) {
+                const XrHandJointLocationEXT& lj = ht.joints[h][j];
+                float* o = buf + kHandHeadFloats + j * kHandJointFloats;
+                o[0] = lj.pose.position.x; o[1] = lj.pose.position.y; o[2] = lj.pose.position.z;
+                o[3] = lj.pose.orientation.x; o[4] = lj.pose.orientation.y;
+                o[5] = lj.pose.orientation.z; o[6] = lj.pose.orientation.w;
+                o[7] = lj.radius;
+            }
+            if (ok) {
+                ht.framesLocated[h]++;
+                if (ht.framesLocated[h] == 1) {  // 首帧 dump:关节坐标量纲一眼核对(S0 能力 dump 风格)
+                    const float* w = buf + kHandHeadFloats + XR_HAND_JOINT_WRIST_EXT * kHandJointFloats;
+                    const float* pm = buf + kHandHeadFloats + XR_HAND_JOINT_PALM_EXT * kHandJointFloats;
+                    LOGI("[XR-HAND] %s 首帧关节样本:head=(%.2f,%.2f,%.2f) wrist=(%.2f,%.2f,%.2f) "
+                         "palm=(%.2f,%.2f,%.2f) jointFlags=0x%x",
+                         h == 0 ? "left" : "right",
+                         head[0], head[1], head[2], w[0], w[1], w[2], pm[0], pm[1], pm[2],
+                         (unsigned)jointFlags);
+                }
+            }
+            jfloatArray arr = ht.jointDataJava[h];
+            if (arr == nullptr) continue;
+            env->SetFloatArrayRegion(arr, 0, (jsize)kHandDataFloats, buf);
+            env->CallVoidMethod(d->obj, d->mDispatchHandJoints,
+                                (jint)h,
+                                (jboolean)(ok ? JNI_TRUE : JNI_FALSE),
+                                (jboolean)(headValid ? JNI_TRUE : JNI_FALSE),
+                                (jint)jointFlags, arr);
+            checkPendingHand(env);
+        }
+    } catch (...) {
+        LOGE("[XR-HAND] 手部轮询异常(已吞掉,渲染主链路不受影响)");
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+}
+
+// teardown:tracker 先于 xrDestroySession 销毁 + GlobalRef 回收(不依赖 enabled
+// ——setup 中途失败留下的半成品也清干净)
+void xrHandShutdown(JNIEnv* env) {
+    XrHandTrackingState& ht = app().input.handTracking;
+    try {
+        for (int h = 0; h < 2; ++h) {
+            if (ht.tracker[h] != XR_NULL_HANDLE && ht.pfnDestroyTracker != nullptr) {
+                ht.pfnDestroyTracker(ht.tracker[h]);
+                ht.tracker[h] = XR_NULL_HANDLE;
+            }
+        }
+        for (int h = 0; h < 2; ++h) {
+            if (ht.jointDataJava[h] != nullptr) {
+                env->DeleteGlobalRef(ht.jointDataJava[h]);
+                ht.jointDataJava[h] = nullptr;
+            }
+        }
+        for (int h = 0; h < 2; ++h) {
+            ht.joints[h].clear();
+            ht.framesLocated[h] = 0;
+            ht.locateWarned[h] = false;
+        }
+        ht.pfnCreateTracker = nullptr;
+        ht.pfnDestroyTracker = nullptr;
+        ht.pfnLocateJoints = nullptr;
+        ht.enabled = false;
+        ht.setupAttempted = false;
+        ht.systemSupports = false;
+        LOGI("[XR-HAND] 手部追踪资源已销毁(hand trackers + 投递数组)");
+    } catch (...) {
+        LOGE("[XR-HAND] 手部 shutdown 异常(已吞)");
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+}
+
 }  // namespace
 
 // ── 初始化:nativeCreate 里 session 建好之后调用。任何失败只降级。────────────
+// 手柄(契约 B)与手部追踪(P2)两条路径互相独立:任一失败只停自己,
+// 另一条照常——「手部追踪探测失败必须降级到现状(手柄模式照常)」。
+void setupControllerInput(JNIEnv* env);  // 契约 B 手柄初始化(下方定义,主体原样搬移)
 void xrInputSetup(JNIEnv* env) {
+    setupControllerInput(env);
+    xrHandSetup(env);
+}
+
+// 契约 B 手柄初始化(原 xrInputSetup 主体原样搬移,失败语义/日志逐字不变)
+void setupControllerInput(JNIEnv* env) {
     XrInputState& in = app().input;
     try {
         if (in.setupAttempted) return;
@@ -331,6 +616,8 @@ void xrInputSetup(JNIEnv* env) {
                 {XR_ACTION_TYPE_BOOLEAN_INPUT, "grip", "Grip", &in.gripAction},
                 {XR_ACTION_TYPE_VECTOR2F_INPUT, "joystick", "Joystick", &in.joystickAction},
                 {XR_ACTION_TYPE_POSE_INPUT, "hand_pose", "Hand Pose", &in.poseAction},
+                {XR_ACTION_TYPE_FLOAT_INPUT, "trigger_value", "Trigger Value", &in.triggerValueAction},
+                {XR_ACTION_TYPE_FLOAT_INPUT, "grip_value", "Grip Value", &in.gripValueAction},
         };
         for (const auto& def : defs) {
             XrActionCreateInfo ci{XR_TYPE_ACTION_CREATE_INFO};
@@ -346,7 +633,7 @@ void xrInputSetup(JNIEnv* env) {
                 return;
             }
         }
-        LOGI("[XR-INPUT] 动作集 player 创建 OK(5 动作 × 左右手)");
+        LOGI("[XR-INPUT] 动作集 player 创建 OK(7 动作 × 左右手;2 个为 value 备用)");
 
         // 3. 绑定建议(保底 + PICO 探测 + 兼容候选,每个结果落日志)
         const int bound = suggestBindings();
@@ -396,6 +683,10 @@ void xrInputPoll(JNIEnv* env, XrTime displayTime) {
     XrInputState& in = app().input;
     try {
         drainRetired(env);
+        // 手部采样(P2 挥手)放在手柄 early-return 之前:两条路径互相独立,
+        // 手柄初始化失败/停用(early return)不影响手部照常采样;反之亦然。
+        // xrHandPoll 内部 enabled=false 时一查即回,手部停用零开销。
+        xrHandPoll(env, displayTime);
         XrInputDispatcherRef* d = in.dispatcher.load(std::memory_order_acquire);
         if (!in.enabled || d == nullptr) return;
 
@@ -427,6 +718,7 @@ void xrInputPoll(JNIEnv* env, XrTime displayTime) {
         }
 
         // 2. 布尔动作 × 双手 → 原始状态投 Kotlin(事件沿在 XrInputDispatcher 提取)
+        watchProfileChanges(env);
         const XrAction boolActions[3] = {in.primaryAction, in.triggerAction, in.gripAction};
         for (int a = 0; a < 3; ++a) {
             for (int hand = 0; hand < 2; ++hand) {
@@ -440,9 +732,36 @@ void xrInputPoll(JNIEnv* env, XrTime displayTime) {
                                                std::to_string(a) + ") 失败:" + xrResultName(g));
                     continue;
                 }
+                bool active = st.isActive != XR_FALSE;
+                bool pressed = st.currentState != XR_FALSE;
+                // value 备用来源(trigger/grip 独有,2026-11-13):PICO runtime 对
+                // neo3 profile 的 click 绑定可能恒 inactive,此时从模拟量折算;
+                // 与 click 来源取或——两路都活时 click 语义不变,单路活时兜底。
+                // 折算带施密特迟滞(>0.6 锁存/<0.4 释放):模拟量在 0.5 附近抖动
+                // 会连发假按下沿(2026-11-14 真机 5 秒 8 次 REANCHOR 实锤)。
+                XrAction valueAction = XR_NULL_HANDLE;
+                int valueIdx = -1;
+                if (a == 1) { valueAction = in.triggerValueAction; valueIdx = 0; }
+                else if (a == 2) { valueAction = in.gripValueAction; valueIdx = 1; }
+                if (valueAction != XR_NULL_HANDLE) {
+                    XrActionStateGetInfo vi{XR_TYPE_ACTION_STATE_GET_INFO};
+                    vi.action = valueAction;
+                    vi.subactionPath = in.handPath[hand];
+                    XrActionStateFloat fs{XR_TYPE_ACTION_STATE_FLOAT};
+                    if (XR_SUCCEEDED(xrGetActionStateFloat(app().session, &vi, &fs))) {
+                        const bool fActive = fs.isActive != XR_FALSE;
+                        if (fActive) active = true;
+                        if (fActive) {
+                            bool& latched = in.valueLatched[valueIdx][hand];
+                            if (!latched && fs.currentState > 0.6f) latched = true;
+                            else if (latched && fs.currentState < 0.4f) latched = false;
+                            if (latched) pressed = true;
+                        }
+                    }
+                }
                 env->CallVoidMethod(d->obj, d->mDispatchButton, (jint)a, (jint)hand,
-                                    (jboolean)(st.isActive != XR_FALSE),
-                                    (jboolean)(st.currentState != XR_FALSE));
+                                    (jboolean)(active ? JNI_TRUE : JNI_FALSE),
+                                    (jboolean)(pressed ? JNI_TRUE : JNI_FALSE));
                 checkPending(env);
             }
         }
@@ -480,7 +799,17 @@ void xrInputPoll(JNIEnv* env, XrTime displayTime) {
                                            xrResultName(g));
                 continue;
             }
-            if (!st.isActive) continue;  // 手柄未连接/未跟踪:本帧无位姿
+            // isActive 沿打点(与按钮同款):pose 恒 inactive=组合键收不到位姿的
+            // 直接原因,必须可见而不是只表现为「尚无手柄位姿」
+            const bool poseActive = st.isActive != XR_FALSE;
+            if (!in.poseActiveSeen[hand] || poseActive != in.lastPoseActive[hand]) {
+                LOGI("[XR-INPUT] aim pose %s isActive=%s%s",
+                     hand == 0 ? "L" : "R", poseActive ? "true" : "false",
+                     in.poseActiveSeen[hand] ? "(翻转)" : "(首观察)");
+            }
+            in.lastPoseActive[hand] = poseActive;
+            in.poseActiveSeen[hand] = true;
+            if (!poseActive) continue;  // 手柄未连接/未跟踪:本帧无位姿
             XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
             XrResult lr = xrLocateSpace(in.poseSpace[hand], app().worldSpace, displayTime, &loc);
             if (lr == XR_ERROR_SESSION_NOT_RUNNING || lr == XR_ERROR_TIME_INVALID) {
@@ -541,6 +870,9 @@ void xrInputDumpCurrentProfiles(JNIEnv* env) {
 void xrInputShutdown(JNIEnv* env) {
     XrInputState& in = app().input;
     try {
+        // 0. 手部追踪(P2):tracker 先于 xrDestroySession 销毁 + 投递数组回收
+        //    (xrHandShutdown 不依赖 enabled,setup 中途失败的半成品也清干净)
+        xrHandShutdown(env);
         // 1. 分发器引用(当前 + 退役)——先停事件源再销毁 XR 资源
         XrInputDispatcherRef* cur = in.dispatcher.exchange(nullptr, std::memory_order_acq_rel);
         if (cur != nullptr) {
