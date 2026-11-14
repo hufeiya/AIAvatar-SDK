@@ -59,6 +59,9 @@ class MainActivity : Activity() {
     // ── 阶段0 UI 面板 POC(§5.1;XRFeatureFlags.XR_UI_PANEL 总闸)──────────────
     private var uiPanel: UiPanel? = null
 
+    /** 文件选择器可达性探针(阶段2 首日补测;XR_CMD panel probe 触发)。 */
+    private var pickerProbe: XrFilePickerProbe? = null
+
     /** 会话/ASR 协程域(主线程;onDestroy 取消)。 */
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -373,12 +376,15 @@ class MainActivity : Activity() {
             Log.w(TAG, "UI-PANEL: host 未就绪,POC 不装配")
             return
         }
-        val panel = UiPanel(applicationContext, h) { line -> Log.i(TAG, line) }
+        val panel = UiPanel(applicationContext, h, ::chatSummaryLines) { line -> Log.i(TAG, line) }
         uiPanel = panel
         OpenXrHost.uiPanelListener = panel
         inter.panelHook = UiPanelInputBridge(panel, handler) { line -> Log.i(TAG, line) }
+        pickerProbe = XrFilePickerProbe(this, { line -> Log.i(TAG, line) }) {
+            if (host != null) "host=alive" else "host=released"
+        }
         commands?.panelControl = { arg -> panelControl(arg) }
-        Log.i(TAG, "UI-PANEL: POC 装配完成(握把单独长按开/关;XR_CMD panel open|close|toggle|place|state)")
+        Log.i(TAG, "UI-PANEL: 装配完成(握把单独长按开/关;XR_CMD panel open|close|toggle|place|state|probe)")
     }
 
     /** XR_CMD panel 子命令路由(返回回显文本)。 */
@@ -389,8 +395,42 @@ class MainActivity : Activity() {
             "place" -> { p.open(replace = true); p.describe() }
             "close" -> { p.close(); p.describe() }
             "toggle" -> { p.toggleOpen(); p.describe() }
+            "state" -> p.describe() + pickerLine()
+            "probe" -> {
+                val probe = pickerProbe
+                if (probe == null) "探针未装配(XR_UI_PANEL 关?)"
+                else {
+                    probe.probe()
+                    "探针已发起(ACTION_OPEN_DOCUMENT */*);头显端看选择器是否弹出," +
+                        "返回后结果见 logcat PANEL-PICKER 与 panel state。当前: ${probe.describeState()}"
+                }
+            }
             else -> p.describe()
         }
+    }
+
+    /** panel state 追加的文件选择器探针快照(未装配时省略)。 */
+    private fun pickerLine(): String =
+        pickerProbe?.let { " | " + it.describeState() } ?: ""
+
+    /**
+     * 对话页摘要行(UiPanel 进入对话页时取快照;phase/initError/lastError/
+     * lastNotice 与 XR_CMD state 的 brain 行同源,面板不反依赖大脑层)。
+     */
+    private fun chatSummaryLines(): List<String> {
+        val b = brainHost ?: return listOf("brain: 未装配")
+        return listOf(
+            "phase=${b.session?.phase?.value ?: "N/A"} ready=${b.brainReady}",
+            "initError=${b.initError ?: "无"}",
+            "lastError=${b.lastError ?: "无"}",
+            "lastNotice=${b.lastNotice ?: "无"}",
+        )
+    }
+
+    /** 文件选择器探针回传转发(其他请求码原样放行)。 */
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        pickerProbe?.onActivityResult(requestCode, resultCode, data)
     }
 
     private fun toggleOpaqueLayer() {
@@ -446,6 +486,7 @@ class MainActivity : Activity() {
         // 面板 POC:装配缝自清(stop() 内已 quiesce 停写;静态根不留引用链)
         OpenXrHost.uiPanelListener = null
         uiPanel = null
+        pickerProbe = null
         engine?.let { eng ->
             try {
                 eng.destroy()

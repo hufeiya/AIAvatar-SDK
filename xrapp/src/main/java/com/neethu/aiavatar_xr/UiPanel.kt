@@ -11,24 +11,18 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.Editable
-import android.text.InputType
 import android.text.TextWatcher
-import android.text.method.PasswordTransformationMethod
 import android.util.Log
 import android.view.ContextThemeWrapper
-import android.view.Gravity
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
-import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.SeekBar
-import android.widget.Switch
 import android.widget.TextView
 import com.neethu.avatarxr.OpenXrHost
 import com.neethu.avatarxr.XrSubtitleQuadPose
@@ -49,18 +43,21 @@ object XrHeadPoseCache {
 }
 
 /**
- * UI 面板 POC(阶段0,docs/xr-app-feature-port-plan.md §5.1):Android View 树
- * 离屏渲染进 runtime Surface(经 [OpenXrHost.UiPanelListener] 装配缝 →
- * xr_panel.cpp 第二个 XrCompositionLayerQuad),验证「quad + Android Surface」
- * 路线能否承载可交互设置页。POC 过关标准对应(§5.1):按钮/滚动/滑杆/文本框/
- * 中文/焦点全在这一页上;系统输入法可达性做成显式实验(面板 View 不在窗口上,
- * showSoftInput 预期失败——结果如实打日志,系统键盘不弹=预期内,内置键盘兜底)。
+ * UI 面板(阶段2 页签骨架,docs/xr-app-feature-port-plan.md §5.2;渲染机制沿用
+ * 阶段0 POC 定案,结论见 docs/xr-ui-panel-poc.md §2):Android View 树离屏渲染
+ * 进 runtime Surface(经 [OpenXrHost.UiPanelListener] 装配缝 → xr_panel.cpp 第二
+ * 个 XrCompositionLayerQuad),View 树 =「页签栏 + 页容器」,页签清单正本在
+ * [PanelTab](对话/人物/动作表情/设置)。本片页内容:对话 = 会话状态摘要
+ * ([chatSummaryLines] 回调取行文本,聊天展示仍由 SubtitlePanel 独立 quad 承担,
+ * 不做聊天列表);人物/动作表情 = 占位(阶段3/4 接入);设置 = shell 占位
+ * (分片3 填表单)。POC 验证控件(按钮 A/▲▼/滑杆/测试开关/IME 实验编辑框)
+ * 已删除,其结论固定在 poc 文档 §2。
  *
  * 纪律(与 SubtitlePanel 同源,差异处注明):
  * - View 创建/measure/layout/dispatchTouchEvent/draw 全在**主线程**(View 非线程
  *   安全;lockCanvas 与字幕一样线程无关);
- * - 变化驱动绘制:输入/文本/滑杆/滚动/焦点/hover(量化去抖)才重画,光标焦点
- *   期 500ms 心跳;关闭态(desired=false)停写,不向不显示的层继续写内容;
+ * - 变化驱动绘制:输入/文本/滚动/焦点/hover(量化去抖)才重画,光标焦点期
+ *   500ms 心跳;关闭态(desired=false)停写,不向不显示的层继续写内容;
  * - [quiesceBeforeTeardown] 先于 teardown 停写(spec STOPPING 约束,OpenXrHost
  *   .stop() 主线程同步调用);
  * - 打开=世界锁定布置:读 [XrHeadPoseCache] 最新头部位姿,XrSubtitleQuadPose
@@ -73,6 +70,11 @@ object XrHeadPoseCache {
 class UiPanel(
     private val appContext: Context,
     private val host: OpenXrHost,
+    /**
+     * 对话页摘要行(构造注入;进入对话页时取快照)。MainActivity 侧从
+     * XrBrainHost 读 phase/initError/lastError/lastNotice,面板不反依赖大脑层。
+     */
+    private val chatSummaryLines: () -> List<String>,
     private val log: (String) -> Unit,
 ) : OpenXrHost.UiPanelListener {
 
@@ -109,14 +111,28 @@ class UiPanel(
 
     // ── 主线程 UI 状态 ─────────────────────────────────────────────────────────
     private var root: PanelRoot? = null
+
+    /** 当前页(页签点击/导航切页;面板打开落在 [PanelTab.first])。 */
+    private var currentTab: PanelTab = PanelTab.first()
+
+    /** 各页滚动容器(visibility=当前页 VISIBLE,其余 GONE;摇杆滚动滚当前页)。 */
+    private val pageScrolls = HashMap<PanelTab, PanelScroll>()
+
+    /** 页签按钮(切页刷选中态;关闭时按压态复位)。 */
+    private val tabButtons = HashMap<PanelTab, Button>()
+
+    /** 内置键盘(系统 IME 不可达的唯一输入路径;按需显隐,见 [updateKeyboardVisibility])。 */
+    private var keyboardBox: LinearLayout? = null
+
+    /** 对话页摘要文本(进入该页时经 [chatSummaryLines] 刷新快照)。 */
+    private var chatSummaryView: TextView? = null
+
+    /** 当前页滚动容器(dispatchScroll 目标;切页时更新)。 */
     private var scroller: ScrollView? = null
     private val editors = ArrayList<EditText>()
     private var activeEditor: EditText? = null
     private var hoverX = -1f
     private var hoverY = -1f
-    private var buttonClicks = 0
-    private var imeAttempts = 0
-    private var imeLastResult: String = "-"
 
     private val blinkTick = object : Runnable {
         override fun run() {
@@ -183,6 +199,7 @@ class UiPanel(
         host.setUiPanelQuadPose(q.px, q.py, q.pz, q.qx, q.qy, q.qz, q.qw)
         isOpen = true
         host.setUiPanelDesired(true)
+        if (currentTab == PanelTab.CHAT) refreshChatSummary()  // 打开即取最新快照
         layoutTree()
         markDirty()
         log("UI-PANEL: 已打开 @ (%.2f,%.2f,%.2f)m yaw-billboard %.0f°,世界锁定".format(
@@ -194,7 +211,10 @@ class UiPanel(
         if (!isOpen) return
         isOpen = false
         host.setUiPanelDesired(false)
-        clearEditorFocus()
+        clearEditorFocus()          // 内含键盘随焦点隐藏
+        root?.let { resetPressState(it) }  // 手势中途关闭 UP 不来:按压态整体复位
+        hoverX = -1f                // 准星随面板收起,重开不留旧命中点
+        hoverY = -1f
         log("UI-PANEL: 已关闭(desired=false,层停挂,资源保留)")
     }
 
@@ -202,15 +222,15 @@ class UiPanel(
         if (isOpen) close() else open()
     }
 
-    /** state 快照一行(XR_CMD panel state)。 */
+    /** state 快照一行(XR_CMD panel state;页签回显与页签栏/导航共用 [PanelTab])。 */
     fun describe(): String {
         val p = placement
-        return "open=$isOpen surface=${surfaceSize.first}×${surfaceSize.second} " +
+        return "open=$isOpen tab=${currentTab.label}(id=${currentTab.name}) " +
+            "surface=${surfaceSize.first}×${surfaceSize.second} " +
             "draws=$drawCostSummary placement=" + (p?.let {
                 "(%.2f,%.2f,%.2f)m".format(it.px, it.py, it.pz)
             } ?: "未布置") +
-            " clicks=$buttonClicks ime[$imeLastResult] " +
-            "editor=" + (activeEditor?.text?.toString()?.take(12) ?: "-") +
+            " editor=" + (activeEditor?.text?.toString()?.take(12) ?: "-") +
             if (quiesced) " quiesced" else ""
     }
 
@@ -246,7 +266,7 @@ class UiPanel(
         }
     }
 
-    /** 摇杆滚动(像素/事件;正=内容上移)。 */
+    /** 摇杆滚动(像素/事件;正=内容上移;滚当前页)。 */
     fun dispatchScroll(dyPx: Float) {
         ui.post {
             if (quiesced || !isOpen) return@post
@@ -307,7 +327,7 @@ class UiPanel(
         }
     }
 
-    // ── View 树(主线程)───────────────────────────────────────────────────────
+    // ── View 树(主线程):页签栏 + 页容器 ─────────────────────────────────────
 
     private fun buildTreeIfNeeded() {
         if (root != null) return
@@ -324,101 +344,99 @@ class UiPanel(
         r.addView(content, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // 头部:标题 + 状态
-        content.addView(text("面板 POC — 触控/输入法/焦点验证", 34f, COLOR_ACCENT, bold = true))
-        val status = TextView(themed)
-        content.addView(status)
+        content.addView(text("AIAvatar 面板", 34f, COLOR_ACCENT, bold = true))
 
-        // 滚动区(内容超高,强制验证滚动;不拦截子控件拖动——滑杆/编辑框拖动
-        // 不被抢,滚动走摇杆 dispatchScroll)
-        val sv = PanelScroll(themed)
-        val list = LinearLayout(themed).apply { orientation = LinearLayout.VERTICAL }
-        sv.addView(list, ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        content.addView(sv, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        scroller = sv
-
-        list.addView(row { btn, echo ->
-            btn.text = "按钮 A(点我)"
-            btn.clickWhenDetached {
-                buttonClicks++
-                echo.text = "已点 $buttonClicks 次"
-                markDirty()
-            }
-            echo.text = "已点 0 次"
-        })
-
-        // 滚动兜底按钮(摇杆链路未通时,扳机点击即可验证滚动与全面板可达)
-        val scrollLine = LinearLayout(themed).apply { orientation = LinearLayout.HORIZONTAL }
-        fun scrollBtn(label: String, dy: Int) {
-            scrollLine.addView(Button(themed).apply {
-                text = label
+        // 页签栏:4 个 Button,清单/顺序/文案全取 [PanelTab] 正本。点击接线沿用
+        // clickWhenDetached 同款 UP 直调(分离视图 View.post 永不执行,POC §3-3)
+        val tabBar = LinearLayout(themed).apply { orientation = LinearLayout.HORIZONTAL }
+        for (tab in PanelTab.ORDER) {
+            val b = Button(themed).apply {
+                text = tab.label
                 textSize = 26f
-                lightStyle()
-                clickWhenDetached {
-                    scroller?.scrollBy(0, dy)
-                    markDirty()
-                }
-            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                setPadding(0, 10, 0, 10)
+                styleTab(selected = false)
+                clickWhenDetached { switchTab(tab) }
+            }
+            tabButtons[tab] = b
+            tabBar.addView(b, LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(4, 0, 4, 0)
+            })
         }
-        scrollBtn("▲ 上滚", -220)
-        scrollBtn("▼ 下滚", 220)
-        list.addView(scrollLine, LinearLayout.LayoutParams(
+        content.addView(tabBar, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        val seekEcho = text("", 28f, COLOR_TEXT)
-        list.addView(seekEcho)
-        val seek = SeekBar(themed)
-        seek.max = 100
-        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar, value: Int, fromUser: Boolean) {
-                seekEcho.text = "滑杆: $value / 100${if (fromUser) "(射线)" else ""}"
-                markDirty()
-            }
-            override fun onStartTrackingTouch(sb: SeekBar) {}
-            override fun onStopTrackingTouch(sb: SeekBar) {}
-        })
-        seekEcho.text = "滑杆: 0 / 100"
-        list.addView(seek, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            setMargins(0, 16, 0, 8)
-        })
-
-        val switchEcho = text("开关: 关", 28f, COLOR_TEXT)
-        list.addView(switchEcho)
-        val sw = Switch(themed)
-        sw.text = "测试开关"
-        sw.textSize = 28f
-        sw.setOnCheckedChangeListener { _, checked ->
-            switchEcho.text = "开关: ${if (checked) "开" else "关"}"
-            markDirty()
+        // 页容器:每签一页(FrameLayout 叠放,visibility 切换);页内 ScrollView
+        // 不拦截子控件拖动(POC 同款),滚动走摇杆 dispatchScroll
+        val pages = FrameLayout(themed)
+        for (tab in PanelTab.ORDER) {
+            val sv = PanelScroll(themed)
+            sv.addView(pageContent(tab), ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            sv.visibility = View.GONE
+            pages.addView(sv, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            pageScrolls[tab] = sv
         }
-        // Switch 的勾选也走 performClick(分离视图 post 队列永不跑)→ 同款补直调
-        sw.clickWhenDetached { }
-        list.addView(sw)
+        content.addView(pages, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // 文本框 ×2:普通(IME 实验)+ 密码(遮罩验证)
-        val name = makeEditor("点我 → 系统输入法实验(不弹=预期内,用下方键盘)")
-        val pass = makeEditor("密码框(遮罩)").apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            transformationMethod = PasswordTransformationMethod.getInstance()
-        }
-        list.addView(name)
-        list.addView(pass)
-
-        // 中文内容(可读性)+ 超高 filler(强制滚动)
-        list.addView(text(
-            "中文可读性检验:虚拟人站在你面前,呼吸与眨眼仍在继续。这一段用于佩戴态" +
-                "检验字号、行距与对比度;滑杆与开关的回显在上方。继续摇杆下滚。",
-            28f, COLOR_TEXT))
-        list.addView(View(themed), LinearLayout.LayoutParams(1, 360))
-
-        // 内置键盘兜底(系统 IME 不弹时的输入路径;§5.1 备用方案)
-        content.addView(buildKeyboard(), LinearLayout.LayoutParams(
+        // 内置键盘兜底(系统 IME 不达,POC §1 实证):改**按需显隐**——
+        // activeEditor 非空才显示,释放 640px 高度(分片3 表单编辑框接入即生效)
+        keyboardBox = buildKeyboard()
+        keyboardBox?.visibility = View.GONE
+        content.addView(keyboardBox, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         root = r
+        switchTab(currentTab)  // 初次进默认页(选中态/滚动/CHAT 摘要一并就位)
+    }
+
+    /** 各页内容(建树期调用一次;对话=状态摘要,人物/动作表情/设置=占位)。 */
+    private fun pageContent(tab: PanelTab): View {
+        val list = LinearLayout(themed).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(8, 8, 8, 8)
+        }
+        list.addView(text(tab.label, 32f, COLOR_ACCENT, bold = true))
+        when (tab) {
+            PanelTab.CHAT -> {
+                chatSummaryView = text("", 28f, COLOR_TEXT)
+                list.addView(chatSummaryView)
+                list.addView(text(
+                    "说明:聊天内容由独立字幕面板展示(本页不做聊天记录列表,阶段2 " +
+                        "范围);上方为会话状态快照,进入本页时刷新。", 26f, COLOR_SUBTLE))
+            }
+            PanelTab.CHARACTER -> list.addView(text(
+                "人物列表/激活/导入:阶段3 接入(本页为占位)。", 28f, COLOR_TEXT))
+            PanelTab.MOTION -> list.addView(text(
+                "动作/表情目录与预览:阶段4 接入(本页为占位)。", 28f, COLOR_TEXT))
+            PanelTab.SETTINGS -> list.addView(text(
+                "AI 设置表单:阶段2 分片3 填入(本页为 shell 占位)。", 28f, COLOR_TEXT))
+        }
+        return list
+    }
+
+    /**
+     * 页面切换语义(页签点击;后续 XR_CMD page 导航同款):清编辑框焦点
+     * (activeEditor 复位+键盘收起)、滚动位置复位、切可见页、对话页刷新快照。
+     */
+    private fun switchTab(tab: PanelTab) {
+        val r = root ?: return
+        clearEditorFocus()
+        for ((t, sv) in pageScrolls) sv.visibility = if (t == tab) View.VISIBLE else View.GONE
+        currentTab = tab
+        scroller = pageScrolls[tab]
+        scroller?.scrollTo(0, 0)  // 切页不保留旧页读位
+        tabButtons.forEach { (t, b) -> b.styleTab(selected = t == tab) }
+        if (tab == PanelTab.CHAT) refreshChatSummary()
+        updateKeyboardVisibility()
+        markDirty()
+    }
+
+    /** 对话页快照刷新(进入该页/打开面板时取 [chatSummaryLines] 行文本)。 */
+    private fun refreshChatSummary() {
+        chatSummaryView?.text = chatSummaryLines().joinToString("\n")
     }
 
     /**
@@ -436,6 +454,36 @@ class UiPanel(
         }
     }
 
+    /**
+     * 关闭时按压态整体复位(递归)。手势中途面板关闭(如 XR_CMD panel close/
+     * 握把长按)后 UP 事件不会到达,被按的 Button 悬在 pressed 态;close() 调用
+     * 本方法把全树按钮(页签/键盘/后续表单)压回未按。
+     */
+    private fun resetPressState(view: View) {
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) resetPressState(view.getChildAt(i))
+        }
+        if (view is Button) view.isPressed = false
+    }
+
+    /**
+     * 键盘按需显隐(阶段2 行为变化:POC 常驻键盘 → activeEditor 非空才显示,
+     * 释放 640px 高度给页面)。若佩戴实测显隐闪烁,退路=回退常驻(POC 已验形态)。
+     */
+    private fun updateKeyboardVisibility() {
+        keyboardBox?.visibility = if (activeEditor != null) View.VISIBLE else View.GONE
+    }
+
+    /** 页签按钮选中态(亮底深字沿用 POC 配色;选中更亮+加粗标当前页)。 */
+    private fun Button.styleTab(selected: Boolean) {
+        background = GradientDrawable().apply {
+            setColor(if (selected) TAB_SELECTED_BG else TAB_IDLE_BG)
+            cornerRadius = 14f
+        }
+        setTextColor(0xFF161616.toInt())
+        paint.isFakeBoldText = selected
+    }
+
     /** 按钮显式亮底深字(佩戴反馈:主题默认按钮在深面板上蓝黑难分)。 */
     private fun Button.lightStyle() {
         background = GradientDrawable().apply {
@@ -443,19 +491,6 @@ class UiPanel(
             cornerRadius = 14f
         }
         setTextColor(0xFF161616.toInt())
-    }
-
-    private fun row(configure: (Button, TextView) -> Unit): View {
-        val line = LinearLayout(themed).apply { orientation = LinearLayout.HORIZONTAL }
-        val btn = Button(themed).apply { textSize = 28f; lightStyle() }
-        val echo = text("", 28f, COLOR_TEXT).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(24, 0, 0, 0)
-        }
-        line.addView(btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        line.addView(echo, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        configure(btn, echo)
-        return line
     }
 
     private fun text(s: String, size: Float, color: Int, bold: Boolean = false): TextView =
@@ -467,13 +502,17 @@ class UiPanel(
             paint.isFakeBoldText = bold
         }
 
+    /**
+     * 编辑框工厂(阶段2 文本输入的唯一入口=内置键盘,系统 IME 不可达为 POC
+     * §1 实证结论,不走 showSoftInput)。本片四页均无编辑框,工厂预留给分片3
+     * 设置表单;焦点即 [activeEditor] + 键盘按需显隐 + 光标心跳。
+     */
     private fun makeEditor(hint: String): EditText =
         EditText(themed).apply {
             textSize = 28f
             setSingleLine(true)
             this.hint = hint
-            // 佩戴反馈(第七轮):主题把 EditText 文字染成 accent 蓝,深面板上难辨
-            // → 显式亮底深字,与按钮同一套配色
+            // 显式亮底深字(POC §3-5:主题把 EditText 文字染成 accent 蓝,深面板难辨)
             setTextColor(0xFF161616.toInt())
             setHintTextColor(0xFF6B6B6B.toInt())
             background = GradientDrawable().apply {
@@ -487,18 +526,6 @@ class UiPanel(
                 if (ev.action == MotionEvent.ACTION_DOWN) {
                     activeEditor = v as EditText
                     v.requestFocus()
-                    imeAttempts++
-                    // §5.1 核心实验:面板 View 不在窗口上,showSoftInput 预期失败;
-                    // 系统键盘弹不弹以佩戴实测为准,这里如实记录调用结果
-                    val imm = appContext.getSystemService(Context.INPUT_METHOD_SERVICE)
-                        as InputMethodManager
-                    val ok = try {
-                        imm.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
-                    } catch (t: Throwable) {
-                        false
-                    }
-                    imeLastResult = "attempt#$imeAttempts ok=$ok attached=${v.isAttachedToWindow}"
-                    log("POC-IME: $imeLastResult(系统键盘未弹=预期内,用面板键盘兜底)")
                 }
                 false  // 放行 EditText 自身触摸处理(光标定位)
             }
@@ -506,6 +533,7 @@ class UiPanel(
                 if (hasFocus) activeEditor = v as EditText
                 if (!hasFocus && activeEditor === v) activeEditor = null
                 if (hasFocus) ui.postDelayed(blinkTick, BLINK_PERIOD_MS)
+                updateKeyboardVisibility()
                 markDirty()
             }
             addTextChangedListener(object : TextWatcher {
@@ -520,10 +548,11 @@ class UiPanel(
     private fun clearEditorFocus() {
         activeEditor?.clearFocus()
         activeEditor = null
+        updateKeyboardVisibility()
     }
 
     /** 内置键盘兜底:数字行 + 三行字母 + 功能键;写入当前焦点编辑器(无=第一个)。 */
-    private fun buildKeyboard(): View {
+    private fun buildKeyboard(): LinearLayout {
         val box = LinearLayout(themed).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(12, 8, 12, 8)
@@ -557,7 +586,7 @@ class UiPanel(
         key("空格", 2.4f) { keyboardAppend(" ") }
         key("完成", 1.4f) {
             clearEditorFocus()
-            log("POC-IME: 面板键盘「完成」→ 清焦点")
+            log("UI-PANEL: 面板键盘「完成」→ 清焦点")
         }
         return box
     }
@@ -635,6 +664,11 @@ class UiPanel(
         private val PANEL_STROKE = Color.argb(90, 255, 255, 255)
         private val COLOR_ACCENT = Color.argb(255, 127, 219, 255)
         private val COLOR_TEXT = Color.argb(255, 232, 234, 240)
+        private val COLOR_SUBTLE = Color.argb(255, 176, 182, 194)
         private val COLOR_CROSSHAIR = Color.argb(230, 102, 224, 255)
+
+        /** 页签按钮底色(POC §3-5 亮底深字;选中更亮区分当前页)。 */
+        private val TAB_IDLE_BG = Color.argb(255, 230, 230, 230)
+        private val TAB_SELECTED_BG = Color.argb(255, 255, 255, 255)
     }
 }

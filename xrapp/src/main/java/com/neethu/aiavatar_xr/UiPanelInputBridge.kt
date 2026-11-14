@@ -20,6 +20,12 @@ import kotlin.math.abs
  * 瞬间命中判定随机失效,点击/拖动/滚动全部间歇哑火。现在:命中/手势/滚动全按
  * hand 分桶;准星取「右手优先、其次左手」的单帧确定值,不再来回横跳。
  *
+ * **僵尸手势兜底**(阶段2 评审意见7):面板在手势中途关闭(如 XR_CMD panel
+ * close/握把长按)后,在途手势状态若不清理——「关闭→重开之间无扳机事件」时
+ * 重开后首按扳机仍被 clickActive 吞掉、松开沿在旧按下点补发幻影 UP。现由
+ * [onAimPose]/[onTrigger] 两侧检测面板已关即**整套复位**(命中/手势字段全清,
+ * 见 [resetGestureState]),复位后放行原映射。
+ *
  * 线程纪律:回调全在 XR 线程;动作一律 [main].post 投递主线程执行(与
  * XrInteraction 同款);命中坐标以 XR 线程快照经 post 携带,主线程不回读。
  */
@@ -45,14 +51,47 @@ class UiPanelInputBridge(
     private var downY = 0f
     private var dragEngaged = false
 
+    /** 上一帧面板开态(开→关跳变检测用;仅 XR 线程)。 */
+    private var wasOpen = false
+
     /** 滚动派发日志限次(链路诊断用,前 3 次后静默防刷屏)。 */
     private var scrollLogs = 0
+
+    /**
+     * 僵尸手势整套复位(评审意见7:只清 hitValid 不够)。命中态 + 全套手势字段
+     * 一起清——残留的 clickActive 会让重开后首按扳机被吞、downX/downY 会让松开
+     * 沿在旧按下点补发幻影 UP;hoverKey 一并清,重开后准星按新命中重算。
+     */
+    private fun resetGestureState() {
+        for (h in 0 until HAND_COUNT) {
+            hitValid[h] = false
+            hitX[h] = 0f
+            hitY[h] = 0f
+        }
+        clickActive = false
+        clickHand = -1
+        downX = 0f
+        downY = 0f
+        dragEngaged = false
+        hoverKey = -1L
+    }
 
     override fun onAimPose(
         hand: Int, px: Float, py: Float, pz: Float,
         qx: Float, qy: Float, qz: Float, qw: Float,
     ) {
-        val place = if (panel.isOpen) panel.placement else null
+        // 面板已关:每帧兜底整套复位(「关闭→重开之间无扳机事件」的僵尸手势
+        // 就靠这里收;跳变帧清一次,此后逐帧空转开销为零)
+        if (!panel.isOpen) {
+            if (wasOpen || clickActive) {
+                resetGestureState()
+                log("PANEL-INPUT: 面板已关,在途手势状态整套复位(hand=$hand)")
+            }
+            wasOpen = false
+            return
+        }
+        wasOpen = true
+        val place = panel.placement
         val hit = place?.let { UiPanelMath.rayQuad(px, py, pz, qx, qy, qz, qw, it) }
         hitValid[hand] = hit != null
         if (hit != null) {
@@ -90,7 +129,16 @@ class UiPanelInputBridge(
     }
 
     override fun onTrigger(hand: Int, pressed: Boolean): Boolean {
-        if (!panel.isOpen) return false
+        if (!panel.isOpen) {
+            // 面板中途已关(如 XR_CMD panel close / 握把长按)时留下的悬空手势:
+            // 整套复位并返回 false 放行组合键(此前只 return false,clickActive
+            // 仍挂着,重开后首按扳机被吞、松开沿在旧按下点补发幻影 UP)
+            if (clickActive) {
+                resetGestureState()
+                log("PANEL-INPUT: 扳机时面板已关,悬空手势整套复位(hand=$hand)")
+            }
+            return false
+        }
         if (clickActive) {
             // 手势期间扳机全归 UI(§5.2 整手势捕获);点击手松开沿收 UP:
             // 轻点(未转拖动)回按下点 → onClick 必中;拖动落实时点 → 滑杆保值
