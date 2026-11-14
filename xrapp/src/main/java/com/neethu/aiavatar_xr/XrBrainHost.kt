@@ -16,6 +16,7 @@ import com.neethu.aiadapter.model.TtsConfig
 import com.neethu.aiadapter.model.ToolSpec
 import com.neethu.aiadapter.openai.OpenAiCompatibleAsrAdapter
 import com.neethu.avatarcompanion.ai.session.CompanionStores
+import com.neethu.avatarcompanion.ai.session.ContextHandover
 import com.neethu.avatarcompanion.ai.session.buildLlmAssembly
 import com.neethu.avatarcompanion.ai.session.createTtsAdapter
 import com.neethu.avatarcompanion.ai.session.resolveSessionVoice
@@ -46,6 +47,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -72,11 +74,17 @@ import kotlin.math.sqrt
  * - LLM:OpenAI 兼容,Key 从 `demo_settings` prefs 读([XrAiPrefs],
  *   push-api-keys 脚本写入);无 Key = 纯 TTS 会话(send 会发 TurnFailed,可观察);
  * - 存储(docs/xr-app-feature-port-plan.md §2「会话」行差距注入,共享正本
- *   :avatar-companion [CompanionStores]):Room 持久化历史(store,固定上下文
+ *   :avatar-companion [CompanionStores]):Room 持久化历史(store,上下文 id 取
+ *   [currentContextId] = companion.contexts.contextId,无 companion 回退
  *   [SESSION_ID],重启恢复)+ 长期记忆(memoryStore + 向量化,硅基流动 Key 空 =
  *   关键词降级)+ 关系库(relationshipStore;分片键 relationshipSubjectId 无卡
  *   阶段空串 = 默认分片)。XR 独立 sandbox,Room 库/prefs 都是自己一份;会话
- *   切换的冲刷/停止顺序按 ContextHandover 契约随阶段 3(上下文管理)接线;
+ *   切换(保存生效/上下文轮换)的冲刷/停止顺序按 ContextHandover 契约(flush →
+ *   close → build)在 [rebuildSession] 执行;
+ * - AI 配置保存生效链(计划 §6.1;分片1 宿主基建):[XrCompanionHost] 装配共享
+ *   用例并发起 [XrCompanionHost.apply] 请求,本类持有应用状态机([applyStatus]:
+ *   已保存/正在应用/已生效/失败及原因)与 [rebuildSession] 执行,代次闸
+ *   ([staleCallback])挡旧回调写新会话;
  * - TTS:引擎解析与 AIAvatarSdk.ChatConfig.ttsEngineResolved 同规则(Edge 免费
  *   无 Key / OpenAI 兼容按服务商);speak→TTS→播放→phase=SPEAKING 全链在
  *   AvatarSession 内;
@@ -107,13 +115,52 @@ import kotlin.math.sqrt
  * 失败进 [lastError]/[lastNotice],全部经 [XR_CMD state] 可见 + logcat。
  */
 class XrBrainHost(
-    appContext: Context,
+    private val appContext: Context,
     /** 主线程 scope(与生命周期同寿,MainActivity onDestroy 取消)。 */
     private val scope: CoroutineScope,
     private val log: (String) -> Unit,
 ) {
 
-    val prefs: XrAiPrefs = XrAiPrefs.load(appContext)
+    /**
+     * AI 配置快照(读模型,构造期读一次)。**重建会话前必须重取**([rebuildSession]
+     * 开头 [XrAiPrefs.load]):provider/ttsProvider/ttsEngine 是构造期 eager val
+     * (XrAiPrefs.kt:28-51),不重取则改服务商保存后 rebuild 仍按旧 provider
+     * 装配、新 Key 路由到旧端点(2026-11-14 评审意见1)。写权限私有——只有
+     * [rebuildSession] 换快照(新配置重取 / 失败臂回指 pre-apply);ASR IO 段
+     * ([buildAsr] 经 Dispatchers.IO)跨线程读,加 @Volatile 保可见。
+     */
+    @Volatile
+    var prefs: XrAiPrefs = XrAiPrefs.load(appContext)
+        private set
+
+    // ── AI 配置保存生效链(计划 §6.1;XrCompanionHost.apply 发起)────────────
+
+    /** 应用状态机(纯 JVM [XrApplyStatusMachine];推进点:入口 [requestApplySave]、
+     *  [rebuildSession] 的 beginApply/markApplied/markFailed)。 */
+    private val applyStatusMachine = XrApplyStatusMachine()
+
+    /** 保存/应用状态流(已保存/正在应用/已生效/失败及原因;UI 可观察,Key 不外显)。 */
+    val applyStatus: StateFlow<XrApplyStatus> get() = applyStatusMachine.state
+
+    /** 保存请求认领(仅 [XrCompanionHost.apply] 入口调用):在途(SAVED/APPLYING)返回 false。 */
+    fun requestApplySave(): Boolean = applyStatusMachine.requestSave()
+
+    /**
+     * companion 用例装配([XrCompanionHost] init 反向挂接;null = 尚未装配,
+     * 上下文 id 回退 [SESSION_ID]——与 ai_context_id 种子值同字面,Room 历史
+     * 连续不受装配顺序影响)。
+     */
+    var companionHost: XrCompanionHost? = null
+        private set
+
+    /** [XrCompanionHost] 挂接(装配期一次;重复挂接以最后者为准)。 */
+    fun attachCompanion(host: XrCompanionHost) {
+        companionHost = host
+    }
+
+    /** 当前上下文 id(活值:companion 接线后取 contexts.contextId,轮换即见新 id)。 */
+    private fun currentContextId(): String =
+        companionHost?.contexts?.contextId ?: SESSION_ID
 
     /**
      * 用户命名空间锚点书(§6 P2;持久化 `demo_settings/xr_anchor_book_v1`)。
@@ -138,6 +185,9 @@ class XrBrainHost(
     /** 装配成功的会话(null=装配失败或未配置,原因在 [initError])。 */
     var session: AvatarSession? = null
         private set
+
+    /** 会话事件 collector(重建时取消重挂;旧回调不得写新会话,见 [staleCallback])。 */
+    private var eventsJob: Job? = null
 
     /** 装配期失败原因(可观察,XR_CMD state 可见)。 */
     var initError: String? = null
@@ -282,7 +332,7 @@ class XrBrainHost(
             initError = "会话未装配(TTS 适配器不可用,见上文日志)"
         }
         session?.let { s ->
-            scope.launch {
+            eventsJob = scope.launch {
                 s.events.collect { event -> onEvent(event) }
             }
         }
@@ -588,11 +638,13 @@ class XrBrainHost(
                 playbackQueue = spatial,
                 // 计划 §2「会话」行差距注入(共享正本 [CompanionStores];与手机
                 // AIAvatarSdk.configure/AiChatController 默认装配同构):Room 持久化
-                // 历史(固定上下文 [SESSION_ID],新 contextId 新 store 的切换语义随
-                // 阶段 3 接)+ 长期记忆 + 关系库 + 向量化(硅基流动 Key 每次现取,
-                // 空 = 关键词降级检索)。recentTurnLimit 对齐手机默认(见上),
-                // 其余 Options 取默认即与手机默认装配一致。
-                store = stores.conversationStore(SESSION_ID),
+                // 历史(活上下文 [currentContextId] = companion.contexts.contextId,
+                // 新 contextId 新 store 实例,两段历史互不串写;重建/轮换的冲刷
+                // 顺序按 ContextHandover 契约在 [rebuildSession])+ 长期记忆 +
+                // 关系库 + 向量化(硅基流动 Key 每次现取,空 = 关键词降级检索)。
+                // recentTurnLimit 对齐手机默认(见上),其余 Options 取默认即与
+                // 手机默认装配一致。
+                store = stores.conversationStore(currentContextId()),
                 memoryStore = stores.memoryStore,
                 relationshipStore = stores.relationshipStore,
                 embeddingAdapter = stores.embeddingAdapter,
@@ -609,7 +661,7 @@ class XrBrainHost(
         if (llmAssembly != null) {
             s.llmConfig = llmAssembly.config
         }
-        log("BRAIN: 会话存储已注入 Room 历史(session=$SESSION_ID)+长期记忆+关系库" +
+        log("BRAIN: 会话存储已注入 Room 历史(session=${currentContextId()})+长期记忆+关系库" +
             "(:avatar-companion CompanionStores;XR 独立 sandbox)")
         return s
     }
@@ -684,6 +736,110 @@ class XrBrainHost(
      * resolveSessionVoice,与 ChatConfig.resolvedVoice 非Edge臂同源)。 */
     private fun resolveVoiceFor(p: ChatProvider): String =
         resolveSessionVoice(p, prefs.voice)
+
+    // ── 会话重建(保存生效链执行半;计划 §6.1 + ContextHandover 契约)──────────
+
+    /**
+     * 按当前配置重建会话([XrCompanionHost.apply] 在保存认领后调用):
+     * 代次认领(APPLYING)→ 重取配置快照(评审意见1:eager val 不重取则仍按旧
+     * provider 装配)→ ①停录音/播放侧 → ②取消旧事件 collector → ③④⑤按
+     * ContextHandover 契约 flush 旧 store → close 旧会话 → build 新(顺序固定;
+     * close 后旧 store 不再有写入,同 contextId 不产生双镜像分叉)。
+     *
+     * 失败臂(§6.1「失败时…或明确恢复旧配置,提供重试」):新配置 build 失败 →
+     * 回指 [preApply] 快照再重建一次;成功 = FAILED(已恢复旧配置,可再按保存
+     * 重试);再失败 = session=null + FAILED(两次原因)。
+     *
+     * @param preApply 保存前的配置快照(apply 入口捕获穿透;失败臂重建用)。
+     */
+    suspend fun rebuildSession(preApply: XrAiPrefs): XrRebuildOutcome {
+        check(applyStatusMachine.beginApply()) {
+            "rebuildSession 须经 apply 入口(requestApplySave 认领 SAVED)后调用," +
+                "当前 ${applyStatusMachine.state.value.phase}"
+        }
+        val gen = applyStatusMachine.state.value.generation
+        // 重取快照:SP 已是刚保存的新配置;provider/ttsProvider/ttsEngine 构造期
+        // eager,必须换实例才读得到(XrAiPrefs.load 每次新建实例读当前 SP)
+        prefs = XrAiPrefs.load(appContext)
+        log("BRAIN: 应用新配置重建会话 gen=$gen ${prefs.describe()}")
+        // ①停录音/播放侧(对齐 close() 录制复位段;免按说话轮询保留,逐 tick 自愈)
+        recorder.cancel()
+        freeDialogFsm.abort()
+        freeDialogRecording = false
+        pttRecording = false
+        pttRecognizing = false
+        // ②取消旧 events collector(旧回调不得写新会话,见 [staleCallback])
+        eventsJob?.cancel()
+        eventsJob = null
+        // ③④⑤ flush 旧 store → close 旧会话(=interrupt+停驱动+queue.release+
+        // 撤走动订阅,覆盖「取消在途回合/释放旧队列」)→ build 新
+        val old = session
+        val fresh = try {
+            ContextHandover.handOver(old) { buildSessionOrThrow() }
+        } catch (t: Throwable) {
+            val firstReason = t.message ?: t::class.java.simpleName
+            setError("新配置重建失败: $firstReason")
+            // 失败臂:按保存前快照再重建一次(pre-apply 快照穿透 apply→rebuild)
+            prefs = preApply
+            val restored = try {
+                ContextHandover.handOver(null) { buildSessionOrThrow() }
+            } catch (t2: Throwable) {
+                val secondReason = t2.message ?: t2::class.java.simpleName
+                session = null
+                applyStatusMachine.markFailed(
+                    gen,
+                    "新配置装配失败: $firstReason;按保存前配置恢复也失败: $secondReason" +
+                        "(会话已停止,再按保存可重试)",
+                )
+                setError("按保存前配置恢复也失败: $secondReason(会话已停止,再按保存可重试)")
+                return XrRebuildOutcome.FAILED_NO_SESSION
+            }
+            adoptRebuiltSession(restored)
+            applyStatusMachine.markFailed(
+                gen,
+                "新配置装配失败: $firstReason;已恢复保存前配置,再按保存可重试",
+            )
+            log("BRAIN: 已按保存前配置恢复会话 context=${currentContextId()}")
+            return XrRebuildOutcome.RESTORED_TO_PREVIOUS
+        }
+        adoptRebuiltSession(fresh)
+        applyStatusMachine.markApplied(gen)
+        log("BRAIN: 新配置已生效 gen=$gen context=${currentContextId()}")
+        return XrRebuildOutcome.APPLIED
+    }
+
+    /** 重建成功收尾:换引用 → 面部驱动重启(FaceDriver 随会话实例重建,必须在
+     *  新会话上再 start;开场白不重播——greeted 闸已挡,计划 §6.2「重建 session
+     *  不重复触发」)→ 重挂事件 collector。 */
+    private fun adoptRebuiltSession(s: AvatarSession) {
+        session = s
+        s.startFaceDriving()
+        eventsJob = scope.launch {
+            s.events.collect { event -> onEvent(event) }
+        }
+    }
+
+    /** buildSession 的抛错版([ContextHandover.handOver] 的 buildNew 要求非 null;
+     *  TTS 适配器装配失败折成异常走失败臂)。 */
+    private fun buildSessionOrThrow(): AvatarSession =
+        buildSession() ?: throw IllegalStateException(initError ?: "TTS 适配器装配失败")
+
+    /**
+     * 旧回调代次闸(§6.1「避免旧回调写新会话」):发起时捕获的代次与会话引用,
+     * 落写前校验。三条件:①应用在途(SAVED/APPLYING)一律拒写——重建窗口内
+     * session 引用可能是刚 close 的旧实例,仅「代次+引用」双条件挡不住窗口内
+     * 新派发的回调;②代次已推进(期间发生过保存/重建);③会话引用已换(含置
+     * null)。真机验收矩阵:对话/播放中 save、APPLYING 连按 save(分片6;
+     * XrBrainHost 接线不 JVM 可测,如实以真机条目验收)。
+     */
+    private fun staleCallback(gen: Long, s: AvatarSession, source: String): Boolean {
+        val st = applyStatusMachine.state.value
+        val stale = st.busy || gen != st.generation || s !== session
+        if (stale) {
+            setNotice("$source: 本次输入丢弃(配置应用中,回调已过期);稍后可重发")
+        }
+        return stale
+    }
 
     /**
      * XR 会话的 LLM 走动工具(PICO 冒烟 R2「过来」fail:brainPhase=SPEAKING 回合
@@ -890,6 +1046,8 @@ class XrBrainHost(
         }
         pttRecognizing = true
         asrRequests++
+        // 旧回调代次闸:捕获发起时的代次与会话引用,落 send 前校验([staleCallback])
+        val gen = applyStatusMachine.state.value.generation
         scope.launch {
             try {
                 val text = withContext(Dispatchers.IO) {
@@ -904,6 +1062,7 @@ class XrBrainHost(
                     subtitlePanel?.setStatus(null)
                     if (nackBeepOnEmpty) beep(ToneGenerator.TONE_PROP_NACK)
                 } else {
+                    if (staleCallback(gen, s, source)) return@launch
                     setNotice(null)
                     // 字幕面板:用户侧文本上屏(TTS 句经事件流自动跟屏)
                     subtitlePanel?.onUserUtterance(text)
@@ -935,6 +1094,9 @@ class XrBrainHost(
             setError("send_chat 失败: 大模型 Key 未配置(纯 TTS 会话)")
             return
         }
+        // 旧回调代次闸(同步调用点,代次即取即校验;[staleCallback])
+        val gen = applyStatusMachine.state.value.generation
+        if (staleCallback(gen, s, "send_chat")) return
         sendChats++
         log("XR_CMD: send_chat \"$text\"")
         subtitlePanel?.onUserUtterance(text)
@@ -951,8 +1113,11 @@ class XrBrainHost(
         }
         speakCalls++
         log("XR_CMD: speak \"$text\"")
+        val gen = applyStatusMachine.state.value.generation
         scope.launch {
             try {
+                // 旧回调代次闸:应用在途/代次已换/引用已换都拒写([staleCallback])
+                if (staleCallback(gen, s, "speak")) return@launch
                 s.speak(text)
             } catch (t: Throwable) {
                 setError("speak 失败: ${t.message}")
@@ -980,6 +1145,9 @@ class XrBrainHost(
         recorder.cancel()
         pttRecording = false
         pttRecognizing = false
+        // 事件 collector 一并撤(重建路径在 rebuildSession 里撤,这里是全生命周期关闭)
+        eventsJob?.cancel()
+        eventsJob = null
         try {
             session?.close()
         } catch (t: Throwable) {
@@ -1053,10 +1221,14 @@ class XrBrainHost(
         appendLine("brain: initError=${initError ?: "无"} lastError=${lastError ?: "无"} " +
             "lastNotice=${lastNotice ?: "无"}")
         // 计划 §2 会话差距注入的可见性(memory 链路=memoryCoordinator,纯 TTS 会话
-        // llm=null 时为 off;relationship=tracker,随会话装配常在)
-        appendLine("stores: history=Room(session=$SESSION_ID) " +
+        // llm=null 时为 off;relationship=tracker,随会话装配常在)。history 的
+        // session=活上下文 id(身份轮换后即见新 id,分片6 验收数据源)
+        appendLine("stores: history=Room(session=${currentContextId()}) " +
             "memory=${if (s?.memoryCoordinator != null) "on" else "off(纯 TTS 会话无检索链)"} " +
             "relationship=${if (s?.relationship != null) "on" else "off"}")
+        val applySt = applyStatusMachine.state.value
+        appendLine("apply: phase=${applySt.phase} gen=${applySt.generation}" +
+            (applySt.reason?.let { " reason=$it" } ?: ""))
         appendLine("ptt: recording=$pttRecording recognizing=$pttRecognizing " +
             "presses=$pttPresses ignoredWhileSpeaking=$pttIgnoredWhileSpeaking " +
             "asr(req/succ/fail)=$asrRequests/$asrSuccesses/$asrFailures")
@@ -1108,11 +1280,11 @@ class XrBrainHost(
         const val PSEUDO_ANCHOR_USER = "user"
 
         /**
-         * XR 会话的持久化上下文 id(Room 会话/消息行的 sessionId;[buildSession]
-         * 经 [CompanionStores.conversationStore] 传入)。XR 首版无上下文管理
-         * (计划阶段 3 接 Room 上下文选择),固定单上下文:重启恢复历史;切换
-         * 语义(清历史/轮换)按 ContextHandover 契约(flush → close → build)
-         * 随阶段 3 接线。
+         * 回退上下文 id("xr_default"):companion 未接线时 [currentContextId]
+         * 用它,也是 [XrCompanionHost] init 写入 ai_context_id 的种子值(保既有
+         * 设备 Room 历史连续)。companion 接线后活值取 contexts.contextId
+         * (身份轮换即换新 id、新 store 实例),重建/切换的冲刷/停止顺序按
+         * ContextHandover 契约(flush → close → build)在 [rebuildSession] 执行。
          */
         const val SESSION_ID = "xr_default"
 
@@ -1136,6 +1308,15 @@ class XrBrainHost(
         // DEFAULT_EYE_HEIGHT_METERS);此处不再保留手抄副本。
     }
 }
+
+/**
+ * [XrBrainHost.rebuildSession] 的结果(apply 链内部分发用;用户可见状态在
+ * [XrApplyStatus]/[XrBrainHost.applyStatus]):APPLIED=新配置已生效;
+ * RESTORED_TO_PREVIOUS=新配置失败,已按保存前快照恢复(§6.1「明确恢复旧配置」,
+ * 调用方须把 SP 一并回写保存前配置);FAILED_NO_SESSION=恢复也失败,会话已停止
+ * (可再按保存重试)。
+ */
+enum class XrRebuildOutcome { APPLIED, RESTORED_TO_PREVIOUS, FAILED_NO_SESSION }
 
 /**
  * 晚绑定 AvatarActor 桥(PICO 冒烟 R2:controller=null → FaceDriver/GestureDriver/
