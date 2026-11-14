@@ -33,7 +33,8 @@ enum class PanelFormField(val key: String) {
  * - 回显生成器(companion 内):全部冒烟回显文案收口在此——调用方只传**已脱敏**
  *   数据(草稿摘要经 [SettingsFormState.toLogSummary]、单字段 Key 经
  *   [SettingsFormState.maskSecret]),Key 明文不进任何入参、不出现在任何回显/
- *   日志(计划 §6.3);
+ *   日志(计划 §6.3);用法错误里「收到」的原始片段经 [Companion.echoSafe]
+ *   脱敏(只留首词,值区不落——拼错子命令携带的 Key 也不进 logcat);
  * - 执行侧在 [UiPanel] 冒烟入口(page 切页/form 读写草稿/save 提交/status 快照)
  *   与 MainActivity(probe 探针发起、panelSmoke 装配缝),解析正本只有本类。
  *
@@ -76,6 +77,9 @@ sealed class PanelSmokeCmd {
         /** 冒烟子命令白名单正本(XrCommands 路由与测试对拍;不含阶段0 五个子命令)。 */
         val SUBS = setOf("page", "form", "save", "status", "probe")
 
+        /** 词切分([echoSafe] 数词用;连续空白合一)。 */
+        private val whitespace = Regex("\\s+")
+
         /**
          * panel 全部子命令的一段文案(help 与白名单外拒绝回显同源引用,与
          * XrCommands.printHelp/PanelSmokeCmdTest 三方同口径,防止两处漂移)。
@@ -88,6 +92,32 @@ sealed class PanelSmokeCmd {
             "用法 panel page <0-3|对话|人物|动作|设置> | " +
                 "form get <provider|model|baseUrl|key|voice> | " +
                 "form set <字段> <值> | save | status | probe"
+
+        /**
+         * 用法错误回显的 token 遮罩阈值:首个词 ≥ 此长度视为形似密钥(Key/粘贴
+         * 滑手的整段),内容不回显只报长度——拼错的结构词(子命令/字段名)远短
+         * 于此,真实 Key(sk-/ark- 前缀,几十字符)远长于此。
+         */
+        const val USAGE_ECHO_MASK_LEN = 12
+
+        /**
+         * 用法错误回显里「收到」片段的脱敏正本(计划 §6.3「Key 不写日志」的错误
+         * 路径收口;此前只有拼对的 form set 回显设防,拼错子命令的错误回显把
+         * 原始余段整段落 logcat——`panel frm set key sk-…` 落 XrCommands 用法错、
+         * `panel page set key sk-…` 落 page 校验错,「六把 Key 明文零命中」的验收
+         * 只在子命令拼对时成立)。规则:只回显**首个词**(应为子命令/字段名等
+         * 结构词,排障保留),值区(余段)一律不落;首词自身 ≥[USAGE_ECHO_MASK_LEN]
+         * 字符时视为形似密钥,只报长度不回显内容(`panel <KEY>` 单 token 形态)。
+         */
+        fun echoSafe(raw: String): String {
+            val t = raw.trim()
+            if (t.isEmpty()) return "(空)"
+            val words = t.split(whitespace)
+            val head = words.first()
+            val headEcho =
+                if (head.length >= USAGE_ECHO_MASK_LEN) "«长${head.length}字符不回显»" else head
+            return if (words.size == 1) headEcho else "$headEcho …(共${words.size}词,余段不回显)"
+        }
 
         // ── 解析 ─────────────────────────────────────────────────────────────
 
@@ -109,7 +139,7 @@ sealed class PanelSmokeCmd {
                 "save" -> if (rest.isEmpty()) Save else Usage("save 不带参数")
                 "status" -> if (rest.isEmpty()) Status else Usage("status 不带参数")
                 "probe" -> if (rest.isEmpty()) Probe else Usage("probe 不带参数")
-                else -> Usage("未知子命令 '${arg.ifEmpty { "(空)" }}'")
+                else -> Usage("未知子命令 '${echoSafe(arg)}'")
             }
         }
 
@@ -121,7 +151,7 @@ sealed class PanelSmokeCmd {
             PanelTab.ORDER.firstOrNull { it.label == v }?.let { return Page(it) }
             val prefixed = PanelTab.ORDER.filter { it.label.startsWith(v) }
             return prefixed.singleOrNull()?.let { Page(it) }
-                ?: Usage("page: 页码/页签不合法 '$v'($USAGE)")
+                ?: Usage("page: 页码/页签不合法 '${echoSafe(v)}'($USAGE)")
         }
 
         /** form 解析:get <字段> / set <字段> <值>(值=首个空白后的整段余行)。 */
@@ -131,14 +161,14 @@ sealed class PanelSmokeCmd {
             return when (op) {
                 "get" -> {
                     val f = PanelFormField.parse(fieldPart)
-                        ?: return Usage("form get: 字段白名单外 '${fieldPart.ifEmpty { "(缺)" }}'" +
+                        ?: return Usage("form get: 字段白名单外 '${echoSafe(fieldPart)}'" +
                             "(可用: ${PanelFormField.entries.joinToString("/") { it.key }})")
                     FormGet(f)
                 }
                 "set" -> {
                     val fieldToken = fieldPart.substringBefore(' ').trim()
                     val f = PanelFormField.parse(fieldToken)
-                        ?: return Usage("form set: 字段白名单外 '${fieldToken.ifEmpty { "(缺)" }}'" +
+                        ?: return Usage("form set: 字段白名单外 '${echoSafe(fieldToken)}'" +
                             "(可用: ${PanelFormField.entries.joinToString("/") { it.key }})")
                     val value = stripWrappingQuotes(fieldPart.substringAfter(' ', "").trim())
                     if (value.isEmpty()) return Usage("form set ${f.key}: 缺 <值>($USAGE)")

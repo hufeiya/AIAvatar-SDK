@@ -480,6 +480,9 @@ class XrCommands(
      * panel 子命令路由(分片5):open/close/toggle/place/state 走原 UiPanel 面
      * ([panelControl]);page/form/save/status/probe 走冒烟回调([panelSmoke],
      * 参数整段原样);白名单外拒绝。两条缝均为「未装配→错误、装配→logOk 回显」。
+     * 错误回显的「收到」段一律经 [PanelSmokeCmd.echoSafe] 脱敏:拼错子命令的
+     * 余段可能携带 Key(如 `panel frm set key sk-…`),§6.3「Key 不写日志」在
+     * 错误路径同样成立。
      */
     private fun routePanel(head: String, arg: String) {
         when {
@@ -492,14 +495,16 @@ class XrCommands(
                 // 阶段0 五子命令不带参,沿用旧行为「整段须恰为子命令」
                 // (大小写不敏感;"panel open foo" 一律报用法错,不静默忽略余段)
                 if (arg.lowercase() != head) {
-                    logErr("panel: ${PANEL_PANEL_SUBS.joinToString("/")} 不带参数(收到 '$arg')")
+                    logErr("panel: ${PANEL_PANEL_SUBS.joinToString("/")} 不带参数" +
+                        "(收到 '${PanelSmokeCmd.echoSafe(arg)}')")
                 } else {
                     val f = panelControl
                     if (f == null) logErr("panel: 未装配(XR_UI_PANEL 关或 POC 未接)")
                     else logOk("panel: ${f(head)}")
                 }
             }
-            else -> logErr("panel: 用法 panel ${PanelSmokeCmd.PANEL_SUBS_TEXT}(收到 '$arg')")
+            else -> logErr("panel: 用法 panel ${PanelSmokeCmd.PANEL_SUBS_TEXT}" +
+                "(收到 '${PanelSmokeCmd.echoSafe(arg)}')")
         }
     }
 

@@ -80,8 +80,11 @@ object XrHeadPoseCache {
  * 纪律(与 SubtitlePanel 同源,差异处注明):
  * - View 创建/measure/layout/dispatchTouchEvent/draw 全在**主线程**(View 非线程
  *   安全;lockCanvas 与字幕一样线程无关);
- * - 变化驱动绘制:输入/文本/滚动/焦点/hover(量化去抖)才重画,光标焦点期
- *   500ms 心跳;关闭态(desired=false)停写,不向不显示的层继续写内容;
+ * - 变化驱动重排+绘制:输入/文本/滚动/焦点/hover(量化去抖)才重画,且每次重画
+ *   前统一 measure/layout([drawOnce] 收口)——树永不 attach,visibility 翻转
+ *   (切页签/键盘显隐/表单行显隐/状态行)与文本变化后的 requestLayout 在未
+ *   attach 树上静默失效(POC §3-3 同族),不重排就会画出旧零边界(空白页);
+ *   光标焦点期 500ms 心跳;关闭态(desired=false)停写,不向不显示的层继续写内容;
  * - [quiesceBeforeTeardown] 先于 teardown 停写(spec STOPPING 约束,OpenXrHost
  *   .stop() 主线程同步调用);
  * - 打开=世界锁定布置:读 [XrHeadPoseCache] 最新头部位姿,XrSubtitleQuadPose
@@ -355,8 +358,15 @@ class UiPanel(
             if (w != surfaceSize.first || h != surfaceSize.second) {
                 Log.i(TAG, "UI-PANEL: Surface 实际 ${w}x${h} 与请求 ${surfaceSize.first}x${surfaceSize.second} 不符,按实际重排")
                 surfaceSize = Pair(w, h)
-                layoutTree()
             }
+            // 重画前统一重排(单一收口):View 树永不 attach,visibility 翻转
+            // (切页签/键盘显隐/设置页表单行与状态行显隐)与文本变化后的
+            // requestLayout 在未 attach 树上静默失效(POC §3-3 同族坑),GONE
+            // 段被 measure/layout 跳过的零边界永远留在那里——只 markDirty 不重排
+            // 的话,切页=空白页、聚焦编辑框键盘区域空白、保存状态行不可见。树小
+            // (百量级 view、尺寸固定),measure/layout 亚毫秒,随变化驱动的重画
+            // 频率可忽略。
+            layoutTree()
             // lockCanvas 不清屏:半透明底色会逐帧叠加,必须先清透(字幕同款)
             canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
             root?.draw(canvas)

@@ -84,6 +84,25 @@ class SelectContext(
     }
 
     /**
+     * 身份整体还原(内存 + SP;宿主保存链失败臂用):[onIdentityChanged]/[newContext]
+     * 在保存链应用期已把 id/签名同时换新落盘,新配置的会话重建失败时宿主按保存前
+     * 快照调用本方法,把同一次保存写动的两键一并还原——只回滚 AI 配置键不还原
+     * 身份的话,恢复出的会话仍落在轮换后的新空上下文(旧历史留旧 id 名下,无
+     * 切换 UI 时不可达),且重试保存旧配置会因签名失配再轮换一次。
+     *
+     * @param id 还原的上下文 id(内存与 `ai_context_id` 一并回写)。
+     * @param sig 还原的身份签名(null = 签名保持现状,只还原 id)。
+     */
+    fun restoreIdentity(id: String, sig: String?) {
+        _contextId.value = id
+        prefs.edit().putString(KEY_AI_CONTEXT_ID, id).apply()
+        if (sig != null) {
+            _identitySig.value = sig
+            prefs.edit().putString(KEY_AI_CONTEXT_LLM_SIG, sig).apply()
+        }
+    }
+
+    /**
      * 新建上下文(随机 id):空历史起步,旧上下文的 Room 行不动(可随时切回)。
      * @return 新 contextId。
      */

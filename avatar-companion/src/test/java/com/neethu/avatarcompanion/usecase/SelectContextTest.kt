@@ -151,4 +151,43 @@ class SelectContextTest {
         assertTrue(messages.rows.none { it.sessionId == other })
         assertEquals(current, useCase.contextId)
     }
+
+    @Test
+    fun `restoreIdentity rolls back id and signature without rotating`() {
+        val (useCase, prefs, ids) = newUseCase()
+        useCase.adoptInitialIdentity("SILICONFLOW|A")
+        val original = useCase.contextId
+
+        // 模拟保存链应用期:签名变化 → 轮换落盘新 id/新签名
+        assertTrue(useCase.onIdentityChanged("DEEPSEEK|deepseek-chat"))
+        assertNotEquals(original, useCase.contextId)
+
+        // 失败臂:按保存前快照还原(内存 + SP 两键一并,不触发轮换)
+        useCase.restoreIdentity(original, "SILICONFLOW|A")
+
+        assertEquals(original, useCase.contextId)
+        assertEquals(original, prefs.map["ai_context_id"])
+        assertEquals("SILICONFLOW|A", useCase.identitySig)
+        assertEquals("SILICONFLOW|A", prefs.map["ai_context_llm_sig"])
+        // 还原不新造 id(构造期 ctx-a + 轮换 ctx-b,无第三个)
+        assertEquals(listOf("ctx-a", "ctx-b"), ids)
+        // 还原后重试保存旧配置:签名与存档一致,不再轮换
+        assertTrue(!useCase.onIdentityChanged("SILICONFLOW|A"))
+        assertEquals(original, useCase.contextId)
+    }
+
+    @Test
+    fun `restoreIdentity with null signature only rolls back the id`() {
+        val (useCase, prefs, _) = newUseCase()
+        useCase.adoptInitialIdentity("SIG")
+        val original = useCase.contextId
+        assertTrue(useCase.onIdentityChanged("OTHER|model"))
+
+        useCase.restoreIdentity(original, null)
+
+        assertEquals(original, useCase.contextId)
+        assertEquals(original, prefs.map["ai_context_id"])
+        // 签名保持现状(调用方决定不动签名时)
+        assertEquals("OTHER|model", prefs.map["ai_context_llm_sig"])
+    }
 }

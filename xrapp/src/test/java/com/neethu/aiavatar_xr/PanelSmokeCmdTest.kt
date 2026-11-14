@@ -199,6 +199,40 @@ class PanelSmokeCmdTest {
         assertTrue(echo.contains(PanelSmokeCmd.USAGE))
     }
 
+    // ── 用法错误回显脱敏(echoSafe;拼错子命令携带的 Key 不落 logcat)──────────
+
+    @Test
+    fun `echoSafe keeps head word and drops value tail`() {
+        assertEquals("frm …(共4词,余段不回显)", PanelSmokeCmd.echoSafe("frm set key sk-abc"))
+        assertEquals("(空)", PanelSmokeCmd.echoSafe("   "))
+        assertEquals("page", PanelSmokeCmd.echoSafe("page"))
+        assertEquals("set …(共4词,余段不回显)", PanelSmokeCmd.echoSafe("set key sk-abc def"))
+        assertEquals("key …(共2词,余段不回显)", PanelSmokeCmd.echoSafe("key sk-abc"))
+    }
+
+    @Test
+    fun `echoSafe masks a single secret-like token`() {
+        val masked = PanelSmokeCmd.echoSafe("sk-12345678901234567")
+        assertTrue("长 token 不回显内容,实得: $masked", !masked.contains("sk-123"))
+        assertTrue(masked.contains("长20字符不回显"))
+    }
+
+    @Test
+    fun `usage errors never echo raw value tails that may carry keys`() {
+        val key = "sk-abc123def456ghi789jkl"
+        val cases = listOf(
+            "page set key $key",       // page 校验错(此前整段回显 $key)
+            "form get key $key",       // form get 字段白名单外(此前整段回显)
+            "frm set key $key",        // 未知子命令(XrCommands 预过滤,parse 仍要防)
+        )
+        for (arg in cases) {
+            val cmd = PanelSmokeCmd.parse(arg)
+            assertIsUsage("期望 Usage,实得 $cmd", cmd)
+            val message = (cmd as PanelSmokeCmd.Usage).message
+            assertTrue("用法错误回显不得携带 Key 明文,实得: $message", !message.contains(key))
+        }
+    }
+
     // ── 写入值归一(provider/voice)────────────────────────────────────────────
 
     @Test

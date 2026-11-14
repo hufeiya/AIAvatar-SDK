@@ -44,6 +44,7 @@ import com.neethu.orchestrator.session.ConversationPhase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -189,6 +190,14 @@ class XrBrainHost(
     /** 会话事件 collector(重建时取消重挂;旧回调不得写新会话,见 [staleCallback])。 */
     private var eventsJob: Job? = null
 
+    /**
+     * 活会话的生命周期 Job([newSessionScope] 建,每会话一颗):会话的全部协程
+     * (回合/摘要压缩/记忆提炼/关系预热)都 launch 在它上面,重建/关闭时整颗撤——
+     * AvatarSession.close 只撤 turnJob 与走动订阅,摘要与提炼类会话级协程不随
+     * close 死(见 [newSessionScope] KDoc)。
+     */
+    private var sessionJob: Job? = null
+
     /** 装配期失败原因(可观察,XR_CMD state 可见)。 */
     var initError: String? = null
         private set
@@ -326,6 +335,9 @@ class XrBrainHost(
             initError = "会话装配失败: ${t.message}"
             Log.e("AvatarXR", "BRAIN: 会话装配失败", t)
             log("BRAIN: ${initError}")
+            // 构造抛出的孤儿 Job(构造期可能已启动协程)一并撤,见 [newSessionScope]
+            sessionJob?.cancel()
+            sessionJob = null
             null
         }
         if (session == null && initError == null) {
@@ -587,6 +599,29 @@ class XrBrainHost(
 
     // ── 会话装配(映射正本收拢到 :avatar-companion 共享工厂,§4.3)──────────
 
+    /**
+     * 会话生命周期 scope(每会话一颗 [sessionJob]):AvatarSession 的 turnJob/
+     * walkEventJob 在 close 里撤,但 historySummaryJob(独立于回合,close 不撤)
+     * 与记忆提炼(MemoryCoordinator fire-and-forget,经 llmProvider 捕获旧会话
+     * 适配器=旧端点/旧 Key)等会话级协程只随 scope 死。曾直接传宿主 mainScope:
+     * 重建后旧会话的这些协程仍在共享 scope 上跑——真网络调用旧服务商,并把共享
+     * memoryStore 的待提炼窗口写回(last-writer-wins 覆盖新会话状态),违反
+     * §6.1「取消或等待当前回合后关闭旧 session……避免旧回调写新会话」。改为每
+     * 会话独立 scope,重建/关闭时整颗撤([rebuildSession] 步②/[close])。
+     * SupervisorJob(parent=mainScope 的 Job):宿主 onDestroy 撤 mainScope 时
+     * 级联撤到会话;子失败互不殃及(与 mainScope 的 SupervisorJob 同语义);
+     * 调度器恒 Main.immediate(会话协程在主线程,契约 A 同线程纪律,与原接线
+     * 一致)。
+     */
+    private fun newSessionScope(): CoroutineScope {
+        // 防御:上一颗 Job 若因 AvatarSession 构造抛错未随会话交接(重建失败臂
+        // 第一次 build 抛出),其上可能残留构造期启动的协程,先撤
+        sessionJob?.cancel()
+        val job = SupervisorJob(scope.coroutineContext[Job])
+        sessionJob = job
+        return CoroutineScope(job + Dispatchers.Main.immediate)
+    }
+
     private fun buildSession(): AvatarSession? {
         val tts = buildTtsAdapter() ?: return null
         // llm=null = 纯 TTS 会话(SimpleDemo 同款:Key 空则说话照常、send 报错)。
@@ -621,7 +656,10 @@ class XrBrainHost(
         }
         val s = try {
             AvatarSession(
-                scope = scope,
+                // 每会话独立生命周期 scope(不传共享 mainScope):摘要压缩/记忆
+                // 提炼等会话级协程随本会话 Job 生死,重建后不留僵尸(见
+                // [newSessionScope] KDoc)
+                scope = newSessionScope(),
                 llm = llm,
                 tts = tts,
                 // AvatarActor 晚绑定桥(R2 前 controller=null → faceDriver/gestureDriver/
@@ -750,13 +788,14 @@ class XrBrainHost(
      * 回指 [preApply] 快照再重建一次;成功 = FAILED(已恢复旧配置,可再按保存
      * 重试);再失败 = session=null + FAILED(两次原因)。
      *
-     * @param preApply 保存前的配置快照(apply 入口捕获穿透;失败臂重建用)。
+     * @param preApply 保存前快照(AI 配置 + 上下文身份;apply 入口捕获穿透,
+     *   失败臂恢复源)。
      * @param contextRotated 本次保存是否轮换了上下文(UpdateAiSettings.Outcome
      *   透传;APPLIED 时随状态机透传,状态行「已生效」附新上下文)。
      * @param newContextId 应用后的当前上下文 id(轮换时为新 id;同上透传上屏)。
      */
     suspend fun rebuildSession(
-        preApply: XrAiPrefs,
+        preApply: XrPreApplySnapshot,
         contextRotated: Boolean,
         newContextId: String,
     ): XrRebuildOutcome {
@@ -775,9 +814,15 @@ class XrBrainHost(
         freeDialogRecording = false
         pttRecording = false
         pttRecognizing = false
-        // ②取消旧 events collector(旧回调不得写新会话,见 [staleCallback])
+        // ②取消旧 events collector + 撤旧会话生命周期 Job(旧回调不得写新会话,
+        // 见 [staleCallback]/[newSessionScope]):close 只撤 turnJob/走动订阅,
+        // 摘要压缩与记忆提炼等会话级协程不随 close 死——handOver(flush→close→
+        // build)前整颗撤,旧适配器(旧端点/旧 Key)不再有恢复点,共享 memoryStore
+        // 的待提炼窗口不再被旧协调器回写
         eventsJob?.cancel()
         eventsJob = null
+        sessionJob?.cancel()
+        sessionJob = null
         // ③④⑤ flush 旧 store → close 旧会话(=interrupt+停驱动+queue.release+
         // 撤走动订阅,覆盖「取消在途回合/释放旧队列」)→ build 新
         val old = session
@@ -787,12 +832,23 @@ class XrBrainHost(
             val firstReason = t.message ?: t::class.java.simpleName
             setError("新配置重建失败: $firstReason")
             // 失败臂:按保存前快照再重建一次(pre-apply 快照穿透 apply→rebuild)
-            prefs = preApply
+            prefs = preApply.prefs
+            // 上下文身份一并还原(§6.1「失败时……明确恢复旧配置」):轮换在
+            // updateAiSettings.apply 内已把 ai_context_id/ai_context_llm_sig 换新
+            // 落盘,不还原则恢复出的会话落在新空上下文(旧历史留旧 id 名下,阶段2
+            // 无切换 UI 不可达),且存档签名=失败配置签名,重试保存旧配置会因签名
+            // 失配再轮换一次。必须在恢复重建**之前**调——buildSession 按
+            // currentContextId() 取 store
+            companionHost?.restoreContextIdentity(preApply.contextId, preApply.identitySig)
             val restored = try {
                 ContextHandover.handOver(null) { buildSessionOrThrow() }
             } catch (t2: Throwable) {
                 val secondReason = t2.message ?: t2::class.java.simpleName
                 session = null
+                // 恢复构建也抛出的孤儿 Job(构造期可能已启动协程)一并撤,不留
+                // 无主协程到下次保存/关闭
+                sessionJob?.cancel()
+                sessionJob = null
                 applyStatusMachine.markFailed(
                     gen,
                     "新配置装配失败: $firstReason;按保存前配置恢复也失败: $secondReason" +
@@ -1164,6 +1220,10 @@ class XrBrainHost(
             Log.e("AvatarXR", "BRAIN: session.close 异常", t)
         }
         session = null
+        // 会话级协程随生命周期 Job 撤(与 rebuildSession 步②同款;onDestroy 撤
+        // mainScope 亦级联到此,这里显式收口)
+        sessionJob?.cancel()
+        sessionJob = null
     }
 
     // ── 事件观测(state/log 可观察面)────────────────────────────────────────
@@ -1321,11 +1381,28 @@ class XrBrainHost(
 }
 
 /**
+ * 保存链 pre-apply 快照([XrCompanionHost.apply] 入口捕获,穿透 apply→rebuild;
+ * 失败臂恢复源):AI 配置([prefs],rebuild 回指的装配源)+ 上下文身份
+ * ([contextId]/[identitySig])——轮换在 UpdateAiSettings.apply 内已即时落盘,
+ * 失败臂经 XrCompanionHost.restoreContextIdentity 一并还原;同一次保存写动的
+ * AI 配置 + 上下文身份三组键只还原 AI 配置组的话,恢复会话落新空上下文、重试
+ * 还会因签名失配再轮换一次。
+ */
+data class XrPreApplySnapshot(
+    /** 保存前的 AI 配置(XrAiPrefs.load 现读 SP;失败臂重建用它)。 */
+    val prefs: XrAiPrefs,
+    /** 保存前的上下文 id(失败臂还原 ai_context_id 用)。 */
+    val contextId: String,
+    /** 保存前的身份签名(失败臂还原 ai_context_llm_sig 用;采纳前理论 null)。 */
+    val identitySig: String?,
+)
+
+/**
  * [XrBrainHost.rebuildSession] 的结果(apply 链内部分发用;用户可见状态在
  * [XrApplyStatus]/[XrBrainHost.applyStatus]):APPLIED=新配置已生效;
- * RESTORED_TO_PREVIOUS=新配置失败,已按保存前快照恢复(§6.1「明确恢复旧配置」,
- * 调用方须把 SP 一并回写保存前配置);FAILED_NO_SESSION=恢复也失败,会话已停止
- * (可再按保存重试)。
+ * RESTORED_TO_PREVIOUS=新配置失败,已按保存前快照恢复(§6.1「明确恢复旧配置」;
+ * 上下文身份已在 rebuild 内还原,调用方把 SP 的 AI 配置键回写保存前值);
+ * FAILED_NO_SESSION=恢复也失败,会话已停止(可再按保存重试)。
  */
 enum class XrRebuildOutcome { APPLIED, RESTORED_TO_PREVIOUS, FAILED_NO_SESSION }
 
