@@ -17,6 +17,7 @@ import android.widget.TextView
 import com.google.android.filament.Engine
 import com.google.android.filament.utils.Utils
 import com.neethu.avatarxr.OpenXrHost
+import com.neethu.avatarxr.XrDepthLayerConfig
 import com.neethu.corelib.AvatarConfig
 import com.neethu.corelib.xr.XrAvatarMount
 import com.neethu.corelib.xr.XrStereoRenderer
@@ -170,6 +171,11 @@ class MainActivity : Activity() {
                 // 不立即 finish():保留失败原因在屏幕上便于头显现场查看
             }
         })
+        // 当前深度层只填远平面，没有逐像素深度，却会每帧清双眼纹理并等待 GPU。
+        // 在会话启动前关掉这条占位路径；depth=1 可用于显式对照。
+        val depthEnabled = intent.getIntExtra("depth", 0) == 1
+        host?.setDepthLayerEnabled(XrDepthLayerConfig(enabled = depthEnabled))
+        Log.i(TAG, "KNOBS: depthLayer=$depthEnabled (placeholder far depth)")
         host?.start()
         // 任务 2/3 输入源(契约 B):事件在 XR 线程回调,XrInteraction 内部切主线程
         host?.inputListener = inter
@@ -255,6 +261,11 @@ class MainActivity : Activity() {
                 SPAWN_METERS_X, SPAWN_METERS_Z,
                 worldMapping.nearPlaneWorldUnits(), worldMapping.farPlaneWorldUnits()))
 
+        // Resolve once, before binding: eye views and the shadow-catcher geometry must
+        // follow the same value, including the explicit diagnostic override.
+        val shadowEnabled = intent.getIntExtra(
+            "shadow", if (XRFeatureFlags.XR_SHADOW_CATCHER) 1 else 0) != 0
+        Log.i(TAG, "KNOBS: shadow=$shadowEnabled")
         val renderer = XrStereoRenderer(
             engine = eng,
             assetContext = applicationContext,
@@ -263,9 +274,8 @@ class MainActivity : Activity() {
             hostScene = avatarMount.scene,        // 双眼渲 SoulLink 场景
             hostRenderer = avatarMount.renderer,  // §3.2:modelViewer.renderer 照常渲
             swapchainColorFormat = info.colorFormat,  // 导入格式跟随协商结果(§3.3)
-            // C7 落位:接影总闸由红线开关门控(XR_SHADOW_CATCHER=false = 双眼阴影
-            // 关 + 接影面片不建,「默认开」端到端生效;--ei shadow 仍可后置覆盖)
-            shadowCatcherEnabled = XRFeatureFlags.XR_SHADOW_CATCHER,
+            // bindStereoRenderer also applies this to the ground and its shadow light.
+            shadowCatcherEnabled = shadowEnabled,
         )
         stereoRenderer = renderer
         renderer.initialize(info.leftEye.width, info.leftEye.height)
@@ -274,13 +284,6 @@ class MainActivity : Activity() {
 
         // C5:双眼 View 挂进 SoulLinkRenderer(观感设置对两眼同步应用)
         avatarMount.attachEyeViews(renderer.eyeViews)
-        // Pico 双眼阴影会增加渲染负载:默认跟随 XR_SHADOW_CATCHER 红线开关(真开
-        // =接影面片可见),--ei shadow 0/1 仍可显式对照覆盖。
-        if (intent.getIntExtra("shadow", if (XRFeatureFlags.XR_SHADOW_CATCHER) 1 else 0) == 0) {
-            renderer.eyeViews.forEach { it.setShadowingEnabled(false) }
-            Log.i(TAG, "KNOBS: eye shadows disabled")
-        }
-
         // C2:tick 槽 = XrAvatarMount.tick(= SoulLinkRenderer.tick,含动画/idle/
         // 弹簧骨/表情;XR 模式无 Choreographer 自投递,一帧只算一遍)
         renderer.tickHandler = { t -> avatarMount.tick(t) }

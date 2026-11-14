@@ -1345,12 +1345,17 @@ internal class SoulLinkRenderer(
     private var xrShadowGround: XrShadowCatcherGround? = null
 
     /**
-     * 接影地面开关（默认开 = 「XR_SHADOW_CATCHER 把默认改为开」的 corelib 落
-     * 位；xrapp 侧把 XRFeatureFlags.XR_SHADOW_CATCHER 接进来的正式缝归装配层
-     * wave，见方案 §4.2 C7）。false = 不创建/不跟随（已创建的实例由
-     * teardownRenderingState 统一销毁）。
+     * 接影地面开关，由 XrAvatarMount 绑定立体渲染器时同步。关闭时销毁已有
+     * 地面和影灯，也防止后续 tick 再创建。
      */
     internal var xrShadowCatcherEnabled: Boolean = true
+        set(value) {
+            field = value
+            if (!value) {
+                xrShadowGround?.destroy()
+                xrShadowGround = null
+            }
+        }
 
     /** 灯 rig 当前平移偏移（世界单位；null = 尚未锚定到虚拟人，全部 no-op）。 */
     private var xrLightRigOffset: FloatArray? = null

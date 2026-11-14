@@ -114,8 +114,9 @@ void xrCreateEyeSwapchains(JNIEnv* env) {
         // 应用 profile 会被拒。runtime 拒绝时回退不带链重建:颜色主链路绝不被
         // P2 增强项拖垮。
         bool fovChained = xrFoveationWantsSwapchainFlags();
+        // sci.next 必须指向活到 xrCreateSwapchain 返回的对象。
+        XrSwapchainCreateInfoFoveationFB fci{XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB};
         if (fovChained) {
-            XrSwapchainCreateInfoFoveationFB fci{XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB};
             fci.flags = XR_SWAPCHAIN_CREATE_FOVEATION_SCALED_BIN_BIT_FB;
             sci.next = &fci;
         }

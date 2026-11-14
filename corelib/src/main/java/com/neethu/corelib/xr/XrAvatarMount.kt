@@ -370,6 +370,9 @@ class XrAvatarMount private constructor(
      */
     fun bindStereoRenderer(stereo: XrStereoRenderer) {
         worldMapping = stereo.mapping
+        // Set before the first XR tick, so disabled shadows never create the ground
+        // or its directional shadow light.
+        soulLink.xrShadowCatcherEnabled = stereo.shadowCatcherEnabled
         val source = XrHeadCameraPoseSource(stereo.mapping)
         headPoseSource = source
         soulLink.attachXrCameraPoseSource(source)

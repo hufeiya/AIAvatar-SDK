@@ -51,8 +51,8 @@ import kotlin.math.tan
  * - 接影/阴影（C7 完整版，§3.6）：双眼 View 阴影默认**开**
  *   （[shadowCatcherEnabled]，filament View 阴影本就默认开，这里显式钉住为
  *   corelib 口径），接影地面 + 定向影灯由 SoulLinkRenderer 的 XR 帧尾挂进
- *   hostScene（XrShadowCatcherGround，PCF 1024 / 禁 PCSS）；xrapp 装配侧的
- *   诊断旋钮仍可在本方法之后关掉（--ei shadow 旋钮，见 xrapp KNOBS）。
+ *   hostScene（XrShadowCatcherGround，PCF 1024 / 禁 PCSS）；绑定时该开关
+ *   同步给地面与影灯，xrapp 可通过启动参数选择开关。
  * - 坐标映射：STAGE 米制 → 世界单位走 [XrWorldMapping]（s=1/k），FOV →
  *   投影走 [XrProjection]（tan(angle)·n），位姿 → 矩阵走 [XrPoseMatrix]。
  *

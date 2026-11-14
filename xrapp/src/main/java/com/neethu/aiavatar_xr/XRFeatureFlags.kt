@@ -26,9 +26,9 @@ object XRFeatureFlags {
      * 接影地面 + 定向影灯(PCF 1024 / 禁 PCSS)。**已接线**(xrapp 装配侧把本值
      * 传进 XrStereoRenderer.shadowCatcherEnabled 总闸,并作 `--ei shadow` 旋钮
      * 的默认值):true = 双眼阴影开 + 接影面片可见;false = 双眼阴影关 + 接影
-     * 面片不建。`--ei shadow 0/1` 仍可显式后置覆盖做对照。
+     * 面片不建。`--ei shadow 0/1` 可在启动时覆盖,用于性能和观感对照。
      */
-    const val XR_SHADOW_CATCHER: Boolean = true
+    const val XR_SHADOW_CATCHER: Boolean = false
 
     /**
      * 跨上下文同步档位(批次二帧节拍,docs/xr-openxr-feasibility.md §10 风险 2
@@ -68,7 +68,7 @@ object XRFeatureFlags {
     /** state 快照用的一行摘要(backgroundLoad 接线落地前如实标 not-wired)。 */
     fun describe(): String =
         "passthrough=$XR_PASSTHROUGH spatialAudio=$XR_SPATIAL_AUDIO " +
-            "shadowCatcher=$XR_SHADOW_CATCHER " +
+            "shadowCatcherDefault=$XR_SHADOW_CATCHER " +
             "fenceLevel=$XR_FENCE_PIPELINE_LEVEL " +
             "backgroundLoad=$XR_BACKGROUND_LOAD(not-wired) " +
             "subtitlePanel=$XR_SUBTITLE_PANEL"
