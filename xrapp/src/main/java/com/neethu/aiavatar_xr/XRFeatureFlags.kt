@@ -65,11 +65,21 @@ object XRFeatureFlags {
      */
     const val XR_SUBTITLE_PANEL: Boolean = true
 
+    /**
+     * UI 面板 POC(阶段0,docs/xr-app-feature-port-plan.md §5.1):第二个
+     * surface swapchain quad 层承载可交互 Android View 树([UiPanel]:按钮/
+     * 滑杆/滚动/文本框/焦点/内置键盘),射线求交+触摸注入([UiPanelInputBridge]),
+     * 握把单独长按开/关。**true = 装配**(§5.1 技术验证本体);false = 一键关:
+     * 装配缝不注册、挂点不接,输入路径与无挂点逐位一致。失败一律 loudly 降级
+     * ([XR-PANEL]/[POC-IME] 日志),渲染主链路照常。
+     */
+    const val XR_UI_PANEL: Boolean = true
+
     /** state 快照用的一行摘要(backgroundLoad 接线落地前如实标 not-wired)。 */
     fun describe(): String =
         "passthrough=$XR_PASSTHROUGH spatialAudio=$XR_SPATIAL_AUDIO " +
             "shadowCatcherDefault=$XR_SHADOW_CATCHER " +
             "fenceLevel=$XR_FENCE_PIPELINE_LEVEL " +
             "backgroundLoad=$XR_BACKGROUND_LOAD(not-wired) " +
-            "subtitlePanel=$XR_SUBTITLE_PANEL"
+            "subtitlePanel=$XR_SUBTITLE_PANEL uiPanel=$XR_UI_PANEL"
 }

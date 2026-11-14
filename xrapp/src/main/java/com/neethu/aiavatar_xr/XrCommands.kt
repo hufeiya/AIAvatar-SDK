@@ -158,6 +158,7 @@ class XrCommands(
             "scale" -> applyScale(arg)
             "anchor" -> applyAnchor(arg)
             "play_anim" -> applyPlayAnim(arg)
+            "panel" -> applyPanel(arg)
             "help" -> printHelp()
             else -> logErr("未知命令 '$name'(help 查命令表)")
         }
@@ -434,17 +435,39 @@ class XrCommands(
         } ?: "命令层未就绪"))
         add("xrCmd: executed=$commandsExecuted | ${describeInteraction()}")
         add("controls: PTT=右手 A/B(左手 X/Y 同效)按住,响一声=开录、两声=已收录、低音=没录上 | 指地走=右手握把+扳机 | 重新放置=左手握把+扳机 | " +
-            "命令=place/opaque/state/send_chat/speak/walk_to/come/floor/scale/anchor/play_anim/help")
+            "面板开关=握把单独长按600ms(命中面板时扳机=点击/拖动,摇杆=滚动) | " +
+            "命令=place/opaque/state/send_chat/speak/walk_to/come/floor/scale/anchor/play_anim/panel/help")
     }
 
     /** 交互层计数(state 行用;MainActivity 装配后注入)。 */
     var describeInteraction: () -> String = { "interaction 未装配" }
 
+    /**
+     * 阶段0 UI 面板 POC 子命令(MainActivity 装配后注入;XR_UI_PANEL 关时为 null):
+     * `panel open|close|toggle|place|state`,返回回显文本。佩戴态入口=握把单独
+     * 长按 600ms;本命令是调试兜底(不依赖手势,便于隔着佩戴问题排查)。
+     */
+    var panelControl: ((String) -> String)? = null
+
+    private fun applyPanel(arg: String) {
+        val f = panelControl
+        if (f == null) {
+            logErr("panel: 未装配(XR_UI_PANEL 关或 POC 未接)")
+            return
+        }
+        val sub = arg.trim().lowercase().ifEmpty { "toggle" }
+        if (sub !in PANEL_SUBS) {
+            logErr("panel: 用法 panel open|close|toggle|place|state(收到 '$sub')")
+            return
+        }
+        logOk("panel: ${f(sub)}")
+    }
+
     private fun printHelp() {
         log(
             "XR_CMD 命令表: state | send_chat <text> | speak <text> | walk_to <x> <z> | " +
                 "come | place | floor <±cm> | scale <f> | anchor save/list/goto/remove <名> | " +
-                "play_anim <id> | opaque | help " +
+                "play_anim <id> | panel open/close/toggle/place/state | opaque | help " +
                 "(多词参数: adb shell am broadcast -a com.neethu.aiavatar_xr.XR_CMD " +
                 "--es cmd \"speak '你好 世界'\")"
         )
@@ -481,5 +504,8 @@ class XrCommands(
 
         /** state 锚点行预览条数(超出打 +N)。 */
         private const val STATE_ANCHOR_PREVIEW = 6
+
+        /** panel 子命令白名单。 */
+        private val PANEL_SUBS = setOf("open", "close", "toggle", "place", "state")
     }
 }

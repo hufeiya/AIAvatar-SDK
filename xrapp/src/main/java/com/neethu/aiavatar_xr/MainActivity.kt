@@ -56,6 +56,9 @@ class MainActivity : Activity() {
     private var interaction: XrInteraction? = null
     private var commands: XrCommands? = null
 
+    // ── 阶段0 UI 面板 POC(§5.1;XRFeatureFlags.XR_UI_PANEL 总闸)──────────────
+    private var uiPanel: UiPanel? = null
+
     /** 会话/ASR 协程域(主线程;onDestroy 取消)。 */
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -179,6 +182,10 @@ class MainActivity : Activity() {
         host?.start()
         // 任务 2/3 输入源(契约 B):事件在 XR 线程回调,XrInteraction 内部切主线程
         host?.inputListener = inter
+
+        // 阶段0 UI 面板 POC(§5.1):可交互面板 + 射线→触摸桥 + 握把长按开关
+        // (XR_UI_PANEL=false 时整组不装配,输入路径与无挂点逐位一致)
+        if (XRFeatureFlags.XR_UI_PANEL) setupUiPanel(inter)
 
         // §4.4 XR_CMD 广播调试通道(am start 会闪断沉浸会话,一律走广播):
         //   adb shell am broadcast -a com.neethu.aiavatar_xr.XR_CMD --es cmd "state"
@@ -358,6 +365,34 @@ class MainActivity : Activity() {
         interaction?.floorYStageSnapshot = mount?.virtualFloorYStage()
     }
 
+    // ── 阶段0 UI 面板 POC 装配(§5.1)──────────────────────────────────────────
+
+    /** 面板装配:View 宿主 + 射线→触摸桥 + 握把长按开关 + XR_CMD panel 通道。 */
+    private fun setupUiPanel(inter: XrInteraction) {
+        val h = host ?: run {
+            Log.w(TAG, "UI-PANEL: host 未就绪,POC 不装配")
+            return
+        }
+        val panel = UiPanel(applicationContext, h) { line -> Log.i(TAG, line) }
+        uiPanel = panel
+        OpenXrHost.uiPanelListener = panel
+        inter.panelHook = UiPanelInputBridge(panel, handler) { line -> Log.i(TAG, line) }
+        commands?.panelControl = { arg -> panelControl(arg) }
+        Log.i(TAG, "UI-PANEL: POC 装配完成(握把单独长按开/关;XR_CMD panel open|close|toggle|place|state)")
+    }
+
+    /** XR_CMD panel 子命令路由(返回回显文本)。 */
+    private fun panelControl(arg: String): String {
+        val p = uiPanel ?: return "面板未装配(XR_UI_PANEL 关?)"
+        return when (arg.trim().lowercase()) {
+            "open" -> { p.open(); p.describe() }
+            "place" -> { p.open(replace = true); p.describe() }
+            "close" -> { p.close(); p.describe() }
+            "toggle" -> { p.toggleOpen(); p.describe() }
+            else -> p.describe()
+        }
+    }
+
     private fun toggleOpaqueLayer() {
         opaqueLayer = !opaqueLayer
         host?.setOpaqueLayer(opaqueLayer)
@@ -408,6 +443,9 @@ class MainActivity : Activity() {
         mapping = null
         commands = null
         interaction = null
+        // 面板 POC:装配缝自清(stop() 内已 quiesce 停写;静态根不留引用链)
+        OpenXrHost.uiPanelListener = null
+        uiPanel = null
         engine?.let { eng ->
             try {
                 eng.destroy()

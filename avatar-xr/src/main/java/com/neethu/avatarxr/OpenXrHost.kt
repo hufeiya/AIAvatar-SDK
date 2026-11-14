@@ -206,6 +206,14 @@ class OpenXrHost(
                 Log.e(LOG_TAG, "SUBTITLE: quiesceBeforeTeardown 异常(继续 teardown)", t)
             }
         }
+        // UI 面板同款:主线程先停写,再走 teardown(spec STOPPING 约束)
+        uiPanelListener?.let { l ->
+            try {
+                l.quiesceBeforeTeardown()
+            } catch (t: Throwable) {
+                Log.e(LOG_TAG, "UI-PANEL: quiesceBeforeTeardown 异常(继续 teardown)", t)
+            }
+        }
         // 等 XR 线程离开帧内路径再销毁渲染面:帧内(write frameActive=true)含
         // 主线程渲染段 onXrFrame 与档位②的 XR 线程跨线程 GPU 等待——销毁与
         // 两者并发都是 Filament 资源级未定义行为(destroyed @Volatile 只挡得住
@@ -278,6 +286,9 @@ class OpenXrHost(
         // runtime 返回的 Surface 转主线程交消费方(Canvas 绘制);失败 loudly
         // 降级([XR-SUBTITLE] 日志 + onSubtitleUnavailable),渲染主链路照常。
         subtitleAssembly()
+        // 阶段0 UI 面板 POC:第二个 surface swapchain(desired=false,资源就绪
+        // 等打开;失败 loudly 降级,渲染主链路照常)
+        uiPanelAssembly()
         // onReady 投主线程:实现方建 Filament Engine/渲染器并 set frameSink
         val readyInfo = SessionInfo(
             eglContext = egl.contextObject(),
@@ -449,6 +460,12 @@ class OpenXrHost(
                 } catch (t: Throwable) {
                     Log.e(LOG_TAG, "SUBTITLE: nativeSubtitleShutdown 异常", t)
                 }
+                // UI 面板同款 teardown
+                try {
+                    nativeUiPanelShutdown(handle)
+                } catch (t: Throwable) {
+                    Log.e(LOG_TAG, "UI-PANEL: nativeUiPanelShutdown 异常", t)
+                }
                 pendingRender = null
                 nativeStop(handle)
             } catch (t: Throwable) {
@@ -507,6 +524,47 @@ class OpenXrHost(
      * Canvas 消费方。失败(扩展未启用/创建被拒/异常)loudly 降级,渲染主链路
      * 照常;本会话不重试(与 xr_depth 同款 setupAttempted 纪律)。
      */
+    /**
+     * XR 线程,nativeCreate 成功后调:装配缝([Companion.uiPanelListener])已接
+     * 才创建 surface swapchain(机制与 [subtitleAssembly] 同款;desired=false,
+     * 打开/关闭由消费方走 [setUiPanelDesired])。失败 loudly 降级,渲染主链路照常。
+     */
+    private fun uiPanelAssembly() {
+        val l = uiPanelListener ?: return
+        val size = try {
+            l.desiredSurfaceSize()
+        } catch (t: Throwable) {
+            Log.w(LOG_TAG, "UI-PANEL: desiredSurfaceSize 异常,面板停用: ${t.message}")
+            return
+        }
+        val meters = try {
+            l.desiredQuadMeters()
+        } catch (t: Throwable) {
+            Log.w(LOG_TAG, "UI-PANEL: desiredQuadMeters 异常,面板停用: ${t.message}")
+            return
+        }
+        val surface: Any? = try {
+            nativeEnableUiPanel(xrHandle, size.first, size.second,
+                meters.first, meters.second)
+        } catch (t: Throwable) {
+            Log.e(LOG_TAG, "UI-PANEL: nativeEnableUiPanel 异常", t)
+            null
+        }
+        if (surface == null) {
+            Log.w(LOG_TAG, "UI-PANEL: 面板层未就绪(原因见 logcat [XR-PANEL])")
+            mainHandler.post { if (running) l.onPanelUnavailable("见 logcat [XR-PANEL]") }
+            return
+        }
+        val s = surface as? Surface
+        if (s == null) {
+            Log.e(LOG_TAG, "UI-PANEL: 返回对象不是 android.view.Surface(${surface.javaClass}),停用")
+            mainHandler.post { if (running) l.onPanelUnavailable("Surface 类型异常") }
+            return
+        }
+        Log.i(LOG_TAG, "UI-PANEL: surface swapchain 就绪(${size.first}×${size.second}),Surface 已交装配缝(desired=false 待打开)")
+        mainHandler.post { if (running) l.onPanelSurface(s, size.first, size.second) }
+    }
+
     private fun subtitleAssembly() {
         val l = subtitleListener ?: return
         val size = try {
@@ -631,6 +689,35 @@ class OpenXrHost(
     /** teardown(xrEndSession 之前):销毁 surface swapchain + GlobalRef。 */
     private external fun nativeSubtitleShutdown(handle: Long)
 
+    // ── 阶段0 UI 面板 POC(JNI 契约在 xr_panel.cpp;与字幕同机制,资源装配期
+    //    创建(desired=false 不抢戏),打开/关闭走 [setUiPanelDesired],位姿
+    //    世界锁定由打开方一次性喂入)──
+
+    /** 装配期创建 surface swapchain( desired=false),返回 Surface jobject(null=降级)。 */
+    private external fun nativeEnableUiPanel(
+        handle: Long, width: Int, height: Int, widthMeters: Float, heightMeters: Float): Any?
+
+    /** 面板打开/关闭(主线程可调,C++ 侧 mutex 兜底;false=停挂层,资源保留)。 */
+    private external fun nativeSetUiPanelDesired(handle: Long, enabled: Boolean)
+
+    /** 面板位姿(STAGE 米;打开时一次性喂入,世界锁定不逐帧跟随)。 */
+    private external fun nativeSetUiPanelQuadPose(
+        handle: Long, px: Float, py: Float, pz: Float, qx: Float, qy: Float, qz: Float, qw: Float)
+
+    /** teardown(xrEndSession 之前):销毁 surface swapchain + GlobalRef。 */
+    private external fun nativeUiPanelShutdown(handle: Long)
+
+    /**
+     * 面板打开(xrapp UiPanel,主线程):喂世界锁定位姿并置 desired=true,
+     * 下一帧起挂 quad 层。位姿非法时 C++ 侧 poseValid=false 不挂层。
+     */
+    fun setUiPanelQuadPose(
+        px: Float, py: Float, pz: Float, qx: Float, qy: Float, qz: Float, qw: Float,
+    ) = nativeSetUiPanelQuadPose(xrHandle, px, py, pz, qx, qy, qz, qw)
+
+    /** 面板打开/关闭(true=挂层;false=停挂层,surface 资源留待 teardown)。 */
+    fun setUiPanelDesired(on: Boolean) = nativeSetUiPanelDesired(xrHandle, on)
+
     /**
      * 等级②跨线程 GPU 完成等待器(§10 #2 退路②,由 corelib 渲染层
      * XrStereoRenderer.waitForGpuCompletionCrossThread 实现——本模块不依赖
@@ -667,6 +754,29 @@ class OpenXrHost(
         fun quiesceBeforeTeardown()
     }
 
+    /**
+     * 阶段0 UI 面板 POC 装配缝(与 [SubtitleListener] 同模式;实现方 xrapp
+     * UiPanel 用 Android View 树把可交互 UI 画进 runtime Surface,xr_panel.cpp
+     * 作为第二个 XrCompositionLayerQuad 提交)。回调线程:除 quiesceBeforeTeardown
+     * 在 stop() 主线程同步执行外,其余均在主线程(post 自 XR 线程)。
+     */
+    interface UiPanelListener {
+        /** 请求的 Surface 像素尺寸(xrCreateSwapchainAndroidSurfaceKHR 的 w/h)。 */
+        fun desiredSurfaceSize(): Pair<Int, Int>
+
+        /** quad 物理尺寸(米;宽高比应与像素尺寸一致防拉伸)。 */
+        fun desiredQuadMeters(): Pair<Float, Float>
+
+        /** Surface 就绪(主线程):实现方自此可 lockCanvas 绘制。 */
+        fun onPanelSurface(surface: Surface, width: Int, height: Int)
+
+        /** 面板层未就绪(扩展未启用/创建失败;主线程,消费方落 state 不静默)。 */
+        fun onPanelUnavailable(reason: String)
+
+        /** teardown 前停写 Surface(stop() 主线程同步调用,返回后不得再写入)。 */
+        fun quiesceBeforeTeardown()
+    }
+
     companion object {
         const val LOG_TAG = "AvatarXR"
 
@@ -698,6 +808,14 @@ class OpenXrHost(
          * 消费。null = 功能关闭(FeatureFlags 关或未装配,全程零开销)。
          */
         @Volatile var subtitleListener: SubtitleListener? = null
+
+        /**
+         * 阶段0 UI 面板 POC 装配缝(与 [subtitleListener] 同款临时装配缝):
+         * xrapp(MainActivity,读 XRFeatureFlags.XR_UI_PANEL)在装配期写入,
+         * runLoop 的 uiPanelAssembly/stop()/finally teardown 三个挂点消费。
+         * null = 功能关闭(FeatureFlags 关或未装配,全程零开销)。
+         */
+        @Volatile var uiPanelListener: UiPanelListener? = null
 
         init {
             System.loadLibrary("avatarxr")

@@ -255,3 +255,9 @@
   - **凭据层**：根目录 `keystore.properties`(四行 storeFile/storePassword/keyAlias/keyPassword,已进 .gitignore)+ 密钥库 `app/aiavatar-release.jks`(RSA 2048/10950 天/alias aiavatar,被 *.jks 规则忽略)——**两者都不入库,丢了就无法再发布同签名更新,必须自行备份**。仓库里还有一个更早的 `app/release-key.jks`(2026-02-01 建),口令不可知未启用、原样保留。
   - **装配逻辑**(`app/build.gradle.kts`):keystore.properties 存在→signingConfigs 建 "release" 并挂 buildTypes.release;不存在→回落 debug 签名(保持克隆即跑)。产物重命名 `AIAvatar-v<版本>-<variant>.apk`(`applicationVariants.all` + `ApkVariantOutput.outputFileName`)。
   - **验证**：apksigner verify(v1+v2+v3 全过)+ 证书 SHA-256 与 keytool 读密钥库逐位对照;⚠ 签名与已安装的 debug 包不同,装 release 前先卸载旧包(会丢应用数据,别在用户常用设备上随手卸)。
+
+- **XR 应用功能移植阶段0+1 落地（2026-11-14，实施设计 docs/xr-app-feature-port-plan.md，POC 结题报告 docs/xr-ui-panel-poc.md 必读）**：
+  - **阶段1**：新增 `:avatar-companion` Android library，AI 配置/人物卡/世界书/绑定/四用例（SelectCharacter/SelectContext/UpdateAiSettings/UpdateLiveness）/会话装配工厂从手机 app 迁为共享正本，:app 与 :xrapp 委托；键名、默认值、数据格式与旧版迁移语义逐位保留，AiChat↔XrAiPrefs 同键同默认值对拍单测锁定。orchestrator 加性补 RoomConversationStore.flush 与 conversationStore 访问器（会话重建前冲刷）。
+  - **阶段0 POC**：可交互面板真机全项通过——第二个 surface swapchain quad 层（xr_panel.cpp）+ View 树离屏渲染 + aim pose 射线触摸注入；握把单独长按 600ms 开关；XR_CMD panel 调试通道；XRFeatureFlags.XR_UI_PANEL 总闸。
+  - **平台坑**（POC 报告 §3 全表）：PICO neo3 thumbstick **Vector2f 组合通道坏**（改绑 x/y 标量 FLOAT 动作折算，阶段2 摇杆驱动必走此路）；thumbstick/click 需在绑定组占位；**分离视图 View.post 队列永不执行**（performClick 须 UP 直调）；**View 密度必须钉 160dpi**（Surface 裸像素）；系统 IME 在面板 View 不可达（文本输入=内置键盘）；lockCanvas 不清屏需先 CLEAR。
+  - 未验项并入阶段2 首日：佩戴 p95 正式采样、系统文件选择器可达性。下一步=阶段2（面板导航与 AI 设置页，输入仲裁基线见 POC 报告）。

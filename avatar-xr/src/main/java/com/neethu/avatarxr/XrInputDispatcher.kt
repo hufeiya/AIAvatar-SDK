@@ -101,9 +101,13 @@ class XrInputDispatcher(private val onError: (String) -> Unit = {}) {
         }
     }
 
-    /** 摇杆每帧采样(active 才投;x/y ∈ -1..1)。 */
+    /**
+     * 摇杆每帧采样(x/y ∈ -1..1)。投递与否由 C++ 轮询侧决定(isActive=true 恒投;
+     * isActive=false 但值非零也投——PICO runtime 对 neo3 profile 的 isActive 怪癖,
+     * 2026-11-14 joy=0 排查,同 value 备用路径先例),[active] 仅为元数据透传。
+     */
     fun dispatchJoystick(hand: Int, active: Boolean, x: Float, y: Float) {
-        if (listener == null || !active) return
+        if (listener == null) return
         if (hand !in HAND_LEFT..HAND_RIGHT) return
         fire { it.onJoystick(hand, x, y) }
     }

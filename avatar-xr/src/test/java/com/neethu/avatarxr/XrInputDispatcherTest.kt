@@ -144,15 +144,18 @@ class XrInputDispatcherTest {
     // ── 摇杆/位姿每帧采样 ─────────────────────────────────────────────────────
 
     @Test
-    fun joystickForwardedEveryActiveFrameAndSkippedWhenInactive() {
+    fun joystickForwardedEveryFrameIncludingInactiveButNonzero() {
         val d = XrInputDispatcher()
         val l = RecordingListener()
         d.listener = l
         d.dispatchJoystick(XrInputDispatcher.HAND_LEFT, active = true, x = 0.5f, y = -1f)
         d.dispatchJoystick(XrInputDispatcher.HAND_LEFT, active = true, x = 0f, y = 0f)  // 回中也要投
+        // isActive=false 但值非零照投(投递决策在 C++ 轮询侧;PICO isActive 怪癖,
+        // 2026-11-14 joy=0 排查——active 仅为元数据,不再是丢弃条件)
         d.dispatchJoystick(XrInputDispatcher.HAND_LEFT, active = false, x = 9f, y = 9f)
         assertEquals(
-            listOf("joy(${XrInputDispatcher.HAND_LEFT},0.5,-1.0)", "joy(${XrInputDispatcher.HAND_LEFT},0.0,0.0)"),
+            listOf("joy(${XrInputDispatcher.HAND_LEFT},0.5,-1.0)", "joy(${XrInputDispatcher.HAND_LEFT},0.0,0.0)",
+                   "joy(${XrInputDispatcher.HAND_LEFT},9.0,9.0)"),
             l.events,
         )
     }

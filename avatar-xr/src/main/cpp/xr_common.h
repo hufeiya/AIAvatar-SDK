@@ -126,17 +126,34 @@ struct XrInputState {
     XrAction primaryAction{XR_NULL_HANDLE};    // primary(按钮 click,PTT 用)
     XrAction triggerAction{XR_NULL_HANDLE};
     XrAction gripAction{XR_NULL_HANDLE};
-    XrAction joystickAction{XR_NULL_HANDLE};   // thumbstick x/y
+    XrAction joystickAction{XR_NULL_HANDLE};   // thumbstick x/y(Vector2f)
+    // 轴分量标量备用(2026-11-14 joy=0 排查,第七轮探针后引入):Vector2f 组合
+    // 通道 isActive=false 且值恒 0,而标量通道全活(布尔/click/value 先例)——
+    // thumbstick/x 与 /y 本就是合法的标量输入,绑成两个 FLOAT 动作,Vector2f 死
+    // 时从双标量折算摇杆(value 备用路径的轴版)
+    XrAction joystickXAction{XR_NULL_HANDLE};
+    XrAction joystickYAction{XR_NULL_HANDLE};
     XrAction poseAction{XR_NULL_HANDLE};       // grip pose
     // value 备用动作(2026-11-13 真机排查引入):PICO runtime 对 neo3 profile 的
     // trigger/squeeze 只激活 value 组件、click 绑定恒 isActive=false 时,从模拟量
     // (>0.5=按下)折算布尔态,与 click 来源合并;两路都活时行为不变
     XrAction triggerValueAction{XR_NULL_HANDLE};
     XrAction gripValueAction{XR_NULL_HANDLE};
+    // 摇杆 click 占位动作(2026-11-14 joy=0 排查→第七轮探针证实):neo3
+    // thumbstick 的 Vector2f 通道 isActive=false 且值恒 0,绑上 thumbstick/click
+    // 后 stick_click isActive=true(探针日志)——runtime 需要摇杆 click 在绑定组
+    // 里占位;轴通道是否随之复活待真机确认,复活则本占位从诊断升级为必需
+    XrAction stickClickAction{XR_NULL_HANDLE};
+    bool lastStickClickActive{false};       // stick_click isActive 沿观察(只沿打日志)
     // value 折算的施密特迟滞锁存([0]=trigger,[1]=grip × 手):模拟量在 0.5 附近
     // 抖动会产生假按下沿(2026-11-14 真机:5 秒连发 8 次 REANCHOR),>0.6 锁存/
     // <0.4 释放,click 来源的瞬时沿不受影响
     bool valueLatched[2][2]{{false, false}, {false, false}};
+    // 绑定模式(suggestBindings 落档;dumpCurrentProfiles 时随 profile dump 再打
+    // 一条——绑定建议行发生在实例创建期,长会话下 logcat 可能已轮转出去):
+    // pico-full(18条含摇杆) / pico-mid(保守+摇杆) / pico-conservative(无摇杆)
+    // / touch-full / simple-only
+    std::string bindingMode{"unknown"};
     XrPath handPath[2]{XR_NULL_PATH, XR_NULL_PATH};   // /user/hand/left, /user/hand/right
     XrSpace poseSpace[2]{XR_NULL_HANDLE, XR_NULL_HANDLE};  // grip pose 的 action space
     bool sessionNotFocusedLogged{false};       // SESSION_NOT_FOCUSED 只解释一次

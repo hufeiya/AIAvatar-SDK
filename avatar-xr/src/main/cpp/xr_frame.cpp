@@ -19,6 +19,7 @@
 #include "xr_common.h"
 #include "xr_depth.h"
 #include "xr_subtitle.h"
+#include "xr_panel.h"
 
 #include <cmath>
 
@@ -269,7 +270,7 @@ int xrEndXRFrame(JNIEnv* env, bool rendered) {
             depthAttached = true;
         }
 
-        XrCompositionLayerBaseHeader* layers[3] = {};
+        XrCompositionLayerBaseHeader* layers[4] = {};
         uint32_t layerCount = 0;
         if (app().passthroughActive)
             layers[layerCount++] =
@@ -283,6 +284,14 @@ int xrEndXRFrame(JNIEnv* env, bool rendered) {
         if (xrSubtitleAttachLayer(layers + layerCount)) {
             ++layerCount;
             subtitleAttached = true;
+        }
+
+        // 阶段0 UI 面板 POC:第二个 quad 层(xr_panel.cpp;desired=面板开/关,
+        // 位姿世界锁定打开时喂一次)。挂字幕之后,一击停用同款纪律。
+        bool panelAttached = false;
+        if (xrPanelAttachLayer(layers + layerCount)) {
+            ++layerCount;
+            panelAttached = true;
         }
 
         XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
@@ -305,6 +314,10 @@ int xrEndXRFrame(JNIEnv* env, bool rendered) {
             // 字幕 quad 层一击停用(同款纪律)
             if (subtitleAttached &&
                 xrSubtitleDisableForSession("xrEndFrame 拒绝带 quad 层的提交")) {
+                return 3;
+            }
+            // UI 面板 quad 层一击停用(同款纪律)
+            if (panelAttached && xrPanelDisableForSession("xrEndFrame 拒绝带 quad 层的提交")) {
                 return 3;
             }
             xrThrow(env, __FILE__, __LINE__, re, "xrEndFrame");

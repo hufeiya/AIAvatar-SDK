@@ -43,6 +43,8 @@ class XrFrameSink(
         private set
 
     override fun onXrFrame(frame: com.neethu.avatarxr.XrFrame): OpenXrHost.SinkResult {
+        // 阶段0 UI 面板 POC:头部位姿快照(左眼位姿近似头部;UiPanel.open 布置用)
+        XrHeadPoseCache.update(frame.leftPoses)
         if (!reanchored) {
             reanchored = true
             firstFrameReanchored = true

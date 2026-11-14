@@ -237,12 +237,18 @@ int suggestBindings() {
             {in.joystickAction, "/user/hand/left/input/thumbstick/y"},
             {in.joystickAction, "/user/hand/right/input/thumbstick/x"},
             {in.joystickAction, "/user/hand/right/input/thumbstick/y"},
+            {in.joystickXAction, "/user/hand/left/input/thumbstick/x"},   // 标量备用:
+            {in.joystickXAction, "/user/hand/right/input/thumbstick/x"},  // Vector2f 死
+            {in.joystickYAction, "/user/hand/left/input/thumbstick/y"},   // 时按轴分量
+            {in.joystickYAction, "/user/hand/right/input/thumbstick/y"},  // 折算(轴版 value)
             {in.poseAction, "/user/hand/left/input/aim/pose"},
             {in.poseAction, "/user/hand/right/input/aim/pose"},
             {in.triggerValueAction, "/user/hand/left/input/trigger/value"},  // value 备用:
             {in.triggerValueAction, "/user/hand/right/input/trigger/value"}, // 模拟量>0.5
             {in.gripValueAction, "/user/hand/left/input/squeeze/value"},     // 折算按下,
             {in.gripValueAction, "/user/hand/right/input/squeeze/value"},    // 与 click 取或
+            {in.stickClickAction, "/user/hand/left/input/thumbstick/click"},  // 摇杆 click
+            {in.stickClickAction, "/user/hand/right/input/thumbstick/click"}, // 占位(第七轮探针证实需要)
     };
     std::vector<BindEntry> picoConservative = {
             {in.primaryAction, "/user/hand/left/input/menu/click"},
@@ -254,15 +260,43 @@ int suggestBindings() {
             {in.poseAction, "/user/hand/left/input/aim/pose"},
             {in.poseAction, "/user/hand/right/input/aim/pose"},
     };
+    // 中量档 = 保守 + 摇杆 + 摇杆 click 占位(2026-11-14 joy=0 排查):全量被拒
+    // 时摇杆不必陪葬
+    std::vector<BindEntry> picoMid = {
+            {in.primaryAction, "/user/hand/left/input/menu/click"},
+            {in.primaryAction, "/user/hand/right/input/menu/click"},
+            {in.triggerAction, "/user/hand/left/input/select/click"},
+            {in.triggerAction, "/user/hand/right/input/select/click"},
+            {in.gripAction, "/user/hand/left/input/squeeze/click"},
+            {in.gripAction, "/user/hand/right/input/squeeze/click"},
+            {in.joystickAction, "/user/hand/left/input/thumbstick/x"},
+            {in.joystickAction, "/user/hand/left/input/thumbstick/y"},
+            {in.joystickAction, "/user/hand/right/input/thumbstick/x"},
+            {in.joystickAction, "/user/hand/right/input/thumbstick/y"},
+            {in.stickClickAction, "/user/hand/left/input/thumbstick/click"},
+            {in.stickClickAction, "/user/hand/right/input/thumbstick/click"},
+            {in.poseAction, "/user/hand/left/input/aim/pose"},
+            {in.poseAction, "/user/hand/right/input/aim/pose"},
+    };
     const char* picoProfile = "/interaction_profiles/pico/neo3_controller";
-    if (suggestSingleProfile(picoProfile, "PICO 全量(单次合并 18 条)", picoFull) == 1) {
+    if (suggestSingleProfile(picoProfile, "PICO 全量(单次合并 24 条)", picoFull) == 1) {
         bound++;
+        in.bindingMode = "pico-full(24条含摇杆)";
         LOGI("[XR-INPUT] PICO 全量单次合并就位:A/B/X/Y+trigger/squeeze click+value+摇杆+aim pose");
+    } else if (suggestSingleProfile(picoProfile, "PICO 中量(保守+摇杆)", picoMid) == 1) {
+        // 中量档(2026-11-14 joy=0 排查引入):全量里 value/AB 等任一路径被当前
+        // OS 拒会整组连带摇杆一起没——先保住摇杆,牺牲 value 备用与 AB 直绑
+        bound++;
+        in.bindingMode = "pico-mid(保守+摇杆)";
+        LOGW("[XR-INPUT] PICO 全量被拒,中量档(保守+摇杆)就位:joystick 可用,"
+             "primary=menu、trigger=select(value 备用不可用)");
     } else if (suggestSingleProfile(picoProfile, "PICO 保守(KHR 风格)", picoConservative) == 1) {
         bound++;
+        in.bindingMode = "pico-conservative(无摇杆)";
         LOGW("[XR-INPUT] PICO profile 只吃保守集:joystick/A/B/value 不可用,primary=menu、trigger=select");
     } else {
-        LOGW("[XR-INPUT] PICO 自有 profile(%s)两套绑定全被拒", picoProfile);
+        in.bindingMode = "pico-rejected";
+        LOGW("[XR-INPUT] PICO 自有 profile(%s)三套绑定全被拒", picoProfile);
     }
 
     // ── ③ 兼容候选:oculus/touch_controller(部分 PICO OS 版本认它)。
@@ -281,8 +315,13 @@ int suggestBindings() {
             {in.poseAction, "/user/hand/left/input/aim/pose"},
             {in.poseAction, "/user/hand/right/input/aim/pose"},
     };
-    bound += suggestSingleProfile("/interaction_profiles/oculus/touch_controller",
-                                  "Touch 兼容候选", touchFull);
+    int touchBound = suggestSingleProfile("/interaction_profiles/oculus/touch_controller",
+                                          "Touch 兼容候选", touchFull);
+    bound += touchBound;
+    // PICO 三档全败时的兜底归属(touch 成功=touch-full;否则仅 simple 保底)
+    if (in.bindingMode == "unknown") {
+        in.bindingMode = (touchBound == 1) ? "touch-full" : "simple-only";
+    }
 
     if (bound == 0) {
         LOGE("[XR-INPUT] 所有候选 profile 绑定建议全部失败:输入不会产生任何事件"
@@ -307,6 +346,8 @@ void dumpCurrentProfiles(JNIEnv* env) {
         LOGI("[XR-INPUT] 当前交互 profile [%s]: %s", hand == 0 ? "/user/hand/left" : "/user/hand/right",
              pathToString(st.interactionProfile).c_str());
     }
+    // 绑定模式随 dump 再打一条(建议行在实例创建期,长会话可能已轮转出去)
+    LOGI("[XR-INPUT] 绑定模式: %s(joystick 是否可用以此为准)", in.bindingMode.c_str());
     in.currentProfileDumped = true;
     (void)env;
 }
@@ -615,9 +656,12 @@ void setupControllerInput(JNIEnv* env) {
                 {XR_ACTION_TYPE_BOOLEAN_INPUT, "trigger", "Trigger", &in.triggerAction},
                 {XR_ACTION_TYPE_BOOLEAN_INPUT, "grip", "Grip", &in.gripAction},
                 {XR_ACTION_TYPE_VECTOR2F_INPUT, "joystick", "Joystick", &in.joystickAction},
+                {XR_ACTION_TYPE_FLOAT_INPUT, "joystick_x", "Joystick X", &in.joystickXAction},
+                {XR_ACTION_TYPE_FLOAT_INPUT, "joystick_y", "Joystick Y", &in.joystickYAction},
                 {XR_ACTION_TYPE_POSE_INPUT, "hand_pose", "Hand Pose", &in.poseAction},
                 {XR_ACTION_TYPE_FLOAT_INPUT, "trigger_value", "Trigger Value", &in.triggerValueAction},
                 {XR_ACTION_TYPE_FLOAT_INPUT, "grip_value", "Grip Value", &in.gripValueAction},
+                {XR_ACTION_TYPE_BOOLEAN_INPUT, "stick_click", "Stick Click", &in.stickClickAction},
         };
         for (const auto& def : defs) {
             XrActionCreateInfo ci{XR_TYPE_ACTION_CREATE_INFO};
@@ -766,7 +810,8 @@ void xrInputPoll(JNIEnv* env, XrTime displayTime) {
             }
         }
 
-        // 3. 摇杆 × 双手:active 才投每帧采样(-1..1)
+        // 3. 摇杆 × 双手:active 才投每帧采样(-1..1);组合路径兜底见 3b
+        bool joystickPerHandAlive = false;
         for (int hand = 0; hand < 2; ++hand) {
             XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
             gi.action = in.joystickAction;
@@ -779,9 +824,82 @@ void xrInputPoll(JNIEnv* env, XrTime displayTime) {
                 continue;
             }
             if (st.isActive) {
+                joystickPerHandAlive = true;
                 env->CallVoidMethod(d->obj, d->mDispatchJoystick, (jint)hand, JNI_TRUE,
                                     (jfloat)st.currentState.x, (jfloat)st.currentState.y);
                 checkPending(env);
+            } else if (st.currentState.x != 0.0f || st.currentState.y != 0.0f) {
+                // isActive=false 但值非零:照投(PICO runtime 对 neo3 profile 的
+                // isActive 怪癖同款——click 恒 inactive 而 value 通道活,2026-11-13
+                // value 备用路径先例;摇杆 2026-11-14 joy=0 同症状)。语义位传
+                // active=false,Kotlin 侧值照收(死区过滤在消费方)。
+                warnThrottled(displayTime, "摇杆 isActive=false 但值非零,照投"
+                                           "(PICO isActive 怪癖,value 备用路径同款)");
+                joystickPerHandAlive = true;
+                env->CallVoidMethod(d->obj, d->mDispatchJoystick, (jint)hand, JNI_FALSE,
+                                    (jfloat)st.currentState.x, (jfloat)st.currentState.y);
+                checkPending(env);
+            }
+        }
+
+        // 3b. 摇杆组合路径兜底(2026-11-14 joy=0 排查):per-hand Vector2f 全死
+        //     (isActive=false 且值恒 0)时,查一次无 subaction 的组合路径——部分
+        //     runtime 只在组合查询下激活。有输出按右手投递(与准星的右手优先一致)。
+        if (!joystickPerHandAlive) {
+            XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+            gi.action = in.joystickAction;
+            gi.subactionPath = XR_NULL_PATH;
+            XrActionStateVector2f st{XR_TYPE_ACTION_STATE_VECTOR2F};
+            if (XR_SUCCEEDED(xrGetActionStateVector2f(app().session, &gi, &st)) &&
+                (st.isActive || st.currentState.x != 0.0f || st.currentState.y != 0.0f)) {
+                warnThrottled(displayTime, "摇杆组合路径(subaction=NULL)有输出而 per-hand 死"
+                                           "(PICO Vector2f 怪癖),按右手投递");
+                env->CallVoidMethod(d->obj, d->mDispatchJoystick, (jint)1, JNI_TRUE,
+                                    (jfloat)st.currentState.x, (jfloat)st.currentState.y);
+                checkPending(env);
+            }
+        }
+
+        // 3c. 轴分量标量兜底(2026-11-14 第七轮后引入,第八轮真机证实有效):
+        //     Vector2f 组合通道死时,从 thumbstick/x、/y 的 FLOAT 标量折算摇杆
+        //     ——标量通道全活是本仓库的既证先例(trigger/value 备用路径),且
+        //     22:40 实测右手滚动已通。双手各查各投(左手此前不滚=只查了右手);
+        //     双 0 不投(摇杆回中即无事件)
+        if (!joystickPerHandAlive) {
+            for (int hand = 0; hand < 2; ++hand) {
+                XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+                gi.action = in.joystickXAction;
+                gi.subactionPath = in.handPath[hand];
+                XrActionStateFloat sx{XR_TYPE_ACTION_STATE_FLOAT};
+                const bool xQueried = XR_SUCCEEDED(xrGetActionStateFloat(app().session, &gi, &sx));
+                gi.action = in.joystickYAction;
+                XrActionStateFloat sy{XR_TYPE_ACTION_STATE_FLOAT};
+                const bool yQueried = XR_SUCCEEDED(xrGetActionStateFloat(app().session, &gi, &sy));
+                if (xQueried && yQueried &&
+                    (sx.currentState != 0.0f || sy.currentState != 0.0f)) {
+                    warnThrottled(displayTime, "摇杆走轴分量标量备用(Vector2f 死、标量活,"
+                                               "value 备用路径同款)");
+                    env->CallVoidMethod(d->obj, d->mDispatchJoystick, (jint)hand, JNI_TRUE,
+                                        (jfloat)sx.currentState, (jfloat)sy.currentState);
+                    checkPending(env);
+                }
+            }
+        }
+
+        // 3d. 摇杆 click 诊断(纯日志,不进分发器):isActive 沿触发才打一条,
+        //     第七轮探针已证实 click 通道随占位激活;轴通道存活另看 3/3b/3c
+        {
+            XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+            gi.action = in.stickClickAction;
+            gi.subactionPath = in.handPath[0];
+            XrActionStateBoolean st{XR_TYPE_ACTION_STATE_BOOLEAN};
+            if (XR_SUCCEEDED(xrGetActionStateBoolean(app().session, &gi, &st))) {
+                const bool active = st.isActive != XR_FALSE;
+                if (active != in.lastStickClickActive) {
+                    in.lastStickClickActive = active;
+                    LOGI("[XR-INPUT] stick_click(L) isActive=%s(摇杆通道存活诊断)",
+                         active ? "true" : "false");
+                }
             }
         }
 

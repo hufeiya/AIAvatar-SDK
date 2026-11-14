@@ -5,6 +5,7 @@ import android.os.Looper
 import com.neethu.avatarxr.XrHandGesture
 import com.neethu.avatarxr.XrHandGestureListener
 import com.neethu.avatarxr.XrInputListener
+import java.util.concurrent.atomic.AtomicIntegerArray
 
 /**
  * 手柄输入消费层(契约 B 的宿主侧实现,docs/xr-openxr-feasibility.md §5 交互):
@@ -16,6 +17,8 @@ import com.neethu.avatarxr.XrInputListener
  * | 左手 握把按住+扳机按下沿 | 重新放置 reanchorToHead() | 任务 3;契约 B 无摇杆按下事件,按 ask「或自定组合」落成对称组合,已写进 state 说明 |
  * | 摇杆/位姿 | 记录(位姿供射线,摇杆暂未消费) | 位姿=STAGE 米制 |
  * | 手势:抬手+掌心摆动(P2 挥手) | 挥手回应:打招呼动画挂 play_anim 链路 | 见 [onWaveGreet];识别(抬手+掌心摆动+防抖)在 avatar-xr 的 XrHandWaveDetector 状态机,本类只消费事件 |
+ * | 握把单独长按 600ms(阶段0 POC) | 面板开/关([panelHook]) | 扳机按下沿即取消,走路/重锚组合不受影响;不新增 OpenXR 动作 |
+ * | 扳机命中面板时 | UI 点击/拖动捕获,组合键让路 | 挂点见 [PanelHook]/[panelHook];未装配时行为逐位不变 |
  *
  * 线程纪律(铁律 5):本监听全部回调在 **XR 线程**,这里只做边沿检测与射线
  * 数学(STAGE 米制,零锁),动作一律 `main.post` 投递主线程执行(查地面/
@@ -42,6 +45,42 @@ class XrInteraction(
     private val onWaveGreet: (() -> Unit)? = null,
 ) : XrInputListener, XrHandGestureListener {
 
+    /**
+     * 面板输入挂点(阶段0 POC,docs/xr-app-feature-port-plan.md §5.1/§5.2;
+     * 宿主实现 = UiPanelInputBridge)。全部回调在 XR 线程;返回 true = 本事件被
+     * 面板消费,原组合键不再处理。[panelHook] 为 null 或面板关闭时,本类行为与
+     * 无挂点逐位一致(POC 开关一键回退)。
+     */
+    interface PanelHook {
+        /** 每帧 aim pose(位姿本身照常存入本类;命中判定在实现方)。 */
+        fun onAimPose(
+            hand: Int, px: Float, py: Float, pz: Float,
+            qx: Float, qy: Float, qz: Float, qw: Float,
+        )
+
+        /**
+         * 扳机事件。按下沿:返回 true = 命中面板,UI 捕获(组合键不触发);
+         * 松开沿:面板手势(若在途)收 UP 并返回 true。整手势期间后续扳机事件
+         * 仍投给实现方(§5.2「整个按下至释放手势须捕获」)。
+         */
+        fun onTrigger(hand: Int, pressed: Boolean): Boolean
+
+        /**
+         * 组合键让路查询(纯查询无副作用;握把按下沿且扳机已按住时问):
+         * 返回 true = 面板在途手势/射线命中中,走动/重锚组合让路(§5.2)。
+         */
+        fun suppressCombo(hand: Int): Boolean
+
+        /** 摇杆每帧采样。返回 true = 面板滚动已消费。 */
+        fun onJoystick(hand: Int, x: Float, y: Float): Boolean
+
+        /** 握把单独长按到期(无扳机 600ms)。返回 true = 面板开关已消费。 */
+        fun onGripLongPress(hand: Int): Boolean
+    }
+
+    /** 面板输入挂点(MainActivity 装配期写入;XR 线程读,@Volatile 换手)。 */
+    @Volatile var panelHook: PanelHook? = null
+
     private val main = Handler(Looper.getMainLooper())
 
     /**
@@ -52,8 +91,10 @@ class XrInteraction(
     @Volatile var floorYStageSnapshot: Float? = null
 
     // ── XR 线程状态(仅 XR 线程读写,无锁)────────────────────────────────────
-    private val trigger = BooleanArray(HAND_COUNT)
-    private val grip = BooleanArray(HAND_COUNT)
+    // trigger/grip 用原子 Int 数组(0/1):JVM 无 AtomicBooleanArray;XR 线程沿
+    // 检测写,主线程握把长按到期复检读(原子换手;沿语义不变)
+    private val trigger = AtomicIntegerArray(HAND_COUNT)
+    private val grip = AtomicIntegerArray(HAND_COUNT)
     private val hasPose = BooleanArray(HAND_COUNT)
     private val pose = arrayOf(FloatArray(POSE_FLOATS), FloatArray(POSE_FLOATS))
     var poseUpdates: Long = 0
@@ -65,6 +106,10 @@ class XrInteraction(
     var pointMissesNoFloor: Int = 0
         private set
 
+    /** 摇杆事件累计(XR_CMD state 的 interaction 行;0 = runtime 未投摇杆事件)。 */
+    var joystickEvents: Int = 0
+        private set
+
     // ── 契约 B:XrInputListener(XR 线程回调)─────────────────────────────────
 
     override fun onPrimaryButton(hand: Int, pressed: Boolean) {
@@ -74,21 +119,45 @@ class XrInteraction(
     }
 
     override fun onTrigger(hand: Int, pressed: Boolean) {
-        val was = trigger[hand]
-        trigger[hand] = pressed
-        if (!was && pressed) onComboEdge(hand)
+        val was = trigger.getAndSet(hand, if (pressed) 1 else 0) != 0
+        if (!was && pressed) {
+            // 扳机按下沿:先取消两手的握把长按(长按要求「无扳机」),再试面板
+            // 捕获(§5.2 命中即 UI 优先),未命中才走原组合键
+            cancelGripLongPress()
+            if (panelHook?.onTrigger(hand, true) == true) return
+            onComboEdge(hand)
+        } else if (was && !pressed) {
+            // 松开沿:面板手势(若在途)收 UP;未捕获时 hook 无副作用返回 false
+            panelHook?.onTrigger(hand, false)
+        }
     }
 
     override fun onGrip(hand: Int, pressed: Boolean) {
-        val was = grip[hand]
-        grip[hand] = pressed
-        // 组合完成可以两种次序到达(先扣扳机再握把/先握把再扣扳机),两边都触发
-        if (!was && pressed && trigger[hand]) onComboEdge(hand)
+        val was = grip.getAndSet(hand, if (pressed) 1 else 0) != 0
+        if (!was && pressed) {
+            // 握把单独长按(无扳机 600ms)= 面板开关入口(阶段0 POC,不新增
+            // OpenXR 动作);扳机已按住 = 组合键,不 arm
+            if (trigger.get(hand) == 0) armGripLongPress(hand)
+            // 组合完成可以两种次序到达(先扣扳机再握把/先握把再扣扳机),两边都触发;
+            // 面板手势/命中在途时让路(§5.2:UI 优先,不能同时执行场景走动)
+            if (trigger.get(hand) != 0 && panelHook?.suppressCombo(hand) != true) {
+                onComboEdge(hand)
+            }
+        }
+        if (was && !pressed) cancelGripLongPress(hand)
     }
 
     override fun onJoystick(hand: Int, x: Float, y: Float) {
-        // 摇杆暂未消费(契约 B 无「摇杆按下」事件,重新放置已落成握把+扳机组合);
-        // 值打点留观,后续批次接走动驱动
+        // 摇杆此前无消费方(契约 B 无「摇杆按下」事件,重新放置已落成握把+扳机
+        // 组合);面板 POC:开+命中时滚动(hook 未装配/未消费则原样无操作)。
+        // 诊断仪表(2026-11-14 第二轮「滚动无反应」排查):joystickEvents=0 =
+        // runtime 没投事件(交互 profile 未绑 thumbstick;khr/simple_controller
+        // 下无摇杆),>0 = 链路通,问题在命中判定/滚动消费
+        joystickEvents++
+        if (joystickEvents == 1) {
+            log("INPUT: joystick 首帧 hand=$hand x=$x y=$y(摇杆事件链路通)")
+        }
+        panelHook?.onJoystick(hand, x, y)
     }
 
     override fun onControllerPose(
@@ -100,6 +169,8 @@ class XrInteraction(
         p[3] = qx; p[4] = qy; p[5] = qz; p[6] = qw
         hasPose[hand] = true
         poseUpdates++
+        // 面板射线求交消费方(XR 线程;位姿快照已存,hook 只读计算)
+        panelHook?.onAimPose(hand, px, py, pz, qx, qy, qz, qw)
     }
 
     // ── 手势事件(P2「挥手回应」,XR 线程回调)───────────────────────────────
@@ -125,11 +196,39 @@ class XrInteraction(
         main.post { hook() }
     }
 
+    // ── 握把单独长按 → 面板开关(阶段0 POC)────────────────────────────────────
+    // 定时在主线程(Handler),到期复检读原子状态:握把仍按住且扳机仍松开才触发
+    // ——走路/重锚(握把+扳机)先按下扳机即取消,不会误开面板。panelHook 未装配
+    // 时不 arm,零开销。
+
+    private val gripLongPressRunnables = arrayOfNulls<Runnable>(HAND_COUNT)
+
+    private fun armGripLongPress(hand: Int) {
+        if (panelHook == null) return
+        cancelGripLongPress(hand)
+        val r = Runnable {
+            if (grip.get(hand) != 0 && trigger.get(hand) == 0) {
+                panelHook?.onGripLongPress(hand)
+            }
+        }
+        gripLongPressRunnables[hand] = r
+        main.postDelayed(r, GRIP_LONG_PRESS_MS)
+    }
+
+    /** hand=-1 = 取消两手(扳机按下沿取消全部,避免任一手势在途误触发)。 */
+    private fun cancelGripLongPress(hand: Int = -1) {
+        for (h in 0 until HAND_COUNT) {
+            if (hand != -1 && h != hand) continue
+            gripLongPressRunnables[h]?.let { main.removeCallbacks(it) }
+            gripLongPressRunnables[h] = null
+        }
+    }
+
     // ── 组合键边沿(XR 线程)───────────────────────────────────────────────────
 
     /** 「握把按住 + 扳机按下」组合完成(两种次序都算一次)。 */
     private fun onComboEdge(hand: Int) {
-        if (!grip[hand] || !trigger[hand]) return
+        if (grip.get(hand) == 0 || trigger.get(hand) == 0) return
         val p = pose[hand]
         if (!hasPose[hand]) {
             log("INPUT: hand=$hand 握把+扳机 但尚无手柄位姿,忽略")
@@ -184,7 +283,8 @@ class XrInteraction(
     /** state 快照用摘要。 */
     fun describeState(): String =
         "poseUpdates=$poseUpdates pointReq=$pointRequests(pointMissNoFloor=$pointMissesNoFloor) " +
-            "reanchorReq=$reanchorRequests waveReq=$waveRequests(waveNoHook=$waveDroppedNoHook)"
+            "reanchorReq=$reanchorRequests waveReq=$waveRequests(waveNoHook=$waveDroppedNoHook) " +
+            "joy=$joystickEvents"
 
     companion object {
         private const val HAND_COUNT = 2
@@ -192,6 +292,9 @@ class XrInteraction(
         private const val HAND_LEFT = 0
         private const val HAND_RIGHT = 1
         private const val HIT_FMT = "%.2f"
+
+        /** 握把单独长按判面板手势的阈值(扳机按下沿即取消;走路/重锚不受影响)。 */
+        private const val GRIP_LONG_PRESS_MS = 600L
 
         /**
          * 挥手回应动画(app/src/main/assets/animations 正本里的打招呼类 VRMA,
