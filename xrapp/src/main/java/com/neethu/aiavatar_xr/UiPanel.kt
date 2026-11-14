@@ -12,6 +12,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
+import android.text.method.PasswordTransformationMethod
 import android.util.Log
 import android.view.ContextThemeWrapper
 import android.view.MotionEvent
@@ -24,8 +25,26 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.neethu.avatarcompanion.ai.AiChatPrefs
+import com.neethu.avatarcompanion.ai.loadAiPrefs
 import com.neethu.avatarxr.OpenXrHost
 import com.neethu.avatarxr.XrSubtitleQuadPose
+
+/**
+ * 分离视图的点击接线(POC §3-3 平台坑,UiPanel 页签/键盘与 UiPanelSettingsPage
+ * 表单按钮共用)。⚠未 attach 的 View,`performClick` 内部的 View.post 落在
+ * HandlerActionQueue,attach 前永不执行 → onClick 永不触发(2026-11-14 第三轮
+ * 真机「按钮变色但无计数/▲▼ 无反应」根因;SeekBar 不经 post 所以能拖)。UP 时
+ * 直接调 performClick()(公开 API)补上;返回 false 让原生按压态照常,原生
+ * post 的那份永不执行,不会双击。
+ */
+internal fun View.clickWhenDetached(onClick: () -> Unit) {
+    setOnClickListener { onClick() }
+    setOnTouchListener { v, ev ->
+        if (ev.actionMasked == MotionEvent.ACTION_UP) v.performClick()
+        false
+    }
+}
 
 /**
  * 每帧头部位姿快照(XrFrameSink 主线程逐帧覆写;面板打开时读一次做世界锁定
@@ -47,11 +66,12 @@ object XrHeadPoseCache {
  * 阶段0 POC 定案,结论见 docs/xr-ui-panel-poc.md §2):Android View 树离屏渲染
  * 进 runtime Surface(经 [OpenXrHost.UiPanelListener] 装配缝 → xr_panel.cpp 第二
  * 个 XrCompositionLayerQuad),View 树 =「页签栏 + 页容器」,页签清单正本在
- * [PanelTab](对话/人物/动作表情/设置)。本片页内容:对话 = 会话状态摘要
+ * [PanelTab](对话/人物/动作表情/设置)。页内容:对话 = 会话状态摘要
  * ([chatSummaryLines] 回调取行文本,聊天展示仍由 SubtitlePanel 独立 quad 承担,
- * 不做聊天列表);人物/动作表情 = 占位(阶段3/4 接入);设置 = shell 占位
- * (分片3 填表单)。POC 验证控件(按钮 A/▲▼/滑杆/测试开关/IME 实验编辑框)
- * 已删除,其结论固定在 poc 文档 §2。
+ * 不做聊天列表);人物/动作表情 = 占位(阶段3/4 接入);设置 = AI 表单
+ * ([UiPanelSettingsPage],分片3:五字段草稿,保存按钮占位待分片4 接线)。
+ * POC 验证控件(按钮 A/▲▼/滑杆/测试开关/IME 实验编辑框)已删除,其结论固定
+ * 在 poc 文档 §2。
  *
  * 纪律(与 SubtitlePanel 同源,差异处注明):
  * - View 创建/measure/layout/dispatchTouchEvent/draw 全在**主线程**(View 非线程
@@ -127,6 +147,9 @@ class UiPanel(
     /** 对话页摘要文本(进入该页时经 [chatSummaryLines] 刷新快照)。 */
     private var chatSummaryView: TextView? = null
 
+    /** 设置页表单(分片3;进入该页时 [UiPanelSettingsPage.onEnter] 载入草稿)。 */
+    private var settingsPage: UiPanelSettingsPage? = null
+
     /** 当前页滚动容器(dispatchScroll 目标;切页时更新)。 */
     private var scroller: ScrollView? = null
     private val editors = ArrayList<EditText>()
@@ -199,7 +222,11 @@ class UiPanel(
         host.setUiPanelQuadPose(q.px, q.py, q.pz, q.qx, q.qy, q.qz, q.qw)
         isOpen = true
         host.setUiPanelDesired(true)
-        if (currentTab == PanelTab.CHAT) refreshChatSummary()  // 打开即取最新快照
+        when (currentTab) {
+            PanelTab.CHAT -> refreshChatSummary()          // 打开即取最新快照
+            PanelTab.SETTINGS -> settingsPage?.onEnter()   // 打开即载入当前配置草稿
+            else -> Unit
+        }
         layoutTree()
         markDirty()
         log("UI-PANEL: 已打开 @ (%.2f,%.2f,%.2f)m yaw-billboard %.0f°,世界锁定".format(
@@ -230,7 +257,12 @@ class UiPanel(
             "draws=$drawCostSummary placement=" + (p?.let {
                 "(%.2f,%.2f,%.2f)m".format(it.px, it.py, it.pz)
             } ?: "未布置") +
-            " editor=" + (activeEditor?.text?.toString()?.take(12) ?: "-") +
+            " editor=" + (activeEditor?.let { ed ->
+                // Key 编辑框是密码遮罩:state/日志只报位数不回显内容(计划 §6.3)
+                if (ed.transformationMethod is PasswordTransformationMethod)
+                    "密码框(${ed.text?.length ?: 0} 字符)"
+                else ed.text?.toString()?.take(12)
+            } ?: "-") +
             if (quiesced) " quiesced" else ""
     }
 
@@ -392,7 +424,7 @@ class UiPanel(
         switchTab(currentTab)  // 初次进默认页(选中态/滚动/CHAT 摘要一并就位)
     }
 
-    /** 各页内容(建树期调用一次;对话=状态摘要,人物/动作表情/设置=占位)。 */
+    /** 各页内容(建树期调用一次;对话=状态摘要,人物/动作表情=占位,设置=表单)。 */
     private fun pageContent(tab: PanelTab): View {
         val list = LinearLayout(themed).apply {
             orientation = LinearLayout.VERTICAL
@@ -411,8 +443,15 @@ class UiPanel(
                 "人物列表/激活/导入:阶段3 接入(本页为占位)。", 28f, COLOR_TEXT))
             PanelTab.MOTION -> list.addView(text(
                 "动作/表情目录与预览:阶段4 接入(本页为占位)。", 28f, COLOR_TEXT))
-            PanelTab.SETTINGS -> list.addView(text(
-                "AI 设置表单:阶段2 分片3 填入(本页为 shell 占位)。", 28f, COLOR_TEXT))
+            PanelTab.SETTINGS -> {
+                // 分片3:AI 设置表单(五字段草稿;保存按钮占位禁用,分片4 接
+                // XrCompanionHost.apply)。编辑框/循环按钮经页面自建,草稿读写
+                // 只经 SettingsFormState,载入时机见 switchTab/onEnter。
+                val page = UiPanelSettingsPage(
+                    themed, ::loadSettingsDraft, ::makeEditor, ::markDirty, log)
+                settingsPage = page
+                list.addView(page.build())
+            }
         }
         return list
     }
@@ -429,7 +468,11 @@ class UiPanel(
         scroller = pageScrolls[tab]
         scroller?.scrollTo(0, 0)  // 切页不保留旧页读位
         tabButtons.forEach { (t, b) -> b.styleTab(selected = t == tab) }
-        if (tab == PanelTab.CHAT) refreshChatSummary()
+        when (tab) {
+            PanelTab.CHAT -> refreshChatSummary()
+            PanelTab.SETTINGS -> settingsPage?.onEnter()  // 进设置页即载入当前配置草稿
+            else -> Unit
+        }
         updateKeyboardVisibility()
         markDirty()
     }
@@ -440,19 +483,14 @@ class UiPanel(
     }
 
     /**
-     * 分离视图的点击接线。⚠未 attach 的 View,`performClick` 内部的 View.post
-     * 落在 HandlerActionQueue,attach 前永不执行 → onClick 永不触发(2026-11-14
-     * 第三轮真机「按钮变色但无计数/▲▼ 无反应」根因;SeekBar 不经 post 所以能拖)。
-     * UP 时直接调 performClick()(公开 API)补上;返回 false 让原生按压态照常,
-     * 原生 post 的那份永不执行,不会双击。
+     * 设置页草稿源(进设置页时取):共享编解码正本 loadAiPrefs(含旧键迁移
+     * 兜底)读 XR 自己的 `demo_settings`——与 XrBrainHost.prefs(XrAiPrefs)
+     * 和分片4 保存链同一 prefs 文件。方案原文「XrCompanionHost.currentPrefs」
+     * 该访问器暂不存在(宿主实例分片4 才装配),本片先直读同一文件,分片4 接
+     * 保存链时如需统一入口再收敛。
      */
-    private fun View.clickWhenDetached(onClick: () -> Unit) {
-        setOnClickListener { onClick() }
-        setOnTouchListener { v, ev ->
-            if (ev.actionMasked == MotionEvent.ACTION_UP) v.performClick()
-            false
-        }
-    }
+    private fun loadSettingsDraft(): AiChatPrefs =
+        loadAiPrefs(appContext.getSharedPreferences(XrAiPrefs.PREFS_NAME, Context.MODE_PRIVATE))
 
     /**
      * 关闭时按压态整体复位(递归)。手势中途面板关闭(如 XR_CMD panel close/
@@ -504,10 +542,11 @@ class UiPanel(
 
     /**
      * 编辑框工厂(阶段2 文本输入的唯一入口=内置键盘,系统 IME 不可达为 POC
-     * §1 实证结论,不走 showSoftInput)。本片四页均无编辑框,工厂预留给分片3
-     * 设置表单;焦点即 [activeEditor] + 键盘按需显隐 + 光标心跳。
+     * §1 实证结论,不走 showSoftInput)。设置表单(分片3,UiPanelSettingsPage)
+     * 经本工厂创建编辑框;[onTextChanged] = 文本变化回写钩子(表单回写草稿),
+     * 焦点即 [activeEditor] + 键盘按需显隐 + 光标心跳。
      */
-    private fun makeEditor(hint: String): EditText =
+    private fun makeEditor(hint: String, onTextChanged: () -> Unit = {}): EditText =
         EditText(themed).apply {
             textSize = 28f
             setSingleLine(true)
@@ -540,6 +579,7 @@ class UiPanel(
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun afterTextChanged(s: Editable?) {
+                    onTextChanged()
                     markDirty()
                 }
             })
