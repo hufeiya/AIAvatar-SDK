@@ -468,6 +468,16 @@ class AvatarSession(
     private val extractor: TagExtractor = InlineTagExtractor()
     private val chunker = SentenceChunker(options.chunkerOptions)
     private val store: ConversationStore = store
+
+    /**
+     * 当前会话的对话历史存储（只读暴露）。上下文/会话切换前的落库冲刷缝：
+     * 注入 [com.neethu.orchestrator.history.RoomConversationStore] 时，切换到
+     * 另一 contextId 前先 `(conversationStore as? RoomConversationStore)?.flush()`
+     * 等待镜像的待落库写完成，再关旧会话（close 不等 store）——
+     * docs/xr-app-feature-port-plan.md §4.3「切换需明确等待/停止顺序」。
+     */
+    val conversationStore: ConversationStore get() = store
+
     private val replyBuffer = StringBuilder()
     /** 标签剥离后的正文（与 [replyBuffer] 同步累积，LlmPrompt 日志的"解析后"一路）。 */
     private val cleanBuffer = StringBuilder()

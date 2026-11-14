@@ -128,6 +128,11 @@ import com.neethu.orchestrator.card.CharacterCardStore
 import com.neethu.orchestrator.card.expandCardMacros
 import com.neethu.orchestrator.card.SystemPromptAssembler
 import com.neethu.orchestrator.card.spokenGreeting
+import com.neethu.avatarcompanion.card.getOrNull
+import com.neethu.avatarcompanion.usecase.SelectCharacter
+import com.neethu.avatarcompanion.usecase.SelectContext
+import com.neethu.avatarcompanion.usecase.UpdateAiSettings
+import com.neethu.avatarcompanion.usecase.UpdateLiveness
 import com.neethu.orchestrator.face.GazeMode
 import com.neethu.orchestrator.face.MimicFaceMapper
 import com.neethu.orchestrator.autonomy.AutonomyDecisionEnhancer
@@ -288,9 +293,8 @@ private const val KEY_SELECTED_MODEL = "selected_model"
 /** 无持久化存档时的默认模型（assets/vrms 内置）。 */
 private const val DEFAULT_MODEL = "FreeTestCharacterAsuna_1024.vrm"
 private const val KEY_APP_LANGUAGE = "app_language"
-private const val KEY_AI_CONTEXT_ID = "ai_context_id"
-/** 当前上下文创建时的大模型身份签名（[llmIdentitySignature]）；换模型即轮换上下文。 */
-private const val KEY_AI_CONTEXT_LLM_SIG = "ai_context_llm_sig"
+// 对话上下文键(ai_context_id / ai_context_llm_sig)正本已迁 :avatar-companion
+// 的 SelectContext 用例(§4.3),键名不变。
 private const val KEY_AI_INPUT_MODE = "ai_input_mode"
 private const val KEY_VIDEO_PIP_X = "ai_video_pip_x"
 private const val KEY_VIDEO_PIP_Y = "ai_video_pip_y"
@@ -308,13 +312,10 @@ private const val KEY_RENDER_IBL_MIGRATED = "render_ibl_migrated_13000"
  */
 private const val MIMIC_FACE_FRESH_MS = 500L
 
-/** 新上下文的随机 id（UUID；ai_cmd select_context 支持前缀匹配）。 */
-private fun newContextId(): String = java.util.UUID.randomUUID().toString()
-
 /**
  * 卡片人设应用到会话：卡片默认人设（英文模式下预置中文卡替换为英文人设）+
  * 设置页人工编辑覆盖（session 重建也必须重放覆盖，否则编辑会被 assemble 冲掉）。
- * 预置 grid、导入列表、adb 导入共用。
+ * 提示词编辑入口共用（激活/延迟激活事务的正本在共享层 SelectCharacter 用例）。
  */
 private fun applyCardToSession(
     session: AvatarSession,
@@ -524,9 +525,17 @@ internal class DemoUiState(context: Context) {
     var motionSettings by mutableStateOf(prefs.loadMotionSettings())
         private set
 
+    /** 拟人感设置用例(§4.3 共享层正本):持久化与会话应用(applyLivenessSettings)的规则面。 */
+    private val updateLiveness = UpdateLiveness(prefs)
+
     fun updateMotionSettings(m: MotionSettings) {
+        updateLiveness.update(m)
         motionSettings = m
-        prefs.saveMotionSettings(m)
+    }
+
+    /** 拟人感设置应用到会话(设置变化与会话重建后各调一次;正本 UpdateLiveness.applyTo)。 */
+    fun applyLivenessTo(session: AvatarSession?) {
+        updateLiveness.applyTo(session)
     }
 
     /**
@@ -706,8 +715,8 @@ internal class DemoUiState(context: Context) {
      * 无卡则设全局书。返回 null = 不可解析。会话应用（applyLorebookToSession）
      * 由组合层跟进——DemoUiState 不持有 session。
      */
-    fun importLorebookBytes(bytes: ByteArray, suggestedName: String? = null): LorebookLibrary.Entry? {
-        val entry = lorebookLibrary.import(bytes, suggestedName) ?: return null
+    fun importLorebookBytes(bytes: ByteArray, suggestedName: String? = null): LorebookLibraryEntry? {
+        val entry = lorebookLibrary.import(bytes, suggestedName).getOrNull() ?: return null
         lorebooks = lorebookLibrary.entries
         val card = activeCardFile
         if (card != null) {
@@ -746,11 +755,23 @@ internal class DemoUiState(context: Context) {
     // ── 对话上下文（任务 3：Room 持久化的多套对话历史）────────────────────
 
     /**
+     * 上下文用例(§4.3 共享层正本):id/身份签名的持有、切换、新建、删除的
+     * 状态机与持久化都在那里(键名 ai_context_id/ai_context_llm_sig 不变);
+     * 本类只把结果镜像进 Compose 状态驱动重组,会话由 produceState 依
+     * contextId 重建。
+     */
+    val selectContext = SelectContext(
+        prefs,
+        messagesDao = ConversationDatabase.getInstance(appContext).messageDao(),
+        sessionsDao = ConversationDatabase.getInstance(appContext).sessionDao(),
+    )
+
+    /**
      * 当前上下文 id。会话身份 = AI 配置 + 上下文：新建/切换上下文即重建
      * AvatarSession（换一条 RoomConversationStore），旧上下文的历史保留在
      * 库里可随时切回。id 持久化，重启后继续同一上下文。
      */
-    var contextId by mutableStateOf(prefs.getString(KEY_AI_CONTEXT_ID, null) ?: newContextId())
+    var contextId by mutableStateOf(selectContext.contextId)
         private set
 
     /**
@@ -759,41 +780,45 @@ internal class DemoUiState(context: Context) {
      * 实现可能不同，旧对话里的标签对新模型不再可靠）。升级首次启动无记录时
      * 只采纳当前值不轮换（无从判断上次用的什么模型）。
      */
-    var contextLlmSig: String? = null
-        private set
+    val contextLlmSig: String? get() = selectContext.identitySig
 
     init {
-        if (prefs.getString(KEY_AI_CONTEXT_ID, null) == null) {
-            prefs.edit().putString(KEY_AI_CONTEXT_ID, contextId).apply()
-        }
-        contextLlmSig = prefs.getString(KEY_AI_CONTEXT_LLM_SIG, null) ?: llmIdentitySignature(aiPrefs)
-        prefs.edit().putString(KEY_AI_CONTEXT_LLM_SIG, contextLlmSig).apply()
+        selectContext.adoptInitialIdentity(llmIdentitySignature(aiPrefs))
     }
+
+    /** 改 AI 配置用例(§4.3 共享层正本):落库+卡音色写回+身份轮换上下文的状态机。 */
+    private val updateAiSettings = UpdateAiSettings(
+        prefs,
+        activeCardFile = { cardLibrary.activeFile },
+        bindings = cardBindings,
+        contexts = selectContext,
+    )
 
     /** 切换到已有上下文并持久化；会话由 produceState 依 contextId 重建。 */
     fun switchContext(id: String) {
+        selectContext.switchTo(id)
         contextId = id
-        prefs.edit().putString(KEY_AI_CONTEXT_ID, id).apply()
     }
 
     /** 新建上下文（随机 id）：空历史起步，旧上下文不动。 */
     fun newContext() {
-        switchContext(newContextId())
+        contextId = selectContext.newContext()
+    }
+
+    /** 删除上下文(Room 行删除,删当前则自动新建;当前态镜像随用例同步)。 */
+    suspend fun deleteContext(id: String) {
+        selectContext.deleteContext(id)
+        contextId = selectContext.contextId
     }
 
     /** 已导入的卡片（镜像 cardLibrary.cards，驱动 UI 重组）。 */
     var cards by mutableStateOf(cardLibrary.cards)
         private set
 
-    /** 当前激活卡片的文件名；null = 未激活。 */
+    /** 当前激活卡片的文件名；null = 未激活（激活事务正本 = 共享层 SelectCharacter 用例，
+     *  DemoScreen 装配;其 pendingGreeting/开场白弹层状态随用例,镜像读 activeCardFile）。 */
     var activeCardFile by mutableStateOf(cardLibrary.activeFile)
         private set
-
-    /**
-     * 激活卡片时 AI 会话尚不可用（未配置服务）则记下文件名，会话就绪后由
-     * DemoScreen 补播一次开场白；仅内存，不跨进程。
-     */
-    var pendingGreetingFile: String? = null
 
     init {
         refreshAnimationFiles(context)
@@ -831,23 +856,13 @@ internal class DemoUiState(context: Context) {
      * 更新 AI 对话配置并持久化。大模型身份（服务商/模型）变化时同步新开
      * 上下文：协议目录按所配模型钉住（AvatarSession 每上下文只注入一次），
      * 换模型后旧历史里的标签对新模型不再可靠，历史跟着换新。语音/Key 等
-     * 不影响模型能力的字段变化不轮换，对话延续。
+     * 不影响模型能力的字段变化不轮换，对话延续。落库/写回/轮换的正本在
+     * 共享层 UpdateAiSettings 用例（§4.3）；本类同步 Compose 镜像。
      */
     fun updateAiPrefs(p: AiChatPrefs) {
-        val oldSig = contextLlmSig
-        // 卡级绑定写回（P2-3）：激活卡期间改音色 = 记到该卡的「换人」档案
-        val oldVoice = aiPrefs.voice
-        aiPrefs = p
-        prefs.saveAiPrefs(p)
-        if (p.voice != oldVoice) {
-            activeCardFile?.let { file ->
-                cardBindings.update(file, CardBinding(voice = p.voice.ifBlank { null }))
-            }
-        }
-        val newSig = llmIdentitySignature(p)
-        if (oldSig != null && newSig != oldSig) newContext()
-        contextLlmSig = newSig
-        prefs.edit().putString(KEY_AI_CONTEXT_LLM_SIG, newSig).apply()
+        val outcome = updateAiSettings.apply(p, previous = aiPrefs)
+        aiPrefs = outcome.saved
+        if (outcome.contextRotated) contextId = outcome.contextId
     }
 
     // ── 人物卡 ────────────────────────────────────────────────────────────
@@ -871,7 +886,7 @@ internal class DemoUiState(context: Context) {
 
     /** 从 SAF Uri 导入；null = 不可读或解析失败。成功后刷新列表。 */
     fun importCard(context: Context, uri: Uri): CharacterCardStore.Entry? {
-        val entry = cardLibrary.import(context, uri) ?: return null
+        val entry = cardLibrary.import(context, uri).getOrNull() ?: return null
         cards = cardLibrary.cards
         extractEmbeddedLorebook(entry.fileName, entry.card)
         return entry
@@ -879,7 +894,7 @@ internal class DemoUiState(context: Context) {
 
     /** 字节级导入（adb 调试命令用），与 UI 导入同一条落盘/索引路径。 */
     fun importCardBytes(bytes: ByteArray): CharacterCardStore.Entry? {
-        val entry = cardLibrary.importBytes(bytes) ?: return null
+        val entry = cardLibrary.importBytes(bytes).getOrNull() ?: return null
         cards = cardLibrary.cards
         extractEmbeddedLorebook(entry.fileName, entry.card)
         return entry
@@ -901,22 +916,14 @@ internal class DemoUiState(context: Context) {
         return name
     }
 
-    /** 激活/取消激活（null）并持久化；会话内的系统提示由 DemoScreen 处理。 */
-    fun setActiveCard(fileName: String?) {
-        activeCardFile = fileName
-        cardLibrary.setActive(fileName)
-        if (fileName == null) pendingGreetingFile = null
-    }
-
-    /** 删除卡片；若删的是激活卡同时清激活态。 */
-    fun deleteCard(fileName: String) {
-        cardLibrary.delete(fileName)
+    /**
+     * 卡片激活态镜像刷新（激活/删除事务由共享层 SelectCharacter 用例驱动
+     * CardLibrary 状态,这里同步 Compose 镜像;DemoScreen 的 lambda 在每次
+     * 事务后调用）。
+     */
+    fun refreshCardMirror() {
         cards = cardLibrary.cards
-        cardBindings.remove(fileName)
-        if (activeCardFile == fileName) {
-            activeCardFile = null
-            pendingGreetingFile = null
-        }
+        activeCardFile = cardLibrary.activeFile
     }
 
     /**
@@ -1284,6 +1291,10 @@ private fun DemoScreen(
         // 设置页逐字符提交配置；不等输入停稳就 ensure 会把会话每个按键重建一次，
         // 正在播放/合成的回合被反复杀掉（表现为"还没输完就不出声了"）。
         delay(800)
+        // 上下文切换的落库冲刷（ContextHandover 契约第 1 步，§4.3）：store 的
+        // 写是异步的而 configure 关旧会话不等 store——换 contextId/重建前先
+        // 等待旧会话内存镜像的待落库写完成，进程中断不再丢最后一笔。
+        aiChat.flushPendingHistory()
         value = aiChat.ensure(
             prefs = uiState.aiPrefs,
             ready = state is AvatarState.Ready,
@@ -1309,6 +1320,29 @@ private fun DemoScreen(
             s.skills.register(mimicSkill)
         }
     }
+
+    // ── 人物卡激活事务用例（§4.3 共享层正本）：UI 只发意图（activate/deactivate/
+    // chooseGreeting）并观察状态（pendingGreeting/greetingChooser），会话内副作用
+    // 与延迟激活时序的正本在 SelectCharacter；宿主专有能力经端口注入。
+    val selectCharacter = remember {
+        SelectCharacter(
+            cards = uiState.cardLibrary,
+            bindings = uiState.cardBindings,
+            lorebooks = uiState.lorebookLibrary,
+            sessionProvider = { session },
+            voiceRestore = { voice -> uiState.updateAiPrefs(uiState.aiPrefs.copy(voice = voice)) },
+            currentVoice = { uiState.aiPrefs.voice },
+            modelRestore = { uiState.selectModel(it) },
+            knownModels = { uiState.builtinModelFiles + uiState.importedModelFiles },
+            localize = { entry -> localizedCard(uiState, entry) },
+            promptOverrideFor = { fileName -> uiState.cardPromptOverride(fileName) },
+            clearPromptOverride = { fileName -> uiState.setCardPromptOverride(fileName, null) },
+            speak = { s, text -> scope.launch { runCatching { s.speak(text) } } },
+            userAlias = { promptTextsOf(uiState.lang).userAlias },
+        )
+    }
+    /** 开场白选择弹层意图（P1-3 alternateGreetings）：非空 = 待选择（正本随用例）。 */
+    val greetingChooserFile by selectCharacter.greetingChooser.collectAsState()
 
     // 模型（重）加载完成后刷新 FaceDriver 的表情集合：ensure 只在会话首次
     // Ready 时启动驱动，同一会话内换模型（含 adb load_model）新模型的 morph
@@ -1365,46 +1399,21 @@ private fun DemoScreen(
     }
 
     // 拟人感设置（呼吸/视线/眨眼）→ 会话实时生效；会话重建后自动重放
+    // （映射正本 = 共享层 UpdateLiveness.applyTo）
     LaunchedEffect(session, uiState.motionSettings) {
-        val m = uiState.motionSettings
-        session?.applyLivenessSettings(
-            breathEnabled = m.breathEnabled,
-            breathAmplitude = m.breathAmplitude,
-            breathRateBpm = m.breathRateBpm,
-            saccadeEnabled = m.saccadeEnabled,
-            saccadeJitter = m.saccadeJitter,
-            blinkEnabled = m.blinkEnabled,
-            blinkIntervalS = m.blinkIntervalS,
-        )
+        uiState.applyLivenessTo(session)
     }
 
     LaunchedEffect(session) {
         val s = session ?: return@LaunchedEffect
         // 会话（重）建后让激活的人物卡重新生效（含提示词人工编辑覆盖）；
-        // 激活时若 AI 尚未配置，pendingGreetingFile 记着开场白意图，这里补播一次。
-        // 补播 = 延迟激活的真正生效时刻，此刻要补上 activateEntry 里跳过的
+        // 激活时若 AI 尚未配置，pendingGreeting 记着开场白意图，这里补播一次。
+        // 补播 = 延迟激活的真正生效时刻，此刻要补上 activate 里跳过的
         // clearHistory（否则旧上下文的历史泄漏进新角色——真机踩过：AI 未就绪
         // 时切卡，Room 里上一个角色的对话被带进新卡的请求）。常规 session
         // 重建（配置微调/换音色）不清历史，只有 pendingGreeting 被消费才算切卡。
-        uiState.activeCardFile?.let { file ->
-            uiState.cardByFile(file)?.let { entry ->
-                val deferredActivation = uiState.pendingGreetingFile == file
-                if (deferredActivation) s.clearHistory()
-                applyCardToSession(s, entry, { fileName -> uiState.cardPromptOverride(fileName) }, uiState.lang, uiState::presetAssetByFile)
-                // 世界书（酒馆 P1-1）：卡人设重放会把书重置为卡内嵌书，这里
-                // 再覆盖为库绑定（卡绑定 > 全局）；无卡时下面走全局书
-                uiState.applyLorebookToSession(s)
-                if (deferredActivation) {
-                    uiState.pendingGreetingFile = null
-                    val greeting = localizedCard(uiState, entry).spokenGreeting(promptTextsOf(uiState.lang).userAlias)
-                    if (greeting.isNotEmpty()) launch { runCatching { s.speak(greeting) } }
-                }
-            }
-        } ?: run {
-            // 未激活卡：全局书（若设了）仍然生效
-            s.lorebook = uiState.lorebookLibrary.activeBookFor(null)
-            s.lorebookEnabled = uiState.lorebookEnabled
-        }
+        // 状态机正本 = 共享层 SelectCharacter.onSessionAvailable（§4.3）。
+        selectCharacter.onSessionAvailable(s)
         launch { s.phase.collect { chatPhase = it } }
         launch {
             // 排查问答等待时长:实时播放事件统一带 [InfoStreamDectect] 前缀
@@ -2049,6 +2058,10 @@ private fun DemoScreen(
     // ── 系统内置语音识别（免费无 Key，海外用户主场景；SystemAsr.kt）────────
     // 与 freeSpeech（云端链路采音+VAD）互斥运行：freeTalk 引擎=SYSTEM 时用它
     val systemAsr = remember { SystemAsrController(context) }
+    // ASR 可用性由平台能力对象裁决（:avatar-companion AsrCapability，宿主注入
+    // 实现，docs/xr-app-feature-port-plan.md §4.1）——判定正本仍
+    // isSystemAsrAvailable(context)，行为逐位不变
+    val asrCapability = remember { SystemAsrCapability(context) }
     // 自主仲裁的「用户正在说话」探针（docs/autonomy-feasibility.md §10.6）：
     // 输入侧信号不只看会话 phase——自由说话聆听中/系统 ASR 识别中都算活跃
     autonomyRig.userSpeakingProbe = { freeSpeech.running || systemAsr.running }
@@ -2180,7 +2193,7 @@ private fun DemoScreen(
                 // 云端识别跟随大模型服务商（火山/DeepSeek 回落硅基流动，见 asrProviderFor）
                 uiState.aiPrefs.apiKeyFor(asrProviderFor(uiState.aiPrefs.provider)).isBlank() ->
                 chatError = s.freeTalkCloudNeedsKey
-            new && uiState.voicePrefs.asrEngine == AsrEngine.SYSTEM && !systemAsr.isAvailable() ->
+            new && uiState.voicePrefs.asrEngine == AsrEngine.SYSTEM && !asrCapability.isSystemAsrAvailable() ->
                 chatError = s.freeTalkNoSystemAsr
             new -> chatError = s.freeTalkEnabled(uiState.voicePrefs.asrEngine)
         }
@@ -2194,7 +2207,7 @@ private fun DemoScreen(
         val system = uiState.voicePrefs.asrEngine == AsrEngine.SYSTEM
         val want = micGranted && uiState.voicePrefs.freeTalk &&
             (uiState.inputMode == InputMode.VOICE || uiState.inputMode == InputMode.VIDEO) &&
-            if (system) systemAsr.isAvailable()
+            if (system) asrCapability.isSystemAsrAvailable()
             else uiState.aiPrefs.apiKeyFor(AiProvider.SILICONFLOW).isNotBlank()
         if (want && system) {
             freeSpeech.stop()
@@ -2303,84 +2316,20 @@ private fun DemoScreen(
         }
     }
 
-    // ── 人物卡：激活/删除逻辑（卡片人设进会话统一走 [applyCardToSession]）────
+    // ── 人物卡：激活/删除逻辑（事务正本 = 共享层 SelectCharacter 用例,§4.3；
+    // 这里只发意图并同步 DemoUiState 的 Compose 镜像）────────────────────
     val applyOverrideFor: (String) -> String? = { fileName -> uiState.cardPromptOverride(fileName) }
     val deactivateCard: () -> Unit = {
-        if (uiState.activeCardFile != null) {
-            uiState.setActiveCard(null)
-            session?.clearCharacterCard()
-            session?.clearHistory()
-            // 世界书回退：无卡 = 全局书（若设了）
-            session?.let { uiState.applyLorebookToSession(it) }
-        }
+        selectCharacter.deactivate()
+        uiState.refreshCardMirror()
     }
-    /** 开场白选择弹层（P1-3 alternateGreetings）：非空 = 待选择。 */
-    var greetingChooserFile by remember { mutableStateOf<String?>(null) }
     val activateEntry: (CharacterCardStore.Entry) -> Unit = { entry ->
-        if (uiState.activeCardFile != entry.fileName) {
-            uiState.setActiveCard(entry.fileName)
-            val s = session
-            // 卡级绑定（P2-3）：切卡即整体换人——音色/VRM/开场白按卡的档案恢复
-            val binding = uiState.cardBindingFor(entry.fileName)
-            if (binding != null) {
-                binding.voice?.takeIf { it.isNotBlank() && it != uiState.aiPrefs.voice }?.let { voice ->
-                    uiState.updateAiPrefs(uiState.aiPrefs.copy(voice = voice))
-                }
-                binding.modelFile?.takeIf { it in uiState.builtinModelFiles || it in uiState.importedModelFiles }
-                    ?.let { uiState.selectModel(it) }
-            }
-            when {
-                s != null -> {
-                    applyCardToSession(s, entry, applyOverrideFor, uiState.lang, uiState::presetAssetByFile)
-                    // 卡人设重放重置书为内嵌书 → 库绑定覆盖（P1-1）
-                    uiState.applyLorebookToSession(s)
-                    s.clearHistory()
-                    val card = localizedCard(uiState, entry)
-                    val greetings = listOf(card.firstMessage) + card.alternateGreetings
-                    val boundIndex = binding?.greetingIndex?.takeIf { it in greetings.indices }
-                    when {
-                        // 无备选开场白：直接朗读默认
-                        greetings.size == 1 -> {
-                            val greeting = card.spokenGreeting(promptTextsOf(uiState.lang).userAlias)
-                            if (greeting.isNotEmpty()) scope.launch { runCatching { s.speak(greeting) } }
-                        }
-                        // 有绑定过的开场白选择（P2-3）：不再弹层，直接朗读
-                        boundIndex != null -> {
-                            val greeting = expandCardMacros(
-                                greetings[boundIndex], card.name, promptTextsOf(uiState.lang).userAlias,
-                            ).trim()
-                            if (greeting.isNotEmpty()) scope.launch { runCatching { s.speak(greeting) } }
-                        }
-                        // 备选开场白存在且从未选过 → 弹层选择（P1-3）
-                        else -> greetingChooserFile = entry.fileName
-                    }
-                }
-                else -> uiState.pendingGreetingFile = entry.fileName
-            }
-        }
+        selectCharacter.activate(entry)
+        uiState.refreshCardMirror()
     }
-    /** 开场白选择弹层的朗读动作（默认/备选统一走这里）；选择写回卡绑定。 */
+    /** 开场白弹层的选择动作（默认/备选统一走这里；宏展开与绑定写回随用例）。 */
     val speakGreeting: (String) -> Unit = { raw ->
-        val file = greetingChooserFile
-        greetingChooserFile = null
-        val s = session
-        if (s != null) {
-            val card = file?.let { uiState.cardByFile(it) }?.let { localizedCard(uiState, it) }
-            val greeting = expandCardMacros(
-                raw,
-                card?.name.orEmpty(),
-                promptTextsOf(uiState.lang).userAlias,
-            ).trim()
-            if (greeting.isNotEmpty()) scope.launch { runCatching { s.speak(greeting) } }
-            // 选择记忆（P2-3）：0=默认，1..n=备选下标；下次激活不再重复弹层
-            if (file != null && card != null) {
-                val greetings = listOf(card.firstMessage) + card.alternateGreetings
-                val index = greetings.indexOfFirst {
-                    expandCardMacros(it, card.name, promptTextsOf(uiState.lang).userAlias).trim() == greeting
-                }
-                if (index >= 0) uiState.cardBindings.update(file, CardBinding(greetingIndex = index))
-            }
-        }
+        selectCharacter.chooseGreeting(raw)
     }
     // 导入列表保持旧行为：点已激活的卡 = 取消激活（预置 grid 的取消走空卡片）
     val activateCard: (CharacterCardStore.Entry) -> Unit = { entry ->
@@ -2396,16 +2345,8 @@ private fun DemoScreen(
         }
     }
     val deleteCard: (CharacterCardStore.Entry) -> Unit = { entry ->
-        val wasActive = uiState.activeCardFile == entry.fileName
-        uiState.deleteCard(entry.fileName)
-        uiState.setCardPromptOverride(entry.fileName, null)
-        // 世界书绑定随卡解除（书本体保留在库里，可另行绑定/删除）
-        uiState.lorebookLibrary.bindCard(entry.fileName, null)
-        if (wasActive) {
-            session?.clearCharacterCard()
-            session?.clearHistory()
-            session?.let { uiState.applyLorebookToSession(it) }
-        }
+        selectCharacter.deleteCard(entry)
+        uiState.refreshCardMirror()
     }
 
     // 导入：SAF 选 PNG / JSON → parse → 落盘 → 索引 → 自动激活
@@ -3801,12 +3742,13 @@ private fun DemoScreen(
                 onNewContext = { uiState.newContext() },
                 onSelectContext = { uiState.switchContext(it) },
                 onDeleteContext = { summary ->
+                    // Room 行删除+删当前自动新建的正本 = 共享层 SelectContext
+                    // .deleteContext（DAO 落 IO）；删的不是当前上下文才需要手动
+                    // 刷列表（原行为：删当前的列表刷新交给「打开设置页刷新」）。
                     scope.launch {
-                        withContext(Dispatchers.IO) {
-                            convoDb.messageDao().deleteFor(summary.id)
-                            convoDb.sessionDao().delete(summary.id)
-                        }
-                        if (summary.id == uiState.contextId) uiState.newContext() else contextListVersion++
+                        val wasCurrent = summary.id == uiState.contextId
+                        uiState.deleteContext(summary.id)
+                        if (!wasCurrent) contextListVersion++
                     }
                 },
                 onDismiss = { uiState.activePanel = PanelType.NONE },
@@ -3865,11 +3807,11 @@ private fun DemoScreen(
         greetingChooserFile?.let { file ->
             val card = uiState.cardByFile(file)?.let { localizedCard(uiState, it) }
             if (card == null) {
-                greetingChooserFile = null
+                selectCharacter.dismissGreetingChooser()
             } else {
                 val greetings = listOf(card.firstMessage) + card.alternateGreetings
                 androidx.compose.material3.AlertDialog(
-                    onDismissRequest = { greetingChooserFile = null },
+                    onDismissRequest = { selectCharacter.dismissGreetingChooser() },
                     title = { Text(text = uiState.strings().greetingChooseTitle) },
                     text = {
                         Column {
@@ -3903,7 +3845,7 @@ private fun DemoScreen(
                     },
                     confirmButton = {},
                     dismissButton = {
-                        androidx.compose.material3.TextButton(onClick = { greetingChooserFile = null }) {
+                        androidx.compose.material3.TextButton(onClick = { selectCharacter.dismissGreetingChooser() }) {
                             Text(text = uiState.strings().cancel)
                         }
                     },

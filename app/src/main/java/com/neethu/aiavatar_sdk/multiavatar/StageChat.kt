@@ -8,6 +8,7 @@ import com.neethu.aiadapter.model.LlmConfig
 import com.neethu.aiavatar_sdk.AiChatPrefs
 import com.neethu.aiavatar_sdk.AiProvider
 import com.neethu.aiavatar_sdk.llmExtraBody
+import com.neethu.aiavatar_sdk.toChatConfig
 import com.neethu.corelib.Lang
 import com.neethu.corelib.stage.AvatarHandle
 import com.neethu.orchestrator.facade.AIAvatarSdk

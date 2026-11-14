@@ -370,3 +370,16 @@ class SystemAsrController(private val context: Context) {
         private const val RESUME_TOKEN = 1
     }
 }
+
+/**
+ * ASR 平台能力缝的手机端实现（:avatar-companion [com.neethu.avatarcompanion.ai.AsrCapability]，
+ * docs/xr-app-feature-port-plan.md §4.1「由平台能力对象决定 ASR 可用性」）：
+ * 可用性判定正本 [isSystemAsrAvailable]（官方 isRecognitionAvailable + API 31
+ * 设备端识别 + 默认 RecognitionService 在册三重判定）。共享层不硬编设备假设，
+ * SYSTEM 引擎在当前设备是否可用一律问本对象；XR 宿主（Pico 无 GMS）接共享
+ * 设置时注入恒云端的实现。
+ */
+class SystemAsrCapability(private val context: Context) :
+    com.neethu.avatarcompanion.ai.AsrCapability {
+    override fun isSystemAsrAvailable(): Boolean = isSystemAsrAvailable(context)
+}

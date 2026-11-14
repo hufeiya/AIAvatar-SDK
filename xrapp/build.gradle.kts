@@ -55,6 +55,9 @@ dependencies {
     // P1 任务 1(接大脑):AvatarSession 在 orchestrator;其 api 链带上
     // avatar-ai-adapter(LLM/TTS/ASR 适配器)与 corelib,协程经 api 暴露
     implementation(project(":avatar-orchestrator"))
+    // §4.1:XrBrainHost.buildTtsAdapter 委托共享 TTS 适配器工厂(createTtsAdapter);
+    // XrAiPrefs 键位读取不动,xr_anchor_book_v1 锚点书仍在 XR 自己的存储
+    implementation(project(":avatar-companion"))
     // corelib 的 Filament 依赖是 implementation 不透出;xrapp 直接建 Engine(sharedContext)
     implementation("com.google.android.filament:filament-android:1.68.3")
     // Utils.init()(原生库加载,含 gltfio)在 filament-utils

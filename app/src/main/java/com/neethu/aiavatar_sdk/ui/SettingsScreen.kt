@@ -88,6 +88,7 @@ import com.neethu.aiavatar_sdk.EdgeTtsCatalog
 import com.neethu.aiavatar_sdk.FeatureFlags
 import com.neethu.aiavatar_sdk.FreeSpeechSettings
 import com.neethu.aiavatar_sdk.LorebookLibrary
+import com.neethu.aiavatar_sdk.LorebookLibraryEntry
 import com.neethu.aiavatar_sdk.TtsEngine
 import com.neethu.aiavatar_sdk.VoicePrefs
 import com.neethu.aiavatar_sdk.asrExplicitAsrModels
@@ -246,7 +247,7 @@ internal fun SettingsScreen(
     onPlayVfx: (VfxSpec) -> Unit = {},
     onStopAllVfx: () -> Unit = {},
     /** 世界书库条目（酒馆 P1-1，filesDir/lorebooks 落盘书的解析快照）。 */
-    lorebooks: List<LorebookLibrary.Entry> = emptyList(),
+    lorebooks: List<LorebookLibraryEntry> = emptyList(),
     lorebookEnabled: Boolean = true,
     /** 当前卡绑定的书文件名；null = 卡未绑定。 */
     lorebookBoundFile: String? = null,
@@ -2168,7 +2169,7 @@ private fun CustomEndpointTestRow(baseUrl: String, apiKey: String) {
  */
 @Composable
 private fun LorebookRow(
-    entry: LorebookLibrary.Entry,
+    entry: LorebookLibraryEntry,
     isGlobal: Boolean,
     isBound: Boolean,
     globalTag: String,

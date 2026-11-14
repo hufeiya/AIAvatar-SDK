@@ -2,14 +2,15 @@ package com.neethu.aiavatar_xr
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.neethu.avatarcompanion.ai.session.resolveTtsEngineResolved
 import com.neethu.orchestrator.facade.ChatProvider
 import com.neethu.orchestrator.facade.TtsEngine
 
 /**
  * XR 宿主的 AI 配置读取:与手机 demo **同一个 SharedPreferences 名与同一套
- * 键名**(`demo_settings`,push-api-keys 脚本写入,键正本
- * app/src/main/java/com/neethu/aiavatar_sdk/AiChat.kt),AI 配置键 XR 侧只读
- * 不写(头显无设置页)。
+ * 键名**(`demo_settings`,push-api-keys 脚本写入,键名/默认值正本
+ * :avatar-companion 的 com.neethu.avatarcompanion.ai.AiPrefsCodec),AI 配置键
+ * XR 侧只读不写(头显无设置页)。
  *
  * 例外:XR 命名锚点是 XR 侧自有运行期数据([XrAnchorBook] 持久化,键
  * `xr_anchor_book_v1`),本类提供读写口——不属于 push-api-keys 的 AI 配置键,
@@ -91,18 +92,16 @@ class XrAiPrefs private constructor(
     /**
      * TTS 引擎解析(与 AIAvatarSdk.ChatConfig.ttsEngineResolved 同一规则):
      * DeepSeek 官方无 /audio/speech 端点、自定义端点同商跟随且未填 TTS 模型名
-     * 时,整体回落 Edge-TTS(免费无 Key)。
+     * 时,整体回落 Edge-TTS(免费无 Key)。规则正本收拢到 :avatar-companion
+     * 的 resolveTtsEngineResolved(与手机 AiChatPrefs 同源,§4.3 共享工厂)。
      */
     val ttsEngineResolved: TtsEngine
-        get() = if (ttsEngine == TtsEngine.OPENAI_COMPATIBLE && (
-                ttsProviderResolved == ChatProvider.DEEPSEEK ||
-                    (provider == ChatProvider.CUSTOM && ttsSameProvider && ttsModel.isBlank())
-                )
-        ) {
-            TtsEngine.EDGE
-        } else {
-            ttsEngine
-        }
+        get() = resolveTtsEngineResolved(
+            engine = ttsEngine,
+            ttsProviderResolved = ttsProviderResolved,
+            customEndpointSameProvider = provider == ChatProvider.CUSTOM && ttsSameProvider,
+            ttsModelBlank = ttsModel.isBlank(),
+        )
 
     /** 大模型实际请求端点(CUSTOM 用自定义 baseUrl,其余走目录)。 */
     val llmBaseUrl: String
@@ -145,7 +144,7 @@ class XrAiPrefs private constructor(
         /** prefs 名:与手机 demo 同名(push_api_keys.sh 第二参数的默认值)。 */
         const val PREFS_NAME = "demo_settings"
 
-        // 键名正本:app/src/main/java/com/neethu/aiavatar_sdk/AiChat.kt:231-261
+        // 键名正本:avatar-companion/src/main/java/com/neethu/avatarcompanion/ai/AiPrefsCodec.kt
         private const val KEY_AI_PROVIDER = "ai_provider"
         private const val KEY_AI_API_KEY_SILICONFLOW = "ai_api_key_siliconflow"
         private const val KEY_AI_API_KEY_VOLCANO = "ai_api_key_volcano"

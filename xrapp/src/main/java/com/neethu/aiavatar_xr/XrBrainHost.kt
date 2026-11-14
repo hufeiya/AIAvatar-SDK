@@ -11,16 +11,14 @@ import android.view.Surface
 import com.neethu.avatarxr.FrameSyncLevel
 import com.neethu.avatarxr.OpenXrHost
 import com.neethu.aiadapter.bailian.BailianAsrAdapter
-import com.neethu.aiadapter.bailian.BailianTtsAdapter
-import com.neethu.aiadapter.edge.EdgeTtsAdapter
 import com.neethu.aiadapter.model.AsrConfig
-import com.neethu.aiadapter.model.LlmConfig
 import com.neethu.aiadapter.model.TtsConfig
 import com.neethu.aiadapter.model.ToolSpec
 import com.neethu.aiadapter.openai.OpenAiCompatibleAsrAdapter
-import com.neethu.aiadapter.openai.OpenAiCompatibleLlmAdapter
-import com.neethu.aiadapter.openai.OpenAiCompatibleTtsAdapter
-import com.neethu.aiadapter.volcengine.VolcanoEngineTtsAdapter
+import com.neethu.avatarcompanion.ai.session.CompanionStores
+import com.neethu.avatarcompanion.ai.session.buildLlmAssembly
+import com.neethu.avatarcompanion.ai.session.createTtsAdapter
+import com.neethu.avatarcompanion.ai.session.resolveSessionVoice
 import com.neethu.corelib.AvatarActor
 import com.neethu.corelib.CameraShot
 import com.neethu.corelib.Lang
@@ -36,12 +34,9 @@ import com.neethu.orchestrator.audio.SpatialPan
 import com.neethu.orchestrator.facade.ChatProvider
 import com.neethu.orchestrator.facade.TtsEngine
 import com.neethu.orchestrator.facade.asrProviderFor
-import com.neethu.orchestrator.facade.edgeTtsTexts
 import com.neethu.orchestrator.facade.resolveAsrModel
 import com.neethu.orchestrator.facade.resolveEdgeVoice
-import com.neethu.orchestrator.facade.resolveLlmModel
 import com.neethu.orchestrator.facade.resolveTtsModel
-import com.neethu.orchestrator.facade.volcanoTtsTexts
 import com.neethu.orchestrator.session.AvatarEvent
 import com.neethu.orchestrator.session.AvatarSession
 import com.neethu.orchestrator.session.ConversationPhase
@@ -76,6 +71,12 @@ import kotlin.math.sqrt
  *   接线,口型/对视/手势驱动随之生效);
  * - LLM:OpenAI 兼容,Key 从 `demo_settings` prefs 读([XrAiPrefs],
  *   push-api-keys 脚本写入);无 Key = 纯 TTS 会话(send 会发 TurnFailed,可观察);
+ * - 存储(docs/xr-app-feature-port-plan.md §2「会话」行差距注入,共享正本
+ *   :avatar-companion [CompanionStores]):Room 持久化历史(store,固定上下文
+ *   [SESSION_ID],重启恢复)+ 长期记忆(memoryStore + 向量化,硅基流动 Key 空 =
+ *   关键词降级)+ 关系库(relationshipStore;分片键 relationshipSubjectId 无卡
+ *   阶段空串 = 默认分片)。XR 独立 sandbox,Room 库/prefs 都是自己一份;会话
+ *   切换的冲刷/停止顺序按 ContextHandover 契约随阶段 3(上下文管理)接线;
  * - TTS:引擎解析与 AIAvatarSdk.ChatConfig.ttsEngineResolved 同规则(Edge 免费
  *   无 Key / OpenAI 兼容按服务商);speak→TTS→播放→phase=SPEAKING 全链在
  *   AvatarSession 内;
@@ -122,6 +123,14 @@ class XrBrainHost(
     val anchorBook = XrAnchorBook(prefs.loadAnchorBookJson()) { json ->
         prefs.saveAnchorBookJson(json)
     }
+
+    /**
+     * 共享会话存储束(:avatar-companion 单份装配正本,计划 §2「会话」行差距注入):
+     * Room 持久化历史 + 长期记忆 + 关系库 + 向量化。XR 是独立 sandbox——Room 库
+     * 落在 com.neethu.aiavatar_xr 自己的 databases 目录,prefs(`demo_settings`,
+     * [XrAiPrefs])仍归 XR 自己读写,不与手机共享任何文件(§6.3 一期各自数据)。
+     */
+    private val stores = CompanionStores(appContext)
 
     /** AvatarActor 晚绑定桥(构造期即交给会话;渲染就绪后 [attachAvatarActor])。 */
     private val actorBridge = XrMountActorBridge(scope, log)
@@ -526,18 +535,32 @@ class XrBrainHost(
         queue.spatialPose = SpatialPan.Pose(azDeg, distWorld * scale)
     }
 
-    // ── 会话装配正本(照抄 SimpleDemoActivity + AIAvatarSdk.configure 的映射)──
+    // ── 会话装配(映射正本收拢到 :avatar-companion 共享工厂,§4.3)──────────
 
     private fun buildSession(): AvatarSession? {
         val tts = buildTtsAdapter() ?: return null
-        // llm=null = 纯 TTS 会话(SimpleDemo 同款:Key 空则说话照常、send 报错)
-        val llmKey = prefs.apiKeyFor(prefs.provider)
-        val llm = if (prefs.llmConfigured) {
-            OpenAiCompatibleLlmAdapter(prefs.llmBaseUrl, llmKey)
+        // llm=null = 纯 TTS 会话(SimpleDemo 同款:Key 空则说话照常、send 报错)。
+        // LLM 适配器+LlmConfig 的组装委托共享工厂 buildLlmAssembly(与手机
+        // AIAvatarSdk.configure 的 LLM 段同源;CUSTOM 空模型名用 "default" 占位
+        // 保持原行为)。⚠ 非 CUSTOM 端点会按手机行为组装 extraBody 关深度思考
+        // ——XR 原手写映射从不发送该字段,委托共享工厂属有意的行为对齐而非
+        // 原样等价(详见 buildLlmAssembly KDoc);平台差异面(控制器桥/
+        // TtsConfig 声明/XR 工具注册)仍在本类。
+        val llmAssembly = if (prefs.llmConfigured) {
+            buildLlmAssembly(
+                provider = prefs.provider,
+                customBaseUrl = prefs.customBaseUrl,
+                apiKey = prefs.apiKeyFor(prefs.provider),
+                llmModel = prefs.llmModel,
+                // AIAvatarSdk.ChatConfig 默认(行内标签协议对温度敏感)
+                temperature = 0.6f,
+                blankModelFallback = "default",
+            )
         } else {
             log("BRAIN: 大模型 Key 未配置(demo_settings/${prefs.provider.name}),纯 TTS 会话")
             null
         }
+        val llm = llmAssembly?.adapter
         // 空间音频 v1(§5):开关 on → 注入带空间缝的播放队列(立体声+按块声像,
         // 方位由 [spatialTick] 主线程喂);off → 不传,会话自建默认队列=现行单声道
         // 逐位不变(开关翻转由 XRFeatureFlags 归属工位负责,本类只管代码路径)。
@@ -554,7 +577,26 @@ class XrBrainHost(
                 // AvatarActor 晚绑定桥(R2 前 controller=null → faceDriver/gestureDriver/
                 // locomotionDriver 三者同闸装配不出来;详见类 KDoc 与 [XrMountActorBridge])
                 controller = actorBridge,
+                // Room 持久化历史无界,必须带手机默认同款的裁剪上限
+                // (recentTurnLimit=40 = AIAvatarSdk.ChatConfig 默认,≈20 轮):
+                // 否则全量历史逐轮进请求、摘要压缩因上限为 null 被 AvatarSession
+                // 短路永不触发,token 成本随会话无界增长。40 条裁剪 + 默认开的
+                // 摘要压缩也补回原 InMemoryConversationStore(80 条环形/进程内)
+                // 被 Room store 替换后失去的两道隐性上限。纯 TTS(llm=null)会话
+                // 的摘要路在 AvatarSession 内部安全短路(llmConfig/adapter 空即跳过)。
+                options = AvatarSession.Options(recentTurnLimit = 40),
                 playbackQueue = spatial,
+                // 计划 §2「会话」行差距注入(共享正本 [CompanionStores];与手机
+                // AIAvatarSdk.configure/AiChatController 默认装配同构):Room 持久化
+                // 历史(固定上下文 [SESSION_ID],新 contextId 新 store 的切换语义随
+                // 阶段 3 接)+ 长期记忆 + 关系库 + 向量化(硅基流动 Key 每次现取,
+                // 空 = 关键词降级检索)。recentTurnLimit 对齐手机默认(见上),
+                // 其余 Options 取默认即与手机默认装配一致。
+                store = stores.conversationStore(SESSION_ID),
+                memoryStore = stores.memoryStore,
+                relationshipStore = stores.relationshipStore,
+                embeddingAdapter = stores.embeddingAdapter,
+                embeddingConfig = { CompanionStores.embeddingConfig(prefs.apiKeyFor(ChatProvider.SILICONFLOW)) },
             )
         } catch (t: Throwable) {
             // 装配失败不留无主队列(其 writer 线程会常驻);正常生命周期归 session.close
@@ -564,40 +606,27 @@ class XrBrainHost(
         spatialQueue = spatial
         s.ttsConfig = buildTtsConfig()
         registerXrTools(s)
-        if (llm != null) {
-            s.llmConfig = LlmConfig(
-                baseUrl = prefs.llmBaseUrl,
-                apiKey = llmKey,
-                model = if (prefs.provider == ChatProvider.CUSTOM) {
-                    prefs.llmModel.trim().ifBlank { "default" }
-                } else {
-                    resolveLlmModel(prefs.provider, prefs.llmModel)
-                },
-                temperature = 0.6f,  // AIAvatarSdk.ChatConfig 默认(行内标签协议对温度敏感)
-            )
+        if (llmAssembly != null) {
+            s.llmConfig = llmAssembly.config
         }
+        log("BRAIN: 会话存储已注入 Room 历史(session=$SESSION_ID)+长期记忆+关系库" +
+            "(:avatar-companion CompanionStores;XR 独立 sandbox)")
         return s
     }
 
-    /** TTS 适配器(与 AIAvatarSdk.configure 的工厂分支同构);null=装配失败。 */
+    /** TTS 适配器(分支正本收拢到 :avatar-companion createTtsAdapter,与
+     * AIAvatarSdk.configure 工厂同表);null=装配失败。 */
     private fun buildTtsAdapter(): com.neethu.aiadapter.api.TtsAdapter? {
         return try {
-            when (prefs.ttsEngineResolved) {
-                TtsEngine.EDGE -> EdgeTtsAdapter(texts = edgeTtsTexts(Lang.ZH))
-                TtsEngine.OPENAI_COMPATIBLE -> when (prefs.ttsProviderResolved) {
-                    ChatProvider.SILICONFLOW ->
-                        OpenAiCompatibleTtsAdapter(prefs.ttsBaseUrl, prefs.apiKeyForTts())
-                    ChatProvider.VOLCANO ->
-                        VolcanoEngineTtsAdapter(prefs.apiKeyForTts(), texts = volcanoTtsTexts(Lang.ZH))
-                    ChatProvider.OPENROUTER ->
-                        OpenAiCompatibleTtsAdapter(prefs.ttsBaseUrl, prefs.apiKeyForTts())
-                    ChatProvider.BAILIAN -> BailianTtsAdapter(prefs.apiKeyForTts())
-                    // ttsEngineResolved 已把 DeepSeek 归入 EDGE 分支,此臂编译期兜底
-                    ChatProvider.DEEPSEEK -> EdgeTtsAdapter(texts = edgeTtsTexts(Lang.ZH))
-                    ChatProvider.CUSTOM ->
-                        OpenAiCompatibleTtsAdapter(prefs.ttsBaseUrl, prefs.apiKeyForTts())
-                }
-            }
+            // XR 侧文案语言恒 ZH(与原实现一致);引擎解析/Key 路由仍是 XrAiPrefs 的
+            // 同键规则(ttsEngineResolved/apiKeyForTts),工厂只收「已解析」值
+            createTtsAdapter(
+                engine = prefs.ttsEngineResolved,
+                provider = prefs.ttsProviderResolved,
+                baseUrl = prefs.ttsBaseUrl,
+                apiKey = prefs.apiKeyForTts(),
+                lang = Lang.ZH,
+            )
         } catch (t: Throwable) {
             initError = "TTS 适配器装配失败: ${t.message}"
             Log.e("AvatarXR", "BRAIN: TTS 适配器装配失败", t)
@@ -651,11 +680,10 @@ class XrBrainHost(
         }
     }
 
-    /** 音色解析(CUSTOM 透传,其余走目录默认/校验;resolveVoice 是 facade 正本)。 */
-    private fun resolveVoiceFor(p: ChatProvider): String = when (p) {
-        ChatProvider.CUSTOM -> prefs.voice.trim()
-        else -> com.neethu.orchestrator.facade.resolveVoice(p, prefs.voice)
-    }
+    /** 音色解析(CUSTOM 透传,其余走目录默认/校验;规则正本 = :avatar-companion
+     * resolveSessionVoice,与 ChatConfig.resolvedVoice 非Edge臂同源)。 */
+    private fun resolveVoiceFor(p: ChatProvider): String =
+        resolveSessionVoice(p, prefs.voice)
 
     /**
      * XR 会话的 LLM 走动工具(PICO 冒烟 R2「过来」fail:brainPhase=SPEAKING 回合
@@ -1024,6 +1052,11 @@ class XrBrainHost(
             "llm=${if (s?.llmConfig != null) "on" else "off"} tts=${if (s?.ttsConfig != null) "on" else "off"}")
         appendLine("brain: initError=${initError ?: "无"} lastError=${lastError ?: "无"} " +
             "lastNotice=${lastNotice ?: "无"}")
+        // 计划 §2 会话差距注入的可见性(memory 链路=memoryCoordinator,纯 TTS 会话
+        // llm=null 时为 off;relationship=tracker,随会话装配常在)
+        appendLine("stores: history=Room(session=$SESSION_ID) " +
+            "memory=${if (s?.memoryCoordinator != null) "on" else "off(纯 TTS 会话无检索链)"} " +
+            "relationship=${if (s?.relationship != null) "on" else "off"}")
         appendLine("ptt: recording=$pttRecording recognizing=$pttRecognizing " +
             "presses=$pttPresses ignoredWhileSpeaking=$pttIgnoredWhileSpeaking " +
             "asr(req/succ/fail)=$asrRequests/$asrSuccesses/$asrFailures")
@@ -1073,6 +1106,15 @@ class XrBrainHost(
 
         /** move_to 伪锚点名(§5「过来」语义:用户面前约 1 m 保持社交距离)。 */
         const val PSEUDO_ANCHOR_USER = "user"
+
+        /**
+         * XR 会话的持久化上下文 id(Room 会话/消息行的 sessionId;[buildSession]
+         * 经 [CompanionStores.conversationStore] 传入)。XR 首版无上下文管理
+         * (计划阶段 3 接 Room 上下文选择),固定单上下文:重启恢复历史;切换
+         * 语义(清历史/轮换)按 ContextHandover 契约(flush → close → build)
+         * 随阶段 3 接线。
+         */
+        const val SESSION_ID = "xr_default"
 
         private const val EVENT_LOG_SIZE = 8
         private const val MAX_REPLY_PREVIEW = 120

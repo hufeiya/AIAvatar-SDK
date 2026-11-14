@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import com.neethu.aiavatar_sdk.AiChatPrefs
 import com.neethu.aiavatar_sdk.AiProvider
+import com.neethu.aiavatar_sdk.toChatConfig
 import com.neethu.corelib.Lang
 import com.neethu.orchestrator.facade.AIAvatarSdk
 import com.neethu.orchestrator.facade.ChatProvider

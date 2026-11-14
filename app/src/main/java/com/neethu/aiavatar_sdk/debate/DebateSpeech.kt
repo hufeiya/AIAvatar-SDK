@@ -1,6 +1,7 @@
 package com.neethu.aiavatar_sdk.debate
 
 import com.neethu.aiavatar_sdk.AiChatPrefs
+import com.neethu.aiavatar_sdk.toChatConfig
 import com.neethu.corelib.Lang
 import com.neethu.orchestrator.facade.AIAvatarSdk
 import com.neethu.orchestrator.facade.ChatProvider

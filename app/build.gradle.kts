@@ -85,6 +85,9 @@ android {
 dependencies {
     implementation(project(":corelib"))
     implementation(project(":avatar-orchestrator"))
+    // AI 配置/校验/prefs 编解码正本迁 :avatar-companion(§4.1),:app 以 typealias
+    // 与包装函数委托共享实现,键名/默认值/行为不变
+    implementation(project(":avatar-companion"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)

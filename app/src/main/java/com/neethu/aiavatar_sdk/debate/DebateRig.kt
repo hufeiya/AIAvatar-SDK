@@ -10,6 +10,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import com.neethu.aiavatar_sdk.AiChatPrefs
+import com.neethu.aiavatar_sdk.toChatConfig
 import com.neethu.corelib.AvatarState
 import com.neethu.corelib.VrmaFinished
 import com.neethu.corelib.accessory.AccessorySource
