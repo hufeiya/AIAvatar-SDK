@@ -29,14 +29,22 @@ import com.neethu.avatarcompanion.ai.AiChatPrefs
  * - 配色沿用 POC §3-5:控件亮底 #E6E6E6/#F2F2F2 + 深字 #161616(与
  *   UiPanel.lightStyle/makeEditor 同款)。
  *
- * 保存按钮本片为占位禁用态(分片4 接线:整份提交 XrCompanionHost.apply);
- * 本片独立提交后行为=可浏览可编辑草稿,不落盘。显式决策(评审意见9)见
- * [SettingsFormState] 类 KDoc:本阶段表单不做前置校验。
+ * 保存按钮(分片4 接线):整份提交草稿(五字段 mergeInto base)→ [onSave]
+ * → XrCompanionHost.apply(next, previous) → rebuildSession;状态行随
+ * [onApplyStatus] 直显四态(已保存/正在应用…/已生效/失败:<原因>,文案正本
+ * XrApplyStatus.statusLine),busy(SAVED/APPLYING)期间按钮禁用。显式决策
+ * (评审意见9)见 [SettingsFormState] 类 KDoc:本阶段表单不做前置校验。
  */
 class UiPanelSettingsPage(
     private val themed: Context,
     /** 打开设置页时的草稿源(UiPanel 注入:loadAiPrefs 快照)。 */
     private val loadDraft: () -> AiChatPrefs,
+    /**
+     * 保存提交(UiPanel 注入 → MainActivity → XrCompanionHost.apply):next =
+     * [SettingsFormState.mergeInto] 合并后的整份配置,previous = 草稿 base
+     * (进设置页时的 loadAiPrefs 快照;音色写回检测基准/失败臂恢复源)。
+     */
+    private val onSave: (next: AiChatPrefs, previous: AiChatPrefs) -> Unit,
     /** UiPanel 编辑框工厂(内置键盘焦点链;onChanged=文本回写草稿钩子)。 */
     private val makeEditor: (hint: String, onChanged: () -> Unit) -> EditText,
     /** 变化驱动绘制的重画触发(UiPanel.markDirty)。 */
@@ -45,6 +53,12 @@ class UiPanelSettingsPage(
 ) {
 
     private var state: SettingsFormState? = null
+
+    /** 保存按钮(busy 期间禁用,[onApplyStatus] 统一刷新)。 */
+    private var saveButton: Button? = null
+
+    /** 应用状态行(四态直显;IDLE 隐藏)。 */
+    private var statusView: TextView? = null
 
     // 回显/行引用(refresh 更新;build 建树期一次性赋值)
     private var providerEcho: TextView? = null
@@ -60,14 +74,20 @@ class UiPanelSettingsPage(
     private var keyEditor: EditText? = null
 
     /**
-     * 进入设置页(切页/开面板):重载草稿快照并刷新回显。每次进入都重载
-     * (本片草稿不持久,切页/关板即丢弃未保存编辑;分片4 接保存链时一并
-     * 定稿语义)。
+     * 进入设置页(切页/开面板):首次进入载入草稿快照;已载入则**保留草稿**
+     * (分片4 定稿语义:切页/关板不再丢弃未保存编辑,APPLYING 期间切页回来
+     * 草稿仍在)。草稿重载只发生在 [onApplyStatus] 的 APPLIED 后(与落盘配置
+     * 对齐);FAILED 不重载——保留用户提交稿,「重试 = 再按保存」才有效。
      */
     fun onEnter() {
+        if (state == null) reloadDraft()
+        refresh()
+    }
+
+    /** 草稿重载(loadAiPrefs 快照;回显经 toLogSummary,Key 明文不进日志)。 */
+    private fun reloadDraft() {
         state = SettingsFormState.from(loadDraft())
         log("UI-PANEL-SETTINGS: 草稿载入 ${state?.toLogSummary()}")
-        refresh()
     }
 
     /** 建树期调用一次:整页表单。行显隐/回显/编辑框内容由 [refresh] 随草稿刷。 */
@@ -160,22 +180,71 @@ class UiPanelSettingsPage(
         list.addView(voiceRow, rowParams())
         list.addView(hint("‹ › 循环音色清单(存储值带服务商前缀);留空=默认音色"))
 
-        // ── 保存(占位禁用态;分片4 接线)──────────────────────────────────────
+        // ── 保存并生效(分片4 接线):整份提交草稿 → [onSave] → XrCompanionHost
+        //    .apply(next, previous);busy(SAVED/APPLYING)期间禁用([onApplyStatus])──
         val save = Button(themed).apply {
-            text = "保存并应用"
+            text = "保存并生效"
             textSize = 28f
             setPadding(0, 14, 0, 14)
-            isEnabled = false  // 分片4 接线:整份提交草稿 → XrCompanionHost.apply
+            // 首次进设置页载入草稿后由 onApplyStatus 启用(双保险:state 未载/在途禁用)
+            isEnabled = false
             alpha = 0.55f
             lightBackground()
             setTextColor(COLOR_CONTROL_TEXT)
+            clickWhenDetached { submitDraft() }
         }
+        saveButton = save
         list.addView(save, rowParams())
+
+        // 状态行(计划 §6.1 四态直显:已保存/正在应用…/已生效/失败:<原因>;
+        // 文案正本 XrApplyStatus.statusLine,纯 JVM 锁定;IDLE 隐藏本行)
+        val status = TextView(themed).apply {
+            textSize = 26f
+            setTextColor(COLOR_TEXT)
+            setPadding(0, 4, 0, 4)
+            visibility = View.GONE
+        }
+        statusView = status
+        list.addView(status, rowParams())
+
         list.addView(hint(
-            "保存链(分片4 接线):整份提交草稿→UpdateAiSettings 全量落盘→重建会话生效;" +
-                "失败回显原因或恢复旧配置。显式决策(评审9):本阶段表单不做前置校验——" +
+            "保存 = 整份提交草稿→UpdateAiSettings 全量落盘→重建会话生效;失败直显原因," +
+                "重试=再按保存。显式决策(评审9):本阶段表单不做前置校验——" +
                 "未填 Key/空 baseUrl 均可保存,装配失败走 FAILED 回显或纯 TTS 会话兜底。"))
         return list
+    }
+
+    // ── 应用状态回推 / 保存提交(分片4;UiPanel.onApplyStatus 主线程转发)──────
+
+    /**
+     * 应用状态回推(UiPanel.onApplyStatus 转发,主线程):状态行四态直显 +
+     * busy(SAVED/APPLYING)期间保存按钮禁用;APPLIED 后草稿重载一次(与落盘
+     * 配置对齐,后续编辑的 base 不落旧值)。重画由调用方 markDirty 统一触发。
+     */
+    fun onApplyStatus(status: XrApplyStatus) {
+        statusView?.text = status.statusLine()
+        statusView?.visibility =
+            if (status.phase == ApplyPhase.IDLE) View.GONE else View.VISIBLE
+        saveButton?.let { b ->
+            val enabled = !status.busy && state != null
+            b.isEnabled = enabled
+            b.alpha = if (enabled) 1f else 0.55f
+        }
+        if (status.phase == ApplyPhase.APPLIED) {
+            reloadDraft()
+            refresh()
+        }
+    }
+
+    /**
+     * 保存提交(「保存并生效」按钮):五字段覆盖 base 产出整份配置交 [onSave]
+     * → XrCompanionHost.apply。回显只走 [SettingsFormState.toLogSummary],
+     * Key 明文不进日志/状态行(计划 §6.3);连按由 apply 入口 busy 闸拒绝。
+     */
+    private fun submitDraft() {
+        val s = state ?: return
+        log("UI-PANEL-SETTINGS: 提交保存 ${s.toLogSummary()}")
+        onSave(s.mergeInto(s.base), s.base)
     }
 
     // ── 草稿变化 → 回显刷新(变化驱动绘制由 mutate 末尾 markDirty 触发)────────

@@ -69,7 +69,9 @@ object XrHeadPoseCache {
  * [PanelTab](对话/人物/动作表情/设置)。页内容:对话 = 会话状态摘要
  * ([chatSummaryLines] 回调取行文本,聊天展示仍由 SubtitlePanel 独立 quad 承担,
  * 不做聊天列表);人物/动作表情 = 占位(阶段3/4 接入);设置 = AI 表单
- * ([UiPanelSettingsPage],分片3:五字段草稿,保存按钮占位待分片4 接线)。
+ * ([UiPanelSettingsPage],分片3 五字段草稿 + 分片4「保存并生效」接线:按钮经
+ * [onSaveSettings] → XrCompanionHost.apply,状态行随 [onApplyStatus] 直显四态,
+ * Key 明文不出现在任何回显/日志/状态行)。
  * POC 验证控件(按钮 A/▲▼/滑杆/测试开关/IME 实验编辑框)已删除,其结论固定
  * 在 poc 文档 §2。
  *
@@ -95,6 +97,12 @@ class UiPanel(
      * XrBrainHost 读 phase/initError/lastError/lastNotice,面板不反依赖大脑层。
      */
     private val chatSummaryLines: () -> List<String>,
+    /**
+     * 设置页保存提交(分片4;MainActivity 注入 → XrCompanionHost.apply):
+     * next = 草稿五字段 mergeInto(base) 的整份配置,previous = 草稿 base
+     * (进设置页时的 loadAiPrefs 快照,音色写回检测基准/失败臂恢复源)。
+     */
+    private val onSaveSettings: (next: AiChatPrefs, previous: AiChatPrefs) -> Unit,
     private val log: (String) -> Unit,
 ) : OpenXrHost.UiPanelListener {
 
@@ -149,6 +157,13 @@ class UiPanel(
 
     /** 设置页表单(分片3;进入该页时 [UiPanelSettingsPage.onEnter] 载入草稿)。 */
     private var settingsPage: UiPanelSettingsPage? = null
+
+    /**
+     * 最近一次应用状态(分片4;[onApplyStatus] 主线程更新,进设置页时与按钮
+     * 禁用态/状态行对齐;XrBrainHost.applyStatus 的 StateFlow 由 MainActivity
+     * 主线程采集后转发)。
+     */
+    private var lastApplyStatus: XrApplyStatus = XrApplyStatus()
 
     /** 当前页滚动容器(dispatchScroll 目标;切页时更新)。 */
     private var scroller: ScrollView? = null
@@ -224,7 +239,7 @@ class UiPanel(
         host.setUiPanelDesired(true)
         when (currentTab) {
             PanelTab.CHAT -> refreshChatSummary()          // 打开即取最新快照
-            PanelTab.SETTINGS -> settingsPage?.onEnter()   // 打开即载入当前配置草稿
+            PanelTab.SETTINGS -> enterSettingsPage()       // 打开即载入草稿+对齐状态行
             else -> Unit
         }
         layoutTree()
@@ -444,11 +459,11 @@ class UiPanel(
             PanelTab.MOTION -> list.addView(text(
                 "动作/表情目录与预览:阶段4 接入(本页为占位)。", 28f, COLOR_TEXT))
             PanelTab.SETTINGS -> {
-                // 分片3:AI 设置表单(五字段草稿;保存按钮占位禁用,分片4 接
-                // XrCompanionHost.apply)。编辑框/循环按钮经页面自建,草稿读写
-                // 只经 SettingsFormState,载入时机见 switchTab/onEnter。
+                // 分片3:AI 设置表单(五字段草稿);分片4:保存按钮接线——提交经
+                // [onSaveSettings] 走 XrCompanionHost.apply(next, previous),状态行
+                // 随 [onApplyStatus] 直显。草稿读写只经 SettingsFormState。
                 val page = UiPanelSettingsPage(
-                    themed, ::loadSettingsDraft, ::makeEditor, ::markDirty, log)
+                    themed, ::loadSettingsDraft, onSaveSettings, ::makeEditor, ::markDirty, log)
                 settingsPage = page
                 list.addView(page.build())
             }
@@ -470,10 +485,31 @@ class UiPanel(
         tabButtons.forEach { (t, b) -> b.styleTab(selected = t == tab) }
         when (tab) {
             PanelTab.CHAT -> refreshChatSummary()
-            PanelTab.SETTINGS -> settingsPage?.onEnter()  // 进设置页即载入当前配置草稿
+            PanelTab.SETTINGS -> enterSettingsPage()  // 进设置页:载入草稿+对齐状态行
             else -> Unit
         }
         updateKeyboardVisibility()
+        markDirty()
+    }
+
+    /**
+     * 进设置页(打开面板落在设置页 / 切到设置页):载入或保留草稿([UiPanelSettingsPage
+     * .onEnter],分片4 定稿语义:切页/关板保留未保存编辑)后,把最近一次应用
+     * 状态对齐进页面(状态行直显 + busy 期间保存按钮禁用,如保存后切页再回)。
+     */
+    private fun enterSettingsPage() {
+        settingsPage?.onEnter()
+        settingsPage?.onApplyStatus(lastApplyStatus)
+    }
+
+    /**
+     * 应用状态回推(分片4;MainActivity 经 XrBrainHost.applyStatus 的 StateFlow
+     * 主线程采集转发):设置页状态行四态直显 + busy 期间保存按钮禁用,APPLIED
+     * 后草稿重载与落盘对齐;末尾 markDirty(变化驱动绘制)。
+     */
+    fun onApplyStatus(status: XrApplyStatus) {
+        lastApplyStatus = status
+        settingsPage?.onApplyStatus(status)
         markDirty()
     }
 
@@ -485,9 +521,9 @@ class UiPanel(
     /**
      * 设置页草稿源(进设置页时取):共享编解码正本 loadAiPrefs(含旧键迁移
      * 兜底)读 XR 自己的 `demo_settings`——与 XrBrainHost.prefs(XrAiPrefs)
-     * 和分片4 保存链同一 prefs 文件。方案原文「XrCompanionHost.currentPrefs」
-     * 该访问器暂不存在(宿主实例分片4 才装配),本片先直读同一文件,分片4 接
-     * 保存链时如需统一入口再收敛。
+     * 和分片4 保存链同一 prefs 文件。XrCompanionHost 现已装配(分片4)但未
+     * 暴露 currentPrefs 访问器,本处仍直读同一文件;如需统一入口再收敛
+     * (方案原文「XrCompanionHost.currentPrefs」)。
      */
     private fun loadSettingsDraft(): AiChatPrefs =
         loadAiPrefs(appContext.getSharedPreferences(XrAiPrefs.PREFS_NAME, Context.MODE_PRIVATE))

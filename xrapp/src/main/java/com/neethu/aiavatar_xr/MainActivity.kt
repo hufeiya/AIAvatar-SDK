@@ -16,6 +16,7 @@ import android.view.Gravity
 import android.widget.TextView
 import com.google.android.filament.Engine
 import com.google.android.filament.utils.Utils
+import com.neethu.avatarcompanion.ai.AiChatPrefs
 import com.neethu.avatarxr.OpenXrHost
 import com.neethu.avatarxr.XrDepthLayerConfig
 import com.neethu.corelib.AvatarConfig
@@ -26,6 +27,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * XR 宿主(docs/xr-openxr-feasibility.md §4.4):S0.3 渲染装配 + 大脑接线 +
@@ -53,6 +55,10 @@ class MainActivity : Activity() {
 
     // ── 大脑/交互/命令(任务 1-4)─────────────────────────────────────────────
     private var brainHost: XrBrainHost? = null
+
+    /** companion 用例装配(分片4:保存生效链入口 XrCompanionHost.apply 的持有方)。 */
+    private var companionHost: XrCompanionHost? = null
+
     private var interaction: XrInteraction? = null
     private var commands: XrCommands? = null
 
@@ -115,6 +121,12 @@ class MainActivity : Activity() {
         // ── 任务 1:大脑装配(主线程装配期;失败可观察,不静默)────────────────
         val brain = XrBrainHost(applicationContext, mainScope) { line -> Log.i(TAG, line) }
         brainHost = brain
+        // companion 用例装配(分片4;init 两步:种 ai_context_id + adoptInitialIdentity
+        // 采纳初始身份):先于 brain.start(),会话首建即取活 contextId;其 apply
+        // 随后经 setupUiPanel 接进设置页「保存并生效」按钮
+        companionHost = XrCompanionHost(applicationContext, brain, mainScope) { line ->
+            Log.i(TAG, line)
+        }
         brain.start()
         requestMicPermissionIfNeeded()
 
@@ -376,15 +388,38 @@ class MainActivity : Activity() {
             Log.w(TAG, "UI-PANEL: host 未就绪,POC 不装配")
             return
         }
-        val panel = UiPanel(applicationContext, h, ::chatSummaryLines) { line -> Log.i(TAG, line) }
+        val panel = UiPanel(
+            applicationContext, h, ::chatSummaryLines, ::saveAiSettingsFromPanel,
+        ) { line -> Log.i(TAG, line) }
         uiPanel = panel
         OpenXrHost.uiPanelListener = panel
         inter.panelHook = UiPanelInputBridge(panel, handler) { line -> Log.i(TAG, line) }
+        // 分片4:applyStatus → 面板(主线程采集;StateFlow.collect 首发当前值,
+        // 面板建树即对齐初态;collector 随 mainScope 在 onDestroy 取消,不另挂
+        // 生命周期钩子)
+        mainScope.launch {
+            brainHost?.applyStatus?.collect { status -> panel.onApplyStatus(status) }
+        }
         pickerProbe = XrFilePickerProbe(this, { line -> Log.i(TAG, line) }) {
             if (host != null) "host=alive" else "host=released"
         }
         commands?.panelControl = { arg -> panelControl(arg) }
-        Log.i(TAG, "UI-PANEL: 装配完成(握把单独长按开/关;XR_CMD panel open|close|toggle|place|state|probe)")
+        Log.i(TAG, "UI-PANEL: 装配完成(握把单独长按开/关;XR_CMD panel open|close|toggle|place|state|probe;" +
+            "设置页「保存并生效」→ companion.apply 保存生效链已接)")
+    }
+
+    /**
+     * 设置页保存提交(分片4):整份草稿 → [XrCompanionHost.apply](next=合并后
+     * 配置,previous=草稿 base 快照)。宿主未装配时拒绝并上屏(不静默)。
+     */
+    private fun saveAiSettingsFromPanel(next: AiChatPrefs, previous: AiChatPrefs) {
+        val companion = companionHost
+        if (companion == null) {
+            Log.w(TAG, "UI-PANEL: 保存被拒(companion 宿主未装配)")
+            brainHost?.notice("AI 配置保存被拒:用例装配未完成")
+            return
+        }
+        companion.apply(next, previous)
     }
 
     /** XR_CMD panel 子命令路由(返回回显文本)。 */
@@ -472,6 +507,7 @@ class MainActivity : Activity() {
         // 大脑半场:取消录音/关闭会话(内部 interrupt),再取消协程域
         brainHost?.close()
         brainHost = null
+        companionHost = null  // 无 close 面(init 装配/apply 入口;scope=mainScope 一并取消)
         mainScope.cancel()
         // stop() 内部先主线程 sink.destroy(Filament 渲染半场)→ XR 线程退出 → nativeStop
         host?.stop()

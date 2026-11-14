@@ -27,12 +27,12 @@ import kotlinx.coroutines.launch
  *    init 调一次):不采纳则 onIdentityChanged 在存档 null 时只记录不轮换,
  *    首次改服务商不新建 context,保存链的轮换→重建验收必然误判。
  *
- * 保存生效链(本片落契约,UI 接线在分片4;docs/xr-app-feature-port-plan.md
+ * 保存生效链(分片4:契约与 UI 接线均已落,docs/xr-app-feature-port-plan.md
  * §6.1):[apply] → busy 检查(异步应用串行化,SAVED/APPLYING 期间新请求拒绝)
  * → [UpdateAiSettings.apply](全量写回 prefs + 身份签名变化轮换上下文)→
  * [XrBrainHost.rebuildSession](ContextHandover 契约 flush → close → build;
  * 失败臂按 pre-apply 快照恢复旧配置)。状态面 [applyStatus]:已保存 / 正在应用 /
- * 已生效 / 失败及原因。
+ * 已生效 / 失败及原因(UiPanel 设置页「保存并生效」按钮与状态行消费)。
  */
 class XrCompanionHost(
     appContext: Context,
@@ -80,34 +80,44 @@ class XrCompanionHost(
     val applyStatus: StateFlow<XrApplyStatus> get() = brain.applyStatus
 
     /**
-     * 保存并应用一份新配置(§6.1 保存生效链入口;UI 保存按钮接这里,分片4):
+     * 保存并应用一份新配置(§6.1 保存生效链入口;分片4:UiPanel 设置页「保存并
+     * 生效」按钮接线,主线程调用,单飞):
      * 1. busy 检查——上一次应用在途(SAVED/APPLYING)整单拒绝,**不写 prefs**
-     *    (半套状态比全套更难对账);
-     * 2. [UpdateAiSettings.apply]:全量写回 demo_settings(saveAiPrefs 契约正本,
+     *    (半套状态比全套更难对账);拒绝回显文案正本 [XrApplyStatus
+     *     .busyRejectMessage](随当前在途阶段措辞,纯 JVM 锁定);
+     * 2. 捕获 pre-apply 配置快照(XrAiPrefs.load 现读 SP,非 [XrBrainHost.prefs]
+     *    内存值——后者由 rebuildSession 自管换新/回指);随后
+     *    [UpdateAiSettings.apply]:全量写回 demo_settings(saveAiPrefs 契约正本,
      *    工具开关等键按默认值全量落盘——XR 不读但属契约正本正常行为)+ 音色
-     *    变化写回卡绑定(阶段2 无卡,no-op)+ 身份签名变化轮换上下文;
-     * 3. [XrBrainHost.rebuildSession] 换配置重建会话(pre-apply 快照穿透 apply
-     *    →rebuild);非 APPLIED 结局把 SP 一并回写保存前配置(§6.1「明确恢复
-     *    旧配置」:内存快照 rebuildSession 已回指 preApply,SP 跟上后重启也
-     *    回到旧配置,不吃到失败配置)。
+     *    变化写回卡绑定(阶段2 无卡,no-op)+ 身份签名变化轮换上下文
+     *    (UpdateAiSettings.kt:52-66;语音/Key 变化不轮换=AiResolution.kt:23-31
+     *    签名不含;初始签名采纳已在 init 完成);
+     * 3. [XrBrainHost.rebuildSession] 换配置重建会话(pre-apply 快照与 outcome
+     *    的 contextRotated/contextId 一并穿透 apply→rebuild;身份未变也重建:
+     *    Key/baseUrl/voice 进适配器与 TtsConfig;**APPLIED 时轮换标记/新上下文
+     *    id 随状态机透传上屏**,失败臂=FAILED(reason) 并把 SP 一并回写保存前
+     *    配置——§6.1「明确恢复旧配置」:内存快照 rebuildSession 已回指
+     *    preApply,SP 跟上后重启也回到旧配置,不吃到失败配置)。
      *
      * @param next 新配置(UI 表单整份提交)。
      * @param previous 应用前的当前配置(音色写回检测基准;失败臂恢复源)。
      */
     fun apply(next: AiChatPrefs, previous: AiChatPrefs) {
         if (!brain.requestApplySave()) {
-            brain.notice("AI 配置保存被拒:上一次应用仍在进行中(已保存/正在应用),稍后再试")
+            brain.notice(brain.applyStatus.value.busyRejectMessage())
             return
         }
-        // pre-apply 配置快照(XrAiPrefs):save 前捕获,失败臂按它重建(评审意见3/
-        // 风险④:快照穿透 apply→rebuild,签名 = rebuildSession(preApply))
-        val preApply = brain.prefs
+        // pre-apply 配置快照(XrAiPrefs.load 结果):save 前捕获,失败臂按它重建
+        // /回写(评审意见3/风险④:快照穿透 apply→rebuild,签名 =
+        // rebuildSession(preApply, contextRotated, newContextId))
+        val preApply = XrAiPrefs.load(appContext)
         val outcome = updateAiSettings.apply(next, previous)
         log("COMPANION: 配置已保存 provider=${next.provider.name} " +
             "llmModel=${next.llmModel} context=${outcome.contextId} " +
             "rotated=${outcome.contextRotated}")
         scope.launch {
-            when (brain.rebuildSession(preApply)) {
+            when (brain.rebuildSession(
+                preApply, outcome.contextRotated, outcome.contextId)) {
                 XrRebuildOutcome.APPLIED -> Unit
                 XrRebuildOutcome.RESTORED_TO_PREVIOUS,
                 XrRebuildOutcome.FAILED_NO_SESSION,

@@ -33,14 +33,50 @@ enum class ApplyPhase {
     FAILED,
 }
 
-/** 状态快照(不可变;[reason] 仅 FAILED 携带,其余阶段恒 null)。 */
+/**
+ * 状态快照(不可变;[reason] 仅 FAILED 携带,其余阶段恒 null;
+ * [contextRotated]/[contextId] 仅 APPLIED 携带,其余阶段取默认)。
+ */
 data class XrApplyStatus(
     val phase: ApplyPhase = ApplyPhase.IDLE,
     val generation: Long = 0L,
     val reason: String? = null,
+    /**
+     * 本次应用是否轮换了上下文(分片4:[UpdateAiSettings.Outcome.contextRotated]
+     * 透传;身份签名变化才 true,语音/Key 变化不轮换=AiResolution 签名不含)。
+     */
+    val contextRotated: Boolean = false,
+    /** 轮换后的新上下文 id([contextRotated]=true 时状态行「已生效」附新上下文)。 */
+    val contextId: String? = null,
 ) {
     /** 是否有请求在途(此间新保存请求一律 busy 拒绝)。 */
     val busy: Boolean get() = phase == ApplyPhase.SAVED || phase == ApplyPhase.APPLYING
+
+    /**
+     * busy 拒绝回显文案([XrCompanionHost.apply] 的 requestSave 被拒时原样上屏
+     * /进 lastNotice;文案正本收在本状态机,宿主不再各自硬编码,[XrApplyStatusTest]
+     * 锁定)。
+     */
+    fun busyRejectMessage(): String = when (phase) {
+        ApplyPhase.SAVED -> "AI 配置保存被拒:上一次配置已保存、正在排队应用,稍后再试"
+        ApplyPhase.APPLYING -> "AI 配置保存被拒:正在应用上一次配置,稍后再试"
+        else -> "AI 配置保存被拒:上一次应用仍在进行中,稍后再试"
+    }
+
+    /**
+     * 四态状态行直显文案(计划 §6.1「已保存 / 正在应用 / 已生效 / 失败及原因,
+     * 不以写入 prefs 冒充生效」;UiPanel 设置页状态行渲染源,纯 JVM 锁定):
+     * IDLE 空(页面隐藏该行);APPLIED 轮换时附新 contextId;FAILED 直显原因
+     * (重试 = 再按保存,由页面提示行说明)。
+     */
+    fun statusLine(): String = when (phase) {
+        ApplyPhase.IDLE -> ""
+        ApplyPhase.SAVED -> "已保存"
+        ApplyPhase.APPLYING -> "正在应用…"
+        ApplyPhase.APPLIED ->
+            if (contextRotated && contextId != null) "已生效(新上下文 $contextId)" else "已生效"
+        ApplyPhase.FAILED -> "失败:$reason"
+    }
 }
 
 /**
@@ -73,10 +109,19 @@ class XrApplyStatusMachine(initial: XrApplyStatus = XrApplyStatus()) {
         else XrApplyStatus(ApplyPhase.APPLYING, cur.generation + 1)
     }
 
-    /** 应用成功(APPLYING → APPLIED)。代次不符 = 旧代次迟到结果,拒绝。 */
-    fun markApplied(generation: Long): Boolean = cas { cur ->
+    /**
+     * 应用成功(APPLYING → APPLIED)。代次不符 = 旧代次迟到结果,拒绝。
+     * [contextRotated]/[contextId] 由宿主自 UpdateAiSettings.Outcome 透传
+     * (分片4),供状态行「已生效(新上下文 …)」回显。
+     */
+    fun markApplied(
+        generation: Long,
+        contextRotated: Boolean = false,
+        contextId: String? = null,
+    ): Boolean = cas { cur ->
         if (cur.phase != ApplyPhase.APPLYING || cur.generation != generation) null
-        else XrApplyStatus(ApplyPhase.APPLIED, cur.generation + 1)
+        else XrApplyStatus(
+            ApplyPhase.APPLIED, cur.generation + 1, null, contextRotated, contextId)
     }
 
     /** 应用失败(APPLYING → FAILED,携带 [reason])。代次不符 = 旧代次迟到结果,拒绝。 */

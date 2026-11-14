@@ -751,8 +751,15 @@ class XrBrainHost(
      * 重试);再失败 = session=null + FAILED(两次原因)。
      *
      * @param preApply 保存前的配置快照(apply 入口捕获穿透;失败臂重建用)。
+     * @param contextRotated 本次保存是否轮换了上下文(UpdateAiSettings.Outcome
+     *   透传;APPLIED 时随状态机透传,状态行「已生效」附新上下文)。
+     * @param newContextId 应用后的当前上下文 id(轮换时为新 id;同上透传上屏)。
      */
-    suspend fun rebuildSession(preApply: XrAiPrefs): XrRebuildOutcome {
+    suspend fun rebuildSession(
+        preApply: XrAiPrefs,
+        contextRotated: Boolean,
+        newContextId: String,
+    ): XrRebuildOutcome {
         check(applyStatusMachine.beginApply()) {
             "rebuildSession 须经 apply 入口(requestApplySave 认领 SAVED)后调用," +
                 "当前 ${applyStatusMachine.state.value.phase}"
@@ -803,8 +810,11 @@ class XrBrainHost(
             return XrRebuildOutcome.RESTORED_TO_PREVIOUS
         }
         adoptRebuiltSession(fresh)
-        applyStatusMachine.markApplied(gen)
-        log("BRAIN: 新配置已生效 gen=$gen context=${currentContextId()}")
+        // APPLIED 回显(分片4):轮换标记与新上下文 id 随状态透传,设置页状态行
+        // 「已生效(新上下文 …)」;身份未变(voice/Key 变化)不带标记
+        applyStatusMachine.markApplied(gen, contextRotated, newContextId)
+        log("BRAIN: 新配置已生效 gen=$gen context=${currentContextId()}" +
+            if (contextRotated) "(身份轮换)" else "")
         return XrRebuildOutcome.APPLIED
     }
 
@@ -1228,6 +1238,7 @@ class XrBrainHost(
             "relationship=${if (s?.relationship != null) "on" else "off"}")
         val applySt = applyStatusMachine.state.value
         appendLine("apply: phase=${applySt.phase} gen=${applySt.generation}" +
+            (applySt.contextId?.let { " contextId=$it" } ?: "") +
             (applySt.reason?.let { " reason=$it" } ?: ""))
         appendLine("ptt: recording=$pttRecording recognizing=$pttRecognizing " +
             "presses=$pttPresses ignoredWhileSpeaking=$pttIgnoredWhileSpeaking " +
