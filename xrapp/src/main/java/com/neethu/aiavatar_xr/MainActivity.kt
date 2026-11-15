@@ -58,14 +58,14 @@ class MainActivity : Activity() {
     private var modelPipeline: XrAvatarPipeline? = null
 
     /**
-     * 初始装配后台加载窗口旗(评审修复:XR_BACKGROUND_LOAD=true 时模型加载走
+     * 初始装配加载窗口旗(评审修复:XR_BACKGROUND_LOAD=true 时模型加载走
      * loadAvatarFromAssetsAsync,modelPipeline 要到加载回调内的 assembleScene
      * 末尾才装配——窗口内 [modelSwitchBusy] 若只读 pipeline 会恒 null,XR_CMD
      * 的 MOUNT_GATE_CMDS 与交互手势闸全部放行,play_anim/挥手等 setIdleAnimation
-     * 调用会在主线程触碰加载线程独占的 SoulLink 动画状态,违反 XrAvatarMount
-     * .loadAvatarFromAssetsAsync 的加载窗口合同「主线程不得触碰本桥任何方法」)。
-     * 发起加载前置位,回调到达(加载线程已 markFinished 收口、写入经 mainHandler
-     * post 建立 happens-before,主线程恢复拥有者身份)即清;发起被拒的同臂也清。
+     * 调用会触碰加载期未就绪的 SoulLink 动画状态)。发起加载前置位,回调到达
+     * (加载段收口)即清;发起被拒的同臂也清。2026-11-15 起 loadAvatarFromAssets
+     * Async 为门控+主线程排队执行(Filament 1.68.3 线程契约禁背景 GL,见
+     * XrAvatarMount KDoc),窗口内主线程被 GL 段占用、闸拒绝语义不变。
      * 主线程读写(XrInteraction 回调 main.post、广播 onReceive、回调经 mainHandler),
      * volatile 仅作标记冗余。切换链窗口(modelPipeline 装配后)不经过此旗,闸源
      * 仍是 pipeline.busyReason。
@@ -319,12 +319,12 @@ class MainActivity : Activity() {
 
     /**
      * 异步装配([XRFeatureFlags.XR_BACKGROUND_LOAD]=true,分片2 接线):模型
-     * 加载走 [XrAvatarMount.loadAvatarFromAssetsAsync](S0 遗留 13/19,此前零
-     * 调用点)。加载窗口合同(XrAvatarMount KDoc):加载线程是 SoulLink/Filament
-     * 状态唯一拥有者——主线程此刻不触碰 mount 任何方法;XR 循环按 sink==null
-     * 既有路径立即取消渲染帧、全节拍提交透视空帧(可见纯透视,不黑屏不空转);
-     * FaceDriver 尚未 start(onModelReady 在回调末尾),spatialTick 的 mount
-     * 直通读由桥窗口闸收口([XrBrainHost.pauseAvatarBridgeForLoad])。
+     * 加载走 [XrAvatarMount.loadAvatarFromAssetsAsync](S0 遗留 13/19)。2026-11-15
+     * 真机取证 Filament 1.68.3 线程契约禁背景 GL 后,该方法已修订为门控+主
+     * 线程排队执行(GL 段占主线程,XR 循环同样无法出帧=同步路径行为),本
+     * 分支保留的价值=统一回调装配序与窗口旗/桥闸收口;XR 循环对 sink==null
+     * 的帧立即取消、FaceDriver 尚未 start(onModelReady 在回调末尾),spatialTick
+     * 的 mount 直通读由桥窗口闸收口([XrBrainHost.pauseAvatarBridgeForLoad])。
      * 失败 loudly(statusView+lastError,透传保节拍),不静默黑屏。
      */
     private fun loadAndAssembleAsync(

@@ -252,29 +252,33 @@ class XrAvatarMount private constructor(
     /** 加载互斥门（纯 JVM 可单测;同一挂载同一时刻只允许一个加载任务）。 */
     private val loadGate = XrAvatarLoadGate()
 
-    /** 当前后台加载线程（[destroy] 收口用;null = 无）。 */
+    /** 当前后台加载线程（兼容保留,现恒 null;[destroy] 收口用）。 */
     @Volatile private var loadThread: Thread? = null
 
+    /** [destroy] 已执行标记:主线程队列中的加载任务据此跳过（防触碰已清资产）。 */
+    @Volatile private var xrDestroyed = false
+
     /**
-     * 后台线程加载 VRM（S0 遗留 13/19:主线程加载 1.2~10.2 s 期间帧空过/首屏
-     * 黑）。管线与 [loadAvatarFromAssets] **同一条**（GlbMorphPatcher →
-     * GlbBoneCuller → MToon 检出换装 → transformToUnitCube → 落地/标定）,
-     * 只是整体搬上专用加载线程;完成后经主线程回调交还装配权。
+     * 加载 VRM（门控 + 主线程排队执行,回调交还装配权）。管线与
+     * [loadAvatarFromAssets] **同一条**（GlbMorphPatcher → GlbBoneCuller →
+     * MToon 检出换装 → transformToUnitCube → 落地/标定）。
      *
-     * **线程边界（本方法的合同）**:
-     * - 加载窗口内,**加载线程是 SoulLinkRenderer/Filament 引擎状态的唯一
-     *   拥有者**——主线程不得触碰本桥任何方法:tick（宿主此刻尚未接
-     *   tickHandler/frameSink,XR 循环对 sink==null 的帧按既有路径立即取消,
-     *   全节拍提交透视空帧 = 加载窗口可见纯透视、不黑屏、不空转）、
-     *   bindStereoRenderer/setVirtualFloor/契约 A/AvatarActor 全部延后到
-     *   回调之后（xrapp 现装配序本就如此,只是把 loadAvatarFromAssets 换成
-     *   本方法+回调内的后续装配）;
-     * - 加载结果经主线程 Handler post 交还（post 建立 happens-before,加载
-     *   线程的全部写入对回调内的装配可见）;[onResult] 的 `info` 非 null =
-     *   成功,`error` 非 null = 失败（宿主决定降级/退出,不静默黑屏）;
+     * **线程边界（本方法的合同,2026-11-15 真机 SIGABRT 修订）**:
+     * - Filament 1.68.3 线程契约禁止后台线程加载:gltfio
+     *   `ResourceLoader.asyncBeginLoad` 经引擎 JobSystem 提交解码任务,非引擎
+     *   线程 panic「This thread has not been adopted」（FEngine getState:334,
+     *   AvatarXR-Load 线程 SIGABRT 实证;同线程 destroyModel/createAsset 均
+     *   通过——引擎 API 本身是命令队列,唯 JobSystem 用户不可越线程,且
+     *   filament-android 公开 API 无线程收养入口）。加载段因此收口主线程:
+     *   本方法立即返回（门控语义不变）,GL 段经 [mainHandler] 排队执行;
+     * - 加载期主线程被 GL 段占用,XR 循环同样无法出帧 = 既有同步路径行为
+     *   （1.2~10.2 s 阻塞窗口）;加载窗口旗/帧闸/桥闸照常由宿主持有至回调,
+     *   语义不因执行线程变化;
+     * - [onResult] 始终主线程执行;`info` 非 null = 成功,`error` 非 null =
+     *   失败（宿主决定降级/退出,不静默黑屏）;
      * - 互斥:[loadGate] 保证同一挂载同时只有一个加载任务;重复调用返回
-     *   false 不排队;[destroy] 先 join 加载线程再清 Filament 资产（§10 #9
-     *   顺序不被后台线程破坏）。
+     *   false 不排队;[destroy] 置位 [xrDestroyed],已排队任务跳过不再触碰
+     *   Filament 资产（§10 #9 顺序不被破坏）。
      *
      * @return false = 已有加载在进行（本次拒绝）。
      */
@@ -286,25 +290,28 @@ class XrAvatarMount private constructor(
             Log.w(TAG, "loadAvatarFromAssetsAsync refused: 已有加载在进行($assetsPath)")
             return false
         }
-        Log.i(TAG, "loadAvatarFromAssetsAsync: 后台加载开始 $assetsPath" +
-            "（主线程不阻塞;加载窗口 XR 保节拍交透视）")
-        val thread = Thread({
+        Log.i(TAG, "loadAvatarFromAssetsAsync: 主线程排队加载 $assetsPath" +
+            "（加载窗口 XR 保节拍交透视;Filament 线程契约禁背景 GL）")
+        mainHandler.post {
+            if (xrDestroyed) {
+                loadGate.markFinished()
+                Log.w(TAG, "loadAvatarFromAssetsAsync: 任务执行前已 destroy,跳过 $assetsPath")
+                return@post
+            }
             var info: MountInfo? = null
             var error: Throwable? = null
             try {
                 info = loadAvatarFromAssets(assetsPath)
             } catch (t: Throwable) {
                 error = t
-                Log.e(TAG, "loadAvatarFromAssetsAsync: 后台加载失败 $assetsPath", t)
+                Log.e(TAG, "loadAvatarFromAssetsAsync: 加载失败 $assetsPath", t)
             } finally {
                 loadGate.markFinished()
-                // 主线程回调(装配序后续步——建 mapping/renderer/frameSink 等
-                // ——全部移入此回调,时序与同步版逐位一致)。
-                mainHandler.post { onResult(info, error) }
+                // 装配序后续步——建 mapping/renderer/frameSink 等——全部移入
+                // 此回调,时序与同步版逐位一致。
+                onResult(info, error)
             }
-        }, "AvatarXR-Load")
-        loadThread = thread
-        thread.start()
+        }
         return true
     }
 
@@ -838,6 +845,9 @@ class XrAvatarMount private constructor(
      * （有界加载理论上 < 15 s,超时只可能是病态）。
      */
     fun destroy() {
+        // 先于资产清理置位:主线程队列中尚未执行的加载任务据此跳过
+        // (xrDestroyed 置位与本函数同在主线程,后续任务必然可见)。
+        xrDestroyed = true
         loadThread?.let { t ->
             try {
                 t.join(LOAD_THREAD_JOIN_TIMEOUT_MS)
