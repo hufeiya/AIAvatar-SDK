@@ -68,12 +68,14 @@ object XrHeadPoseCache {
  * 个 XrCompositionLayerQuad),View 树 =「页签栏 + 页容器」,页签清单正本在
  * [PanelTab](对话/人物/动作表情/设置)。页内容:对话 = 会话状态摘要
  * ([chatSummaryLines] 回调取行文本,聊天展示仍由 SubtitlePanel 独立 quad 承担,
- * 不做聊天列表);人物/动作表情 = 占位(阶段3/4 接入);设置 = 子导航容器
- * ([SettingsSubTab] 四子页,分片1:AI 表单 [UiPanelSettingsPage] 逐位保留 +
- * 上下文子页 [UiPanelContextPage];世界书/拟人感占位归分片5/阶段4;AI 表单的
- * 分片3 五字段草稿 + 分片4「保存并生效」接线不变:按钮经 [onSaveSettings] →
- * XrCompanionHost.apply,状态行随 [onApplyStatus] 直显四态,Key 明文不出现在
- * 任何回显/日志/状态行)。XR_CMD 冒烟入口(分片5:page/form/save/status/probe;
+ * 不做聊天列表);人物 = [UiPanelCharacterPage](分片4:卡列表/开场白选择/
+ * 人物切换事务/导入区,与 char 冒烟同一条执行面);动作表情 = 占位(阶段4
+ * 接入);设置 = 子导航容器([SettingsSubTab] 四子页,分片1:AI 表单
+ * [UiPanelSettingsPage] 逐位保留 + 上下文子页 [UiPanelContextPage];世界书/
+ * 拟人感占位归分片5/阶段4;AI 表单的分片3 五字段草稿 + 分片4「保存并生效」
+ * 接线不变:按钮经 [onSaveSettings] → XrCompanionHost.apply,状态行随
+ * [onApplyStatus] 直显四态,Key 明文不出现在任何回显/日志/状态行)。
+ * XR_CMD 冒烟入口(分片5:page/form/save/status/probe;
  * 分片1 增 ctx 族,解析与回显正本在 [PanelSmokeCmd]/[XrPanelCtxCmd],form/save
  * 与手指编辑同一条草稿数据路径)见文末「冒烟入口」节。
  * POC 验证控件(按钮 A/▲▼/滑杆/测试开关/IME 实验编辑框)已删除,其结论固定
@@ -121,6 +123,26 @@ class UiPanel(
     private val ctxLoadHistory: (max: Int, onDone: (List<XrContextRows.HistoryItem>) -> Unit) -> Unit,
     /** 当前上下文 id(同步读 companion.contexts.contextId;行当前标记用)。 */
     private val ctxCurrentId: () -> String,
+    /** 人物页卡列表读缝(分片4;MainActivity 注入,同步内存读)。 */
+    private val charLoadRows: () -> List<XrCompanionHost.CharPageRow>,
+    /** 人物页 char 族操作执行缝(MainActivity 注入;与 char 冒烟同一条执行面)。 */
+    private val charRunAction: (cmd: XrPanelCharCmd, onDone: (String) -> Unit) -> Unit,
+    /** 人物事务状态机快照缝(同步读;AWAIT 消费区与取消按钮渲染源)。 */
+    private val charTxState: () -> XrCharacterTx.State,
+    /** 人物事务状态行文案缝(正本 XrCharacterTx.describe)。 */
+    private val charTxDescribe: () -> String,
+    /** 开场白选择意图缝(同步读;非空 = 有备选开场白待选)。 */
+    private val charGreetingChooserFile: () -> String?,
+    /** 开场白候选缝(宏展开正本)。 */
+    private val charGreetingChoices: (file: String) -> List<String>,
+    /** 开场白选择区关闭缝(直连 SelectCharacter.dismissGreetingChooser)。 */
+    private val charDismissGreeting: () -> Unit,
+    /** 人物页收件箱清单读缝(MainActivity 注入;IO 线程扫描,回调回主线程)。 */
+    private val charLoadInbox: (onDone: (XrImportInbox.Snapshot) -> Unit) -> Unit,
+    /** 人物页收件箱逐文件导入缝(MainActivity 注入 → host 导入缝)。 */
+    private val charImportInboxFile: (name: String, onDone: (String) -> Unit) -> Unit,
+    /** 人物页 SAF 人物卡导入发起缝(MainActivity 注入 → XrDocumentImporter)。 */
+    private val charPickDocument: (kind: XrImportKind) -> Unit,
     private val log: (String) -> Unit,
 ) : OpenXrHost.UiPanelListener {
 
@@ -175,6 +197,9 @@ class UiPanel(
 
     /** 设置页表单(分片3;进入该页时 [UiPanelSettingsPage.onEnter] 载入草稿)。 */
     private var settingsPage: UiPanelSettingsPage? = null
+
+    /** 人物页(分片4;进入该页时 [UiPanelCharacterPage.onEnter] 刷列表/事务/导入)。 */
+    private var characterPage: UiPanelCharacterPage? = null
 
     /** 上下文子页(分片1;进入子页/操作完成时 [UiPanelContextPage.onEnter] 刷新行)。 */
     private var contextPage: UiPanelContextPage? = null
@@ -270,6 +295,7 @@ class UiPanel(
         when (currentTab) {
             PanelTab.CHAT -> refreshChatSummary()          // 打开即取最新快照
             PanelTab.SETTINGS -> enterSettingsPage()       // 打开即载入草稿+对齐状态行
+            PanelTab.CHARACTER -> enterCharacterPage()     // 打开即刷列表/事务/导入(分片4)
             else -> Unit
         }
         layoutTree()
@@ -491,8 +517,18 @@ class UiPanel(
                     "说明:聊天内容由独立字幕面板展示(本页不做聊天记录列表,阶段2 " +
                         "范围);上方为会话状态快照,进入本页时刷新。", 26f, COLOR_SUBTLE))
             }
-            PanelTab.CHARACTER -> list.addView(text(
-                "人物列表/激活/导入:阶段3 接入(本页为占位)。", 28f, COLOR_TEXT))
+            PanelTab.CHARACTER -> {
+                // 人物页(分片4;替换阶段2 占位):卡列表/开场白选择/人物切换事务/
+                // 导入区。布局唯一入口仍本方法(layoutTree+drawOnce 收口),不另起重排。
+                val page = UiPanelCharacterPage(
+                    themed, charLoadRows, charRunAction, charTxState, charTxDescribe,
+                    charGreetingChooserFile, charGreetingChoices, charDismissGreeting,
+                    charLoadInbox, charImportInboxFile, charPickDocument,
+                    ::markDirty, log,
+                )
+                characterPage = page
+                list.addView(page.build())
+            }
             PanelTab.MOTION -> list.addView(text(
                 "动作/表情目录与预览:阶段4 接入(本页为占位)。", 28f, COLOR_TEXT))
             PanelTab.SETTINGS -> {
@@ -573,7 +609,8 @@ class UiPanel(
         tabButtons.forEach { (t, b) -> b.styleTab(selected = t == tab) }
         when (tab) {
             PanelTab.CHAT -> refreshChatSummary()
-            PanelTab.SETTINGS -> enterSettingsPage()  // 进设置页:载入草稿+对齐状态行
+            PanelTab.SETTINGS -> enterSettingsPage()   // 进设置页:载入草稿+对齐状态行
+            PanelTab.CHARACTER -> enterCharacterPage() // 进人物页:刷列表/事务/导入(分片4)
             else -> Unit
         }
         updateKeyboardVisibility()
@@ -590,6 +627,17 @@ class UiPanel(
         settingsPage?.onEnter()
         settingsPage?.onApplyStatus(lastApplyStatus)
         switchSettingsSub(SettingsSubTab.first())
+    }
+
+    /**
+     * 进人物页(打开面板落在人物页 / 切到人物页;分片4):刷卡列表/事务区/
+     * 开场白选择区(同步内存读)+ 收件箱清单([UiPanelCharacterPage.onEnter]
+     * 异步缝),并把最近一次应用状态对齐进页面(busy 期间激活类按钮禁用,
+     * 与设置页 [enterSettingsPage] 同款)。
+     */
+    private fun enterCharacterPage() {
+        characterPage?.onEnter()
+        characterPage?.onApplyStatus(lastApplyStatus)
     }
 
     /**
@@ -620,13 +668,24 @@ class UiPanel(
     }
 
     /**
+     * char 冒烟操作完成后的人物页刷新(分片4):面板开着且正落在人物页才刷
+     * (卡列表/事务/开场白跟随最新库态与 tx 态);未开/不在页 = 下次
+     * [enterCharacterPage] 的 onEnter 自然刷新。主线程(MainActivity 异步缝回调)。
+     */
+    fun onCharOpCompleted() {
+        if (currentTab == PanelTab.CHARACTER) characterPage?.onEnter()
+    }
+
+    /**
      * 应用状态回推(分片4;MainActivity 经 XrBrainHost.applyStatus 的 StateFlow
      * 主线程采集转发):设置页状态行四态直显 + busy 期间保存按钮禁用,APPLIED
-     * 后草稿重载与落盘对齐;末尾 markDirty(变化驱动绘制)。
+     * 后草稿重载与落盘对齐;人物页同步对齐(busy = 人物事务认领在途,窗口期
+     * 激活类按钮禁用);末尾 markDirty(变化驱动绘制)。
      */
     fun onApplyStatus(status: XrApplyStatus) {
         lastApplyStatus = status
         settingsPage?.onApplyStatus(status)
+        characterPage?.onApplyStatus(status)
         markDirty()
     }
 

@@ -1,6 +1,7 @@
 package com.neethu.aiavatar_xr
 
 import android.content.Context
+import android.net.Uri
 import android.os.SystemClock
 import com.neethu.avatarcompanion.ai.AiChatPrefs
 import com.neethu.avatarcompanion.ai.llmIdentitySignature
@@ -8,11 +9,14 @@ import com.neethu.avatarcompanion.ai.loadAiPrefs
 import com.neethu.avatarcompanion.ai.saveAiPrefs
 import com.neethu.avatarcompanion.card.CardBindings
 import com.neethu.avatarcompanion.card.CardLibrary
+import com.neethu.avatarcompanion.card.LibraryResult
 import com.neethu.avatarcompanion.card.LorebookLibrary
 import com.neethu.avatarcompanion.usecase.SelectCharacter
 import com.neethu.avatarcompanion.usecase.SelectContext
 import com.neethu.avatarcompanion.usecase.UpdateAiSettings
+import com.neethu.orchestrator.card.CharacterCardParser
 import com.neethu.orchestrator.card.CharacterCardStore
+import com.neethu.orchestrator.card.LorebookParser
 import com.neethu.orchestrator.card.expandCardMacros
 import com.neethu.orchestrator.history.ConversationDatabase
 import kotlinx.coroutines.CoroutineScope
@@ -63,6 +67,14 @@ import kotlinx.coroutines.withContext
  * (kind=人物切换)→ activate」全链;任一失败臂按 pre-tx 快照统一还原,
  * 详见该节各方法 KDoc。取消激活/删除卡 = [deactivateCharacter]/[deleteCharacter]
  * 直连(不走事务/认领)。
+ *
+ * 导入缝(分片4,评审#7 职责边界定案):[importInbox] 收件箱只管**文件面**
+ * (目录/扫描/上限/防穿越),内容分流(卡 vs 书)统一收口在 [routeImport]
+ * 一个函数——SAF 回传带发起方 kind([XrImportKind])直入(4002 只试卡/4003
+ * 只试书,失败不跨类静默兜底),inbox 无 kind 走字节仲裁(先卡后书,唯一修正
+ * =JSON 双解析都成功判书,见 [routeImport] KDoc);[importInboxFile]/
+ * [importSafDocument] 两条入口共用这一个分流函数。卡成功后内嵌书提取绑定
+ * (OMate 同款)。
  */
 class XrCompanionHost(
     appContext: Context,
@@ -84,6 +96,14 @@ class XrCompanionHost(
 
     /** 世界书库(secondary 构造:`demo_settings` 同文件 + filesDir/lorebooks;键名契约不变)。 */
     val lorebooks = LorebookLibrary(appContext)
+
+    /**
+     * 导入收件箱文件面(分片4;目录 getExternalFilesDir(null)/import + done/
+     * 子目录。头显无预置卡——preset_*.png 是手机 demo 便利件不进 XR 范围——
+     * 导入走收件箱与 SAF 选择器([XrDocumentImporter])两道正门;内容分流不在此,
+     * 见 [routeImport])。
+     */
+    val importInbox = XrImportInbox(appContext)
 
     init {
         // ①种 ai_context_id(缺失时写 xr_default,保现有设备 Room 历史连续)。
@@ -368,6 +388,90 @@ class XrCompanionHost(
                 "上下文删除后的重建失败(已还原原上下文):原因见 logcat/state,可重试"
             XrRebuildOutcome.FAILED_NO_SESSION ->
                 "上下文删除后的重建失败(会话已停止):原因见 logcat,稍后重试"
+        }
+    }
+
+    // ── 导入缝(分片4;评审#7 职责边界定案:inbox 文件面 + host 内容分流统一收口)──
+
+    /** 收件箱清单快照(UI 导入区/冒烟读;IO 线程扫描)。 */
+    suspend fun inboxSnapshot(): XrImportInbox.Snapshot = withContext(Dispatchers.IO) {
+        importInbox.snapshot()
+    }
+
+    /**
+     * inbox 逐文件导入(人物页导入区「导入」按钮;主线程调):读文件(防穿越+
+     * 25MB 上限,失败留置+lastError)→ [routeImport](kindHint=null 字节仲裁)
+     * → 成功移 done/ 归档(归档失败不算导入失败,echo 附注)。导入只动卡/书
+     * 库键,不改会话、不写 AI 配置键,与重建链无互斥面,不设 busy 闸(与
+     * deactivate/delete 的「会话触碰与重建互斥」闸语义区分)。
+     *
+     * @return 完成 echo(含「卡/书/内嵌书提取绑定」事实;调用方上屏)。
+     */
+    suspend fun importInboxFile(fileName: String): String = withContext(Dispatchers.IO) {
+        val bytes = importInbox.read(fileName)
+        if (bytes == null) {
+            val reason = importInbox.lastError ?: "文件不可读"
+            log("IMPORT: inbox '$fileName' 拒绝: $reason(文件留置)")
+            return@withContext "导入失败: $reason(文件留置收件箱)"
+        }
+        val route = routeImport(bytes, fileName, kindHint = null, cards, lorebooks)
+        if (route is ImportRoute.Failed) {
+            log("IMPORT: inbox '$fileName' ${route.echo}(文件留置)")
+            return@withContext route.echo + "(文件留置收件箱)"
+        }
+        val archiveNote =
+            if (importInbox.moveToDone(fileName)) ""
+            else ";注意: ${importInbox.lastError ?: "归档 done/ 失败"}(文件留置,重导入会重放)"
+        log("IMPORT: inbox '$fileName' → ${route.echo}$archiveNote")
+        route.echo + archiveNote
+    }
+
+    /**
+     * SAF 回传导入([XrDocumentImporter] 双码回传 → MainActivity → 本缝;主线程
+     * 调):bytes 读取在本缝的 IO 段(回传回调不碰 IO,计划 §5.2),分流走
+     * [routeImport](kindHint=发起方 kind 直入,失败不跨类静默兜底)。
+     *
+     * @return 完成 echo(调用方上屏)。
+     */
+    suspend fun importSafDocument(kind: XrImportKind, uri: Uri): String = withContext(Dispatchers.IO) {
+        val bytes = runCatching {
+            appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        }.getOrNull()
+        if (bytes == null) {
+            val echo = "导入失败: 文档流不可读(scheme=${uri.scheme})"
+            log("IMPORT: SAF ${kind.label} $echo")
+            return@withContext echo
+        }
+        // 建议名取尾段(书落盘名经 LorebookLibrary.save 消毒;卡名来自卡本体不受此影响)
+        val name = uri.lastPathSegment?.substringAfterLast('/') ?: "saf_import"
+        val route = routeImport(bytes, name, kindHint = kind, cards, lorebooks)
+        log("IMPORT: SAF ${kind.label} → ${route.echo}")
+        route.echo
+    }
+
+    /** host 导入缝的分流产物([echo] = 上屏文案,含「卡/书/内嵌书提取绑定」事实)。 */
+    sealed class ImportRoute {
+        abstract val echo: String
+
+        /** 卡导入成功([embeddedBookFile] 非空 = 内嵌书已提取并绑定该卡)。 */
+        data class CardImported(
+            val entry: CharacterCardStore.Entry,
+            val embeddedBookFile: String?,
+        ) : ImportRoute() {
+            override val echo: String
+                get() = "已导入卡「${entry.card.name}」(文件=${entry.fileName})" +
+                    (embeddedBookFile?.let { ";内嵌世界书已提取并绑定($it)" } ?: "")
+        }
+
+        /** 书导入成功([LorebookLibrary.Entry.source] = imported/embedded)。 */
+        data class BookImported(val entry: LorebookLibrary.Entry) : ImportRoute() {
+            override val echo: String
+                get() = "已导入世界书「${entry.fileName}」(来源=${entry.source})"
+        }
+
+        /** 分流失败(reason 如实;SAF 臂不跨类兜底,inbox 臂文件留置)。 */
+        data class Failed(val reason: String) : ImportRoute() {
+            override val echo: String get() = "导入失败: $reason"
         }
     }
 
@@ -780,29 +884,46 @@ class XrCompanionHost(
         return XrPanelCharCmd.greetingChosenEcho(index1)
     }
 
-    /** 开场白候选(宏展开正本 = SelectCharacter.announceGreeting 同口径;1 起)。 */
-    private fun greetingChoices(file: String): List<String> {
+    /** 开场白候选(宏展开正本 = SelectCharacter.announceGreeting 同口径;1 起;
+     *  internal = 人物页手指路径(分片4)与 char 冒烟共用,不出模块)。 */
+    internal fun greetingChoices(file: String): List<String> {
         val entry = cards.cards.firstOrNull { it.fileName == file } ?: return emptyList()
         val card = entry.card
         return (listOf(card.firstMessage) + card.alternateGreetings)
             .map { expandCardMacros(it, card.name, USER_ALIAS).trim() }
     }
 
-    /** 卡列表行(名称/激活态/绑定 voice·model·book 徽标;[XrPanelCharCmd.listRow] 正本)。 */
-    fun characterRows(): List<String> {
+    /** tx 状态机当前快照(人物页结构消费:AWAIT 提示行/取消/禁用裁决;
+     *  [describeCharTx] 是文本面)。 */
+    val charTxState: XrCharacterTx.State
+        get() = charTx.state
+
+    /** 人物页卡行快照(文本 = [XrPanelCharCmd.listRow] 正本;[active] 供行着色)。 */
+    data class CharPageRow(val index1: Int, val text: String, val active: Boolean)
+
+    /** 卡列表行结构缝(人物页;文本正本与 char 冒烟 [characterRows] 同一份)。 */
+    fun characterPageRows(): List<CharPageRow> {
         val active = cards.activeFile
         return cards.cards.mapIndexed { i, entry ->
             val b = bindings.forCard(entry.fileName)
-            XrPanelCharCmd.listRow(
-                index = i + 1,
-                name = entry.card.name,
+            CharPageRow(
+                index1 = i + 1,
+                text = XrPanelCharCmd.listRow(
+                    index = i + 1,
+                    name = entry.card.name,
+                    active = entry.fileName == active,
+                    voice = charTx.resolveBoundVoice(b?.voice),
+                    model = b?.modelFile?.takeIf { it.isNotBlank() },
+                    book = lorebooks.boundFile(entry.fileName)?.takeIf { it.isNotBlank() },
+                ),
                 active = entry.fileName == active,
-                voice = charTx.resolveBoundVoice(b?.voice),
-                model = b?.modelFile?.takeIf { it.isNotBlank() },
-                book = lorebooks.boundFile(entry.fileName)?.takeIf { it.isNotBlank() },
             )
         }
     }
+
+    /** 卡列表行(名称/激活态/绑定 voice·model·book 徽标;[XrPanelCharCmd.listRow] 正本;
+     *  char 冒烟 list 面 = [characterPageRows] 的文本面)。 */
+    fun characterRows(): List<String> = characterPageRows().map { it.text }
 
     /** tx 状态机一行(XrBrainHost.describeState 的 tx 行;phase/gen/target)。 */
     fun describeCharTx(): String = charTx.describe()
@@ -843,6 +964,75 @@ class XrCompanionHost(
     companion object {
         /** 上下文 id 键(SelectContext.kt:14 键名契约;此处只做缺失种子写入)。 */
         private const val CONTEXT_ID_KEY = "ai_context_id"
+
+        /**
+         * host 导入缝的内容分流**唯一正本**(SAF 回传与 inbox 逐文件共用,不另
+         * 设第二套分流逻辑;纯 JVM,[XrImportInboxTest] 锁定分流事实):
+         * - [kindHint] 非空(SAF,发起方意图)= 直入臂:[XrImportKind.CARD] 只试
+         *   卡、[XrImportKind.BOOK] 只试书,失败如实报错,禁止跨类静默兜底;
+         * - [kindHint] 空(inbox,无意图可依)= 仲裁臂:先卡后书,**唯一修正** =
+         *   JSON 双解析都成功时判书。依据(评审吸收会话实读):真实卡 V1/V2/V3/
+         *   PNG 顶层均无 `entries`,LorebookParser 对卡字节恒 null,反向不成立;
+         *   而带顶层 `name` 的 ST 世界书正本(LorebookLibraryTest.stBytes 形态)
+         *   恰被 CharacterCardParser.fromFlatObject(只看顶层 name)判成卡——不
+         *   修正会把标准书 JSON 吞成空壳卡。探针只解析不落库,零副作用。
+         *
+         * 卡成功后内嵌书提取绑定([LorebookLibrary.importFromCard],OMate 同款;
+         * 空书不算失败不落库)。
+         */
+        fun routeImport(
+            bytes: ByteArray,
+            suggestedName: String,
+            kindHint: XrImportKind?,
+            cards: CardLibrary,
+            lorebooks: LorebookLibrary,
+        ): ImportRoute {
+            when (kindHint) {
+                XrImportKind.CARD -> return when (val r = cards.importBytes(bytes)) {
+                    is LibraryResult.Success -> cardImported(r.value, lorebooks)
+                    else -> ImportRoute.Failed("不是可解析的角色卡(按发起方「人物卡」直入,不跨类兜底)")
+                }
+                XrImportKind.BOOK -> return when (val r = lorebooks.import(bytes, suggestedName)) {
+                    is LibraryResult.Success -> ImportRoute.BookImported(r.value)
+                    else -> ImportRoute.Failed("不是可解析的世界书(按发起方「世界书」直入,不跨类兜底)")
+                }
+                null -> Unit // inbox:字节仲裁臂,见下
+            }
+            // JSON 形探针:首个非空白字节为 '{'(Byte 无 isWhitespace,以 >0x20 跳
+            // 过空白/控制符;UTF-8 引导字节按符号位为负也被跳过,BOM 前缀文件同款容忍)
+            val jsonShaped = bytes.firstOrNull { it > ' '.code.toByte() } == '{'.code.toByte()
+            val cardProbe = runCatching { CharacterCardParser.parse(bytes) }.getOrNull()
+            val bookProbe = if (jsonShaped) runCatching {
+                LorebookParser.parse(String(bytes, Charsets.UTF_8))
+            }.getOrNull() else null
+            return when {
+                cardProbe != null && bookProbe != null ->
+                    when (val r = lorebooks.import(bytes, suggestedName)) {
+                        is LibraryResult.Success -> ImportRoute.BookImported(r.value)
+                        else -> ImportRoute.Failed("世界书落库失败(双解析重叠判书后落库异常)")
+                    }
+                cardProbe != null ->
+                    when (val r = cards.importBytes(bytes)) {
+                        is LibraryResult.Success -> cardImported(r.value, lorebooks)
+                        else -> ImportRoute.Failed("角色卡落库失败(卡解析通过但写盘异常)")
+                    }
+                bookProbe != null ->
+                    when (val r = lorebooks.import(bytes, suggestedName)) {
+                        is LibraryResult.Success -> ImportRoute.BookImported(r.value)
+                        else -> ImportRoute.Failed("世界书落库失败")
+                    }
+                else -> ImportRoute.Failed("不是可解析的角色卡或世界书(卡/书解析均失败)")
+            }
+        }
+
+        /** 卡导入成功产物:内嵌书提取绑定(空书不落库 = importFromCard 契约,echo 不附书事实)。 */
+        private fun cardImported(
+            entry: CharacterCardStore.Entry,
+            lorebooks: LorebookLibrary,
+        ): ImportRoute {
+            val embedded = entry.card.characterBook?.let { lorebooks.importFromCard(entry.fileName, it) }
+            return ImportRoute.CardImported(entry, embedded?.fileName)
+        }
 
         /** 开场白宏展开的用户代称(Lang.ZH 默认;PromptTexts ZH 正本同值)。 */
         private const val USER_ALIAS = "你"

@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -74,6 +75,9 @@ class MainActivity : Activity() {
 
     /** 文件选择器可达性探针(阶段2 首日补测;XR_CMD panel probe 触发)。 */
     private var pickerProbe: XrFilePickerProbe? = null
+
+    /** SAF 文档导入器(分片4,评审#7 双码 4002=卡/4003=书;人物页发起,回传交 host 导入缝)。 */
+    private var documentImporter: XrDocumentImporter? = null
 
     /** 会话/ASR 协程域(主线程;onDestroy 取消)。 */
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -549,6 +553,9 @@ class MainActivity : Activity() {
         val panel = UiPanel(
             applicationContext, h, ::chatSummaryLines, ::saveAiSettingsFromPanel,
             ::ctxLoadRowsSeam, ::ctxRunActionSeam, ::ctxLoadHistorySeam, ::ctxCurrentId,
+            ::charPageRowsSeam, ::charRunActionSeam, ::charTxStateSeam, ::charTxDescribeSeam,
+            ::charGreetingFileSeam, ::charGreetingChoicesSeam, ::charDismissGreetingSeam,
+            ::charLoadInboxSeam, ::charImportInboxSeam, ::charPickDocumentSeam,
         ) { line -> Log.i(TAG, line) }
         uiPanel = panel
         OpenXrHost.uiPanelListener = panel
@@ -562,13 +569,19 @@ class MainActivity : Activity() {
         pickerProbe = XrFilePickerProbe(this, { line -> Log.i(TAG, line) }) {
             if (host != null) "host=alive" else "host=released"
         }
+        // 分片4:SAF 文档导入(双码 4002=卡/4003=书;回传只转发 kind+Uri,读 bytes
+        // 与分流在 companionHost.importSafDocument 的 IO 段)
+        documentImporter = XrDocumentImporter(this, { kind, uri -> importSafDocument(kind, uri) }) {
+            line -> Log.i(TAG, line)
+        }
         commands?.panelControl = { arg -> panelControl(arg) }
         // 分片5:冒烟子命令缝(page/form/save/status/probe,解析正本 PanelSmokeCmd)
         // 与 XR_CMD state 的 panel 行(含探针结果缓存,XR_UI_PANEL 关时走 seam 默认占位)
         commands?.panelSmoke = { arg -> panelSmokeControl(arg) }
         commands?.describePanel = { panelStateLine() }
         Log.i(TAG, "UI-PANEL: 装配完成(握把单独长按开/关;XR_CMD panel ${PanelSmokeCmd.PANEL_SUBS_TEXT};" +
-            "设置页「保存并生效」→ companion.apply 保存生效链已接)")
+            "设置页「保存并生效」→ companion.apply 保存生效链已接;" +
+            "人物页卡列表/事务/导入已接,SAF 双码 4002/4003)")
     }
 
     /**
@@ -640,6 +653,9 @@ class MainActivity : Activity() {
                     val echo = charAction(cmd.op)
                     Log.i(TAG, "XR_CMD: panel: $echo")
                     brainHost?.notice(echo)
+                    // 分片4:人物页手指路径与 char 冒烟同一条执行面——冒烟操作完成
+                    // 后若面板正落在人物页,行/事务/开场白快照跟着刷(ctx 同款)
+                    uiPanel?.onCharOpCompleted()
                 }
                 XrPanelCharCmd.acceptedEcho(cmd.op.op)
             }
@@ -738,6 +754,74 @@ class MainActivity : Activity() {
         }
     }
 
+    // ── 人物页缝(分片4;手指路径与 char 冒烟同一条执行面)──────────────────────
+
+    /** 人物页卡列表读缝(内存读,同步;行文本正本 XrPanelCharCmd.listRow)。 */
+    private fun charPageRowsSeam(): List<XrCompanionHost.CharPageRow> =
+        companionHost?.characterPageRows() ?: emptyList()
+
+    /** 人物页 char 族操作执行缝(与 char 冒烟同一 [charAction];完成 echo 回主线程)。 */
+    private fun charRunActionSeam(cmd: XrPanelCharCmd, onDone: (String) -> Unit) {
+        mainScope.launch { onDone(charAction(cmd)) }
+    }
+
+    /** 人物页事务状态快照缝(同步读;companion 未装配时回 Idle 占位)。 */
+    private fun charTxStateSeam(): XrCharacterTx.State =
+        companionHost?.charTxState ?: XrCharacterTx.State.Idle(0L)
+
+    /** 人物页事务状态行文案缝(正本 XrCharacterTx.describe)。 */
+    private fun charTxDescribeSeam(): String =
+        companionHost?.describeCharTx() ?: "companion 未接线"
+
+    /** 开场白选择意图缝(同步读 SelectCharacter.greetingChooser)。 */
+    private fun charGreetingFileSeam(): String? =
+        companionHost?.selectCharacter?.greetingChooser?.value
+
+    /** 开场白候选缝(宏展开正本,同步读)。 */
+    private fun charGreetingChoicesSeam(file: String): List<String> =
+        companionHost?.greetingChoices(file) ?: emptyList()
+
+    /** 开场白选择区关闭缝(直连 SelectCharacter,与 deactivate 族同款直连)。 */
+    private fun charDismissGreetingSeam() {
+        companionHost?.selectCharacter?.dismissGreetingChooser()
+    }
+
+    /** 人物页收件箱清单读缝(IO 线程扫描,mainScope 回主线程)。 */
+    private fun charLoadInboxSeam(onDone: (XrImportInbox.Snapshot) -> Unit) {
+        mainScope.launch {
+            onDone(companionHost?.inboxSnapshot() ?: XrImportInbox.Snapshot("", emptyList()))
+        }
+    }
+
+    /** 人物页收件箱逐文件导入缝(host 导入缝;完成 echo 回主线程,IO 在缝内)。 */
+    private fun charImportInboxSeam(name: String, onDone: (String) -> Unit) {
+        mainScope.launch {
+            onDone(companionHost?.importInboxFile(name) ?: "导入失败: companion 未接线")
+        }
+    }
+
+    /** 人物页 SAF 卡导入发起缝(XrDocumentImporter 双码;未装配 loudly 拒绝)。 */
+    private fun charPickDocumentSeam(kind: XrImportKind) {
+        val importer = documentImporter
+        if (importer == null) {
+            Log.w(TAG, "UI-PANEL: SAF 导入发起失败(导入器未装配)")
+            brainHost?.notice("SAF 导入发起失败:导入器未装配")
+            return
+        }
+        importer.launch(kind)
+    }
+
+    /** SAF 回传 → host 导入缝(kind 直入;echo 上 logcat+lastNotice,人物页随刷新钩子刷)。 */
+    private fun importSafDocument(kind: XrImportKind, uri: Uri) {
+        mainScope.launch {
+            val echo = companionHost?.importSafDocument(kind, uri)
+                ?: "导入失败: companion 未接线"
+            Log.i(TAG, "XR-IMPORT: $echo")
+            brainHost?.notice(echo)
+            uiPanel?.onCharOpCompleted()
+        }
+    }
+
     /** 当前上下文 id(同步读;companion 未装配时回退种子 id,与 brain 口径一致)。 */
     private fun ctxCurrentId(): String =
         companionHost?.contexts?.contextId ?: XrBrainHost.SESSION_ID
@@ -766,10 +850,13 @@ class MainActivity : Activity() {
         )
     }
 
-    /** 文件选择器探针回传转发(其他请求码原样放行)。 */
+    /** 文件选择器探针回传转发(其他请求码原样放行;分片4 增 SAF 导入双码 4002/4003)。 */
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         pickerProbe?.onActivityResult(requestCode, resultCode, data)
+        // SAF 导入回传(XrDocumentImporter 内按双码自筛;转发 kind+Uri,读 bytes
+        // 与内容分流在 companionHost.importSafDocument 的 IO 段)
+        documentImporter?.onActivityResult(requestCode, resultCode, data)
     }
 
     private fun toggleOpaqueLayer() {
@@ -841,6 +928,7 @@ class MainActivity : Activity() {
         OpenXrHost.uiPanelListener = null
         uiPanel = null
         pickerProbe = null
+        documentImporter = null
         engine?.let { eng ->
             try {
                 eng.destroy()
