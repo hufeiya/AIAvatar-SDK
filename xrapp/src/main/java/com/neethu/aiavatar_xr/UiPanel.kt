@@ -71,12 +71,14 @@ object XrHeadPoseCache {
  * 不做聊天列表);人物 = [UiPanelCharacterPage](分片4:卡列表/开场白选择/
  * 人物切换事务/导入区,与 char 冒烟同一条执行面);动作表情 = 占位(阶段4
  * 接入);设置 = 子导航容器([SettingsSubTab] 四子页,分片1:AI 表单
- * [UiPanelSettingsPage] 逐位保留 + 上下文子页 [UiPanelContextPage];世界书/
- * 拟人感占位归分片5/阶段4;AI 表单的分片3 五字段草稿 + 分片4「保存并生效」
+ * [UiPanelSettingsPage] 逐位保留 + 上下文子页 [UiPanelContextPage] + 世界书子页
+ * [UiPanelLorebookPage](分片5:总开关/生效书行/书列表/SAF 导入,与 lore 冒烟
+ * 同一条执行面);拟人感占位归阶段4;AI 表单的分片3 五字段草稿 + 分片4「保存并生效」
  * 接线不变:按钮经 [onSaveSettings] → XrCompanionHost.apply,状态行随
  * [onApplyStatus] 直显四态,Key 明文不出现在任何回显/日志/状态行)。
  * XR_CMD 冒烟入口(分片5:page/form/save/status/probe;
- * 分片1 增 ctx 族,解析与回显正本在 [PanelSmokeCmd]/[XrPanelCtxCmd],form/save
+ * 分片1 增 ctx 族、分片3 增 char 族、阶段3 分片5 增 lore 族,解析与回显正本在
+ * [PanelSmokeCmd]/[XrPanelCtxCmd]/[XrPanelCharCmd]/[XrPanelLoreCmd],form/save
  * 与手指编辑同一条草稿数据路径)见文末「冒烟入口」节。
  * POC 验证控件(按钮 A/▲▼/滑杆/测试开关/IME 实验编辑框)已删除,其结论固定
  * 在 poc 文档 §2。
@@ -143,6 +145,14 @@ class UiPanel(
     private val charImportInboxFile: (name: String, onDone: (String) -> Unit) -> Unit,
     /** 人物页 SAF 人物卡导入发起缝(MainActivity 注入 → XrDocumentImporter)。 */
     private val charPickDocument: (kind: XrImportKind) -> Unit,
+    /** 世界书页列表读缝(分片5;MainActivity 注入,同步内存读)。 */
+    private val loreLoadRows: () -> List<XrPanelLoreCmd.PageRow>,
+    /** 世界书页 lore 族操作执行缝(MainActivity 注入;与 lore 冒烟同一条执行面)。 */
+    private val loreRunAction: (cmd: XrPanelLoreCmd, onDone: (String) -> Unit) -> Unit,
+    /** 世界书页生效书快照缝(同步读;总开关/生效书行渲染源)。 */
+    private val loreActiveInfo: () -> XrPanelLoreCmd.ActiveInfo,
+    /** 世界书页 SAF 世界书导入发起缝(MainActivity 注入 → XrDocumentImporter,kind=BOOK)。 */
+    private val lorePickDocument: (kind: XrImportKind) -> Unit,
     private val log: (String) -> Unit,
 ) : OpenXrHost.UiPanelListener {
 
@@ -203,6 +213,9 @@ class UiPanel(
 
     /** 上下文子页(分片1;进入子页/操作完成时 [UiPanelContextPage.onEnter] 刷新行)。 */
     private var contextPage: UiPanelContextPage? = null
+
+    /** 世界书子页(分片5;进入子页/操作完成时 [UiPanelLorebookPage.onEnter] 刷新行)。 */
+    private var lorebookPage: UiPanelLorebookPage? = null
 
     /** 设置子导航当前子页(进设置页恒落 [SettingsSubTab.first] = AI,与现状一致)。 */
     private var currentSettingsSub: SettingsSubTab = SettingsSubTab.first()
@@ -536,8 +549,8 @@ class UiPanel(
                 // 子导航按钮行 + 四子页容器(FrameLayout 叠放,visibility 切换,
                 // drawOnce 统一重排)。AI 子页 = 既有表单逐位保留(分片3 草稿 +
                 // 分片4 保存接线);上下文子页 = [UiPanelContextPage](分片1);
-                // 世界书/拟人感占位归分片5/阶段4。布局唯一入口仍本方法(layoutTree
-                // +drawOnce 收口),不另起重排。
+                // 世界书子页 = [UiPanelLorebookPage](分片5);拟人感占位归阶段4。
+                // 布局唯一入口仍本方法(layoutTree+drawOnce 收口),不另起重排。
                 val subBar = LinearLayout(themed).apply { orientation = LinearLayout.HORIZONTAL }
                 for (sub in SettingsSubTab.ORDER) {
                     val b = Button(themed).apply {
@@ -571,8 +584,17 @@ class UiPanel(
                             settingsPage = page
                             box.addView(page.build())
                         }
-                        SettingsSubTab.LOREBOOK -> box.addView(text(
-                            "世界书列表/绑定/导入:分片5 接入(本子页为占位)。", 28f, COLOR_TEXT))
+                        SettingsSubTab.LOREBOOK -> {
+                            // 世界书页(分片5;替换分片1 占位):总开关/生效书行/书列表
+                            // (行内 设为全局|绑定当前卡|解绑|删除)/SAF 导入发起。
+                            // 布局唯一入口仍本方法(layoutTree+drawOnce 收口),不另起重排。
+                            val page = UiPanelLorebookPage(
+                                themed, loreLoadRows, loreRunAction, loreActiveInfo,
+                                lorePickDocument, ::markDirty, log,
+                            )
+                            lorebookPage = page
+                            box.addView(page.build())
+                        }
                         SettingsSubTab.CONTEXT -> {
                             val page = UiPanelContextPage(
                                 themed, ctxLoadRows, ctxRunAction, ctxLoadHistory,
@@ -653,6 +675,7 @@ class UiPanel(
         settingsSubButtons.forEach { (s, b) -> b.styleTab(selected = s == sub) }
         scroller?.scrollTo(0, 0)
         if (sub == SettingsSubTab.CONTEXT) contextPage?.onEnter()
+        if (sub == SettingsSubTab.LOREBOOK) enterLorebookPage()  // 分片5:刷开关/生效书/书列表
         markDirty()
     }
 
@@ -674,6 +697,26 @@ class UiPanel(
      */
     fun onCharOpCompleted() {
         if (currentTab == PanelTab.CHARACTER) characterPage?.onEnter()
+    }
+
+    /**
+     * 进世界书子页(打开面板落在该子页/切子导航/lore 冒烟操作完成;分片5):
+     * 刷总开关、生效书行与书列表(同步内存读,[UiPanelLorebookPage.onEnter])。
+     */
+    private fun enterLorebookPage() {
+        lorebookPage?.onEnter()
+    }
+
+    /**
+     * lore 冒烟操作完成后的世界书子页刷新(分片5):面板开着且正落在世界书子页
+     * 才刷(开关/生效书/书列表跟随最新库态);未开/不在子页 = 下次
+     * [switchSettingsSub] 的 enterLorebookPage 自然刷新。主线程(MainActivity
+     * 异步缝回调)。
+     */
+    fun onLoreOpCompleted() {
+        if (currentTab == PanelTab.SETTINGS && currentSettingsSub == SettingsSubTab.LOREBOOK) {
+            enterLorebookPage()
+        }
     }
 
     /**

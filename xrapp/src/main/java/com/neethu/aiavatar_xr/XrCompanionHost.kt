@@ -75,6 +75,13 @@ import kotlinx.coroutines.withContext
  * =JSON 双解析都成功判书,见 [routeImport] KDoc);[importInboxFile]/
  * [importSafDocument] 两条入口共用这一个分流函数。卡成功后内嵌书提取绑定
  * (OMate 同款)。
+ *
+ * 世界书操作(分片5,页手指路径与 `panel lore` 冒烟同一条执行面):[setLorebookEnabled]/
+ * [setLorebookGlobal]/[bindLorebook]/[unbindLorebook]/[deleteLorebook] 只动库键
+ * (prefs+filesDir 正本)+ 有活会话时 [LorebookLibrary.applyTo] 热应用直写
+ * session.lorebook/lorebookEnabled;无会话 = 仅持久,重启/下次装配由库正本经
+ * SelectCharacter.onSessionAvailable 重放恢复。不设 busy 闸(与导入同款:不触碰
+ * 历史/重建链;重建窗口内写入也以库为准,新会话重放即得)。
  */
 class XrCompanionHost(
     appContext: Context,
@@ -473,6 +480,154 @@ class XrCompanionHost(
         data class Failed(val reason: String) : ImportRoute() {
             override val echo: String get() = "导入失败: $reason"
         }
+    }
+
+    // ── 世界书操作(分片5;页手指路径与 lore 冒烟同一条执行面)────────────────
+
+    /**
+     * 书操作后的会话热应用([LorebookLibrary.applyTo] 正本口径:书与开关一起
+     * 直写 session.lorebook/lorebookEnabled,AvatarSession.kt:646/650 两个
+     * @Volatile 字段;请求时生效,不重建会话)。无会话 = 仅持久(库 prefs+
+     * filesDir 正本保证,重启/下次装配经 SelectCharacter.onSessionAvailable
+     * 重放恢复)。
+     *
+     * @return 是否热应用(true=有活会话且已直写;false=无会话)。
+     */
+    private fun hotApplyLorebook(): Boolean {
+        val session = brain.session ?: return false
+        lorebooks.applyTo(session, cards.activeFile)
+        log("LORE: 已热应用会话(lorebook=${session.lorebook != null} " +
+            "enabled=${session.lorebookEnabled} activeCard=${cards.activeFile ?: "无"})")
+        return true
+    }
+
+    /** 世界书页行快照(文本 = [XrPanelLoreCmd.listRow] 正本;lore 冒烟 list 面同源)。 */
+    fun lorePageRows(): List<XrPanelLoreCmd.PageRow> {
+        val globalFile = lorebooks.globalFile
+        val boundFile = lorebooks.boundFile(cards.activeFile)
+        return lorebooks.entries.mapIndexed { i, e ->
+            XrPanelLoreCmd.PageRow(
+                index1 = i + 1,
+                text = XrPanelLoreCmd.listRow(
+                    index = i + 1,
+                    fileName = e.fileName,
+                    entryCount = e.book.entries.size,
+                    source = e.source,
+                    global = e.fileName == globalFile,
+                    boundActive = e.fileName == boundFile,
+                ),
+                global = e.fileName == globalFile,
+                boundActive = e.fileName == boundFile,
+            )
+        }
+    }
+
+    /** 书列表行文本(lore 冒烟 list 面 = [lorePageRows] 的文本面)。 */
+    fun loreRows(): List<String> = lorePageRows().map { it.text }
+
+    /**
+     * 生效书快照(lore active/页「生效书」行/state lore 行共用):绑定/全局文件
+     * 均经书库存留校验(镜像 LorebookLibrary.activeBookFor 口径——绑定书已删时
+     * 落全局,全局也失 = 无生效书),生效书 = 卡绑定 > 全局。
+     */
+    fun loreActiveInfo(): XrPanelLoreCmd.ActiveInfo {
+        val entries = lorebooks.entries
+        val cardFile = cards.activeFile
+        val bound = lorebooks.boundFile(cardFile)?.takeIf { f -> entries.any { it.fileName == f } }
+        val global = lorebooks.globalFile?.takeIf { f -> entries.any { it.fileName == f } }
+        val effective = bound ?: global
+        val count = effective
+            ?.let { f -> entries.first { it.fileName == f } }?.book?.entries?.size ?: 0
+        return XrPanelLoreCmd.ActiveInfo(
+            enabled = lorebooks.enabled,
+            activeCardFile = cardFile,
+            boundFile = bound,
+            globalFile = global,
+            effectiveFile = effective,
+            effectiveEntries = count,
+        )
+    }
+
+    /** state lore 行(总开关/生效书/条目数/绑定上下文/库册数;describeState 消费)。 */
+    fun describeLore(): String {
+        val info = loreActiveInfo()
+        return "enabled=${if (info.enabled) "on" else "off"} " +
+            "生效书=${info.effectiveFile ?: "无"}" +
+            (if (info.effectiveFile != null) {
+                "(${info.effectiveEntries} 条,${if (info.effectiveFromCard) "卡绑定" else "全局"})"
+            } else {
+                ""
+            }) +
+            " 卡绑定=${info.boundFile ?: "无"} 全局=${info.globalFile ?: "无"} " +
+            "册数=${lorebooks.entries.size}"
+    }
+
+    /**
+     * 总开关(持久+热应用):库 setEnabled 落 demo_settings,活会话 applyTo 直写
+     * lorebookEnabled(关 = 会话侧不扫描不注入,书字段保留)。
+     */
+    fun setLorebookEnabled(on: Boolean): String {
+        lorebooks.setEnabled(on)
+        return XrPanelLoreCmd.enabledEcho(on, hotApplyLorebook())
+    }
+
+    /**
+     * 设全局书([bookFile] null = 清除,`lore global null` 写法);文件须在书库
+     * (防把已删文件名写进全局位)。写后热应用。
+     */
+    fun setLorebookGlobal(bookFile: String?): String {
+        if (bookFile != null && lorebooks.entries.none { it.fileName == bookFile }) {
+            return "lore: 书 '$bookFile' 不在书库(先 lore list 对序)"
+        }
+        lorebooks.setGlobal(bookFile)
+        return XrPanelLoreCmd.globalEcho(bookFile, hotApplyLorebook())
+    }
+
+    /**
+     * 绑定书到卡([cardFile] null = 当前激活卡;卡/书都须在库)。卡导入自动提取
+     * 的内嵌书绑定同键,重绑即覆盖;写后热应用(激活卡绑定书变化即刻生效)。
+     */
+    fun bindLorebook(bookFile: String, cardFile: String?): String {
+        val target = cardFile ?: cards.activeFile
+            ?: return XrPanelLoreCmd.cardRequiredEcho()
+        if (cards.cards.none { it.fileName == target }) {
+            return "lore: 卡 '$target' 不在卡库(char list 对名)"
+        }
+        if (lorebooks.entries.none { it.fileName == bookFile }) {
+            return "lore: 书 '$bookFile' 不在书库(先 lore list 对序)"
+        }
+        lorebooks.bindCard(target, bookFile)
+        return XrPanelLoreCmd.boundEcho(bookFile, target, hotApplyLorebook())
+    }
+
+    /**
+     * 解绑卡的书绑定([cardFile] null = 当前激活卡;世界书页「解绑」按钮面)。
+     * 本就无绑定 = 零写动如实回显;写后热应用(解绑激活卡 = 会话书回退全局,
+     * applyTo 正本口径)。
+     */
+    fun unbindLorebook(cardFile: String?): String {
+        val target = cardFile ?: cards.activeFile
+            ?: return XrPanelLoreCmd.cardRequiredEcho()
+        if (cards.cards.none { it.fileName == target }) {
+            return "lore: 卡 '$target' 不在卡库(char list 对名)"
+        }
+        val prev = lorebooks.boundFile(target)
+        if (prev == null) return XrPanelLoreCmd.unboundEcho(target, null, hotApplyLorebook())
+        lorebooks.bindCard(target, null)
+        return XrPanelLoreCmd.unboundEcho(target, prev, hotApplyLorebook())
+    }
+
+    /**
+     * 删除书(LorebookLibrary.delete 正本语义:磁盘文件+索引+卡绑定+全局位引用
+     * 一并清理,不另造删除链);删的是生效书时热应用即把会话书回退到次优
+     * (全局)/无。文件不在书库 = 拒绝(防对已删书重放空操作)。
+     */
+    fun deleteLorebook(bookFile: String): String {
+        if (lorebooks.entries.none { it.fileName == bookFile }) {
+            return "lore: 书 '$bookFile' 不在书库(先 lore list 对序)"
+        }
+        val diskRemoved = lorebooks.delete(bookFile)
+        return XrPanelLoreCmd.deletedEcho(bookFile, diskRemoved, hotApplyLorebook())
     }
 
     // ── 人物切换事务(分片3;评审#1 认领先行/voice 后置持久/失败臂统一)────────

@@ -84,6 +84,37 @@ class PanelSmokeCmdTest {
         assertEquals(PanelSmokeCmd.Char(XrPanelCharCmd.List), PanelSmokeCmd.parse("CHAR list"))
     }
 
+    // ── lore 委托路由(阶段3 分片5):首词 lore 整段余行委托 XrPanelLoreCmd ───────
+
+    @Test
+    fun `parse delegates lore family to XrPanelLoreCmd`() {
+        assertEquals(PanelSmokeCmd.Lore(XrPanelLoreCmd.List), PanelSmokeCmd.parse("lore list"))
+        assertEquals(
+            "null 解绑写法原样进命令对象(清全局,解析正本 XrPanelLoreCmd)",
+            PanelSmokeCmd.Lore(XrPanelLoreCmd.Global(null)),
+            PanelSmokeCmd.parse("lore global null"))
+        assertEquals(
+            PanelSmokeCmd.Lore(XrPanelLoreCmd.Global(2)),
+            PanelSmokeCmd.parse("lore global 2"))
+        assertEquals(
+            "卡名原样透传(不带卡名=当前激活卡,解析正本 XrPanelLoreCmd)",
+            PanelSmokeCmd.Lore(XrPanelLoreCmd.Bind(1, "小美")),
+            PanelSmokeCmd.parse("lore bind 1 小美"))
+        assertEquals(
+            PanelSmokeCmd.Lore(XrPanelLoreCmd.Enable(false)),
+            PanelSmokeCmd.parse("lore enable off"))
+        assertEquals(PanelSmokeCmd.Lore(XrPanelLoreCmd.Delete(3)), PanelSmokeCmd.parse("lore delete 3"))
+        assertEquals(
+            PanelSmokeCmd.Lore(XrPanelLoreCmd.Import("book.json")),
+            PanelSmokeCmd.parse("lore import book.json"))
+        assertEquals(PanelSmokeCmd.Lore(XrPanelLoreCmd.Active), PanelSmokeCmd.parse("lore active"))
+        // lore 段内的用法错误映射成本类 Usage(回显统一走 usageEcho)
+        assertIsUsage("lore 段内缺参映射 Usage", PanelSmokeCmd.parse("lore global"))
+        assertIsUsage("lore 段内白名单外映射 Usage", PanelSmokeCmd.parse("lore bogus"))
+        // 子命令大小写不敏感
+        assertEquals(PanelSmokeCmd.Lore(XrPanelLoreCmd.List), PanelSmokeCmd.parse("LORE list"))
+    }
+
     @Test
     fun `parse rejects blank unknown subs and extra args`() {
         assertIsUsage(PanelSmokeCmd.parse(""))
@@ -343,7 +374,8 @@ class PanelSmokeCmdTest {
         val helpSubs = PanelSmokeCmd.PANEL_SUBS_TEXT.split("/")
         assertEquals("help 一段文案与白名单一一对应(任一正本漂移即红)",
             stage0 + PanelSmokeCmd.SUBS, helpSubs.toSet())
-        assertEquals("十二个子命令不重不漏(阶段2 十个 + 分片1 ctx + 分片3 char)", 12, helpSubs.size)
+        assertEquals("十三个子命令不重不漏(阶段2 十个 + 分片1 ctx + 分片3 char + 阶段3 分片5 lore)",
+            13, helpSubs.size)
         for (sub in PanelSmokeCmd.SUBS) {
             assertTrue("用法文案覆盖冒烟子命令 $sub", PanelSmokeCmd.USAGE.contains(sub))
         }

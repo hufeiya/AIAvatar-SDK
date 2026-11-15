@@ -1384,6 +1384,10 @@ class XrBrainHost(
         // 人物切换事务行(分片3):tx 机 phase/gen/target=目标卡(装载段附目标模型);
         // 与 apply 行(共享状态机)同看——事务 PREPARING 段 = apply SAVED + tx preparing
         appendLine("tx: " + (companionHost?.describeCharTx() ?: "companion 未接线"))
+        // 世界书行(分片5):总开关/生效书(卡绑定>全局,经书库存留校验)/绑定上下文/
+        // 库册数;书操作热应用与会话重建重放(SelectCharacter.onSessionAvailable)
+        // 都以库 prefs+filesDir 为正本,本行观察库态与生效态
+        appendLine("lore: " + (companionHost?.describeLore() ?: "companion 未接线"))
         val applySt = applyStatusMachine.state.value
         appendLine("apply: phase=${applySt.phase} gen=${applySt.generation}" +
             (applySt.contextId?.let { " contextId=$it" } ?: "") +

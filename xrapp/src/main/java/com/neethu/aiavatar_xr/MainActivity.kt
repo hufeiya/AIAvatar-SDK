@@ -555,7 +555,9 @@ class MainActivity : Activity() {
             ::ctxLoadRowsSeam, ::ctxRunActionSeam, ::ctxLoadHistorySeam, ::ctxCurrentId,
             ::charPageRowsSeam, ::charRunActionSeam, ::charTxStateSeam, ::charTxDescribeSeam,
             ::charGreetingFileSeam, ::charGreetingChoicesSeam, ::charDismissGreetingSeam,
-            ::charLoadInboxSeam, ::charImportInboxSeam, ::charPickDocumentSeam,
+            ::charLoadInboxSeam, ::charImportInboxSeam, ::pickDocumentSeam,
+            // 分片5:世界书子页缝(列表/操作/生效书快照同步读,SAF 发起共用导入器)
+            ::lorePageRowsSeam, ::loreRunActionSeam, ::loreActiveInfoSeam, ::pickDocumentSeam,
         ) { line -> Log.i(TAG, line) }
         uiPanel = panel
         OpenXrHost.uiPanelListener = panel
@@ -581,7 +583,8 @@ class MainActivity : Activity() {
         commands?.describePanel = { panelStateLine() }
         Log.i(TAG, "UI-PANEL: 装配完成(握把单独长按开/关;XR_CMD panel ${PanelSmokeCmd.PANEL_SUBS_TEXT};" +
             "设置页「保存并生效」→ companion.apply 保存生效链已接;" +
-            "人物页卡列表/事务/导入已接,SAF 双码 4002/4003)")
+            "人物页卡列表/事务/导入已接,SAF 双码 4002/4003;" +
+            "世界书子页总开关/生效书/书列表/导入已接)")
     }
 
     /**
@@ -620,8 +623,10 @@ class MainActivity : Activity() {
      * 入口(form/save 与手指编辑同一条草稿数据路径),probe 走分片2 探针实现
      * (解析并入同一对象统一收口),ctx 走 [contextAction](分片1:读走 IO 读缝、
      * 写走认领+重建链),char 走 [charAction](分片3:activate 走人物切换事务
-     * 执行体,deactivate/delete/greeting 直连 SelectCharacter);同步回显只报
-     * 接受,完成结果异步回显——与 save 的异步提交同款口径。
+     * 执行体,deactivate/delete/greeting 直连 SelectCharacter),lore 走
+     * [loreAction](阶段3 分片5:读走书库快照缝,写走 XrCompanionHost 书操作
+     * 入口=库落盘+会话热应用);同步回显只报接受,完成结果异步回显——与 save
+     * 的异步提交同款口径。
      */
     private fun panelSmokeControl(arg: String): String {
         val p = uiPanel ?: return PanelSmokeCmd.notReadyEcho("面板")
@@ -659,6 +664,17 @@ class MainActivity : Activity() {
                 }
                 XrPanelCharCmd.acceptedEcho(cmd.op.op)
             }
+            // lore 世界书冒烟族(阶段3 分片5):读/写走 [loreAction](书操作入口 =
+            // 库落盘+会话热应用),世界书子页随 onLoreOpCompleted 刷(ctx/char 同款)
+            is PanelSmokeCmd.Lore -> {
+                mainScope.launch {
+                    val echo = loreAction(cmd.op)
+                    Log.i(TAG, "XR_CMD: panel: $echo")
+                    brainHost?.notice(echo)
+                    uiPanel?.onLoreOpCompleted()
+                }
+                XrPanelLoreCmd.acceptedEcho(cmd.op.op)
+            }
             is PanelSmokeCmd.Usage -> PanelSmokeCmd.usageEcho(cmd.message)
         }
     }
@@ -687,6 +703,73 @@ class MainActivity : Activity() {
             XrPanelCharCmd.Cancel -> companion.cancelCharacterTx()
             is XrPanelCharCmd.Usage -> PanelSmokeCmd.usageEcho(cmd.message)
         }
+    }
+
+    // ── 世界书冒烟族分派缝(阶段3 分片5;lore 命令与世界书页同一条执行面)────────
+
+    /**
+     * lore 命令执行(list/global/bind/unbind/enable/delete/import/active):
+     * 读 = [XrCompanionHost] 书库快照缝(内存读);写 = 书操作入口(库落盘+会话
+     * 热应用,见 [XrCompanionHost.setLorebookEnabled] 一族 KDoc);import 走 host
+     * 导入缝 [XrCompanionHost.importInboxFile](先卡后书仲裁,与人物页导入区同一
+     * 条缝);`<n>` 序号按最新书库列表解析(不缓存,越界回错误 echo 不进操作链)。
+     *
+     * @return 完成 echo(多行列表/生效书面含在文本内;调用方回显到 logcat/lastNotice)。
+     */
+    private suspend fun loreAction(cmd: XrPanelLoreCmd): String {
+        val companion = companionHost
+            ?: return "lore: companion 未接线(用例装配未完成)"
+        return when (cmd) {
+            XrPanelLoreCmd.List -> XrPanelLoreCmd.listEcho(companion.loreRows())
+            is XrPanelLoreCmd.Global -> when (cmd.index) {
+                null -> companion.setLorebookGlobal(null)   // null 解绑写法 = 清全局
+                else -> withLoreFile(companion, cmd.index, "global") {
+                    companion.setLorebookGlobal(it)
+                }
+            }
+            is XrPanelLoreCmd.Bind ->
+                withLoreFile(companion, cmd.index, "bind") { bookFile ->
+                    withLoreCard(companion, cmd.cardName) { cardFile ->
+                        companion.bindLorebook(bookFile, cardFile)
+                    }
+                }
+            is XrPanelLoreCmd.Unbind -> companion.unbindLorebook(cmd.cardFile)
+            is XrPanelLoreCmd.Enable -> companion.setLorebookEnabled(cmd.on)
+            is XrPanelLoreCmd.Delete ->
+                withLoreFile(companion, cmd.index, "delete") { companion.deleteLorebook(it) }
+            is XrPanelLoreCmd.Import -> companion.importInboxFile(cmd.fileName)
+            XrPanelLoreCmd.Active -> XrPanelLoreCmd.activeEcho(companion.loreActiveInfo())
+            is XrPanelLoreCmd.Usage -> PanelSmokeCmd.usageEcho(cmd.message)
+        }
+    }
+
+    /**
+     * lore `<n>` 解析 + 转发(1 起,执行时按最新书库列表解析,不缓存;解析失败 =
+     * 越界 echo,不进操作链——ctx 的 withResolvedTarget 同款口径)。
+     */
+    private suspend fun withLoreFile(
+        companion: XrCompanionHost,
+        index1: Int,
+        op: String,
+        action: suspend (String) -> String,
+    ): String {
+        val entries = companion.lorebooks.entries
+        val file = entries.getOrNull(index1 - 1)?.fileName
+            ?: return XrPanelLoreCmd.targetNotFoundEcho(op, index1, entries.size)
+        return action(file)
+    }
+
+    /** bind 显式卡名解析 + 转发(null = 当前激活卡直通;未匹配 = 错误 echo,不进操作链)。 */
+    private suspend fun withLoreCard(
+        companion: XrCompanionHost,
+        cardName: String?,
+        action: suspend (String?) -> String,
+    ): String {
+        if (cardName == null) return action(null)
+        val file = companion.cards.cards
+            .firstOrNull { it.fileName == cardName || it.card.name == cardName }?.fileName
+            ?: return XrPanelLoreCmd.cardNotFoundEcho(cardName)
+        return action(file)
     }
 
     // ── 上下文操作缝(分片1;上下文子页手指路径与 ctx 冒烟共用同一条)──────────
@@ -800,8 +883,11 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 人物页 SAF 卡导入发起缝(XrDocumentImporter 双码;未装配 loudly 拒绝)。 */
-    private fun charPickDocumentSeam(kind: XrImportKind) {
+    /**
+     * SAF 导入发起缝(人物页/世界书页共用;XrDocumentImporter 双码
+     * 4002=卡/4003=书,kind 由发起页决定;未装配 loudly 拒绝)。
+     */
+    private fun pickDocumentSeam(kind: XrImportKind) {
         val importer = documentImporter
         if (importer == null) {
             Log.w(TAG, "UI-PANEL: SAF 导入发起失败(导入器未装配)")
@@ -811,14 +897,33 @@ class MainActivity : Activity() {
         importer.launch(kind)
     }
 
-    /** SAF 回传 → host 导入缝(kind 直入;echo 上 logcat+lastNotice,人物页随刷新钩子刷)。 */
+    // ── 世界书页缝(阶段3 分片5;手指路径与 lore 冒烟同一条执行面)──────────────
+
+    /** 世界书页列表读缝(内存读,同步;行文本正本 XrPanelLoreCmd.listRow)。 */
+    private fun lorePageRowsSeam(): List<XrPanelLoreCmd.PageRow> =
+        companionHost?.lorePageRows() ?: emptyList()
+
+    /** 世界书页 lore 族操作执行缝(与 lore 冒烟同一 [loreAction];完成 echo 回主线程)。 */
+    private fun loreRunActionSeam(cmd: XrPanelLoreCmd, onDone: (String) -> Unit) {
+        mainScope.launch { onDone(loreAction(cmd)) }
+    }
+
+    /** 世界书页生效书快照缝(同步读;companion 未装配时回全空占位)。 */
+    private fun loreActiveInfoSeam(): XrPanelLoreCmd.ActiveInfo =
+        companionHost?.loreActiveInfo()
+            ?: XrPanelLoreCmd.ActiveInfo(false, null, null, null, null, 0)
+
+    /** SAF 回传 → host 导入缝(kind 直入;echo 上 logcat+lastNotice,人物页与世界书子页随刷新钩子刷)。 */
     private fun importSafDocument(kind: XrImportKind, uri: Uri) {
         mainScope.launch {
             val echo = companionHost?.importSafDocument(kind, uri)
                 ?: "导入失败: companion 未接线"
             Log.i(TAG, "XR-IMPORT: $echo")
             brainHost?.notice(echo)
+            // 人物页(卡/内嵌书变化)与世界书子页(书库变化)都挂刷新钩子:
+            // 各自只在面板正落在自己页面时刷,落空为 no-op
             uiPanel?.onCharOpCompleted()
+            uiPanel?.onLoreOpCompleted()
         }
     }
 
