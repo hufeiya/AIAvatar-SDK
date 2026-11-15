@@ -53,6 +53,12 @@ class MainActivity : Activity() {
     private var statusView: TextView? = null
     private var mapping: XrWorldMapping? = null
 
+    // ── 模型切换执行体(分片2;assembleScene 末尾装配,load_model 切换链)────────
+    private var modelPipeline: XrAvatarPipeline? = null
+
+    /** FRAME-PROBE 采样帧数(assembleScene 从 intent 读;sink 工厂闭包消费)。 */
+    private var frameProbeFrames = 0
+
     // ── 大脑/交互/命令(任务 1-4)─────────────────────────────────────────────
     private var brainHost: XrBrainHost? = null
 
@@ -136,17 +142,29 @@ class MainActivity : Activity() {
             onPttPress = { brain.onPttPressed() },
             onPttRelease = { brain.onPttReleased() },
             onReanchor = {
-                mount?.reanchorToHead()
-                refreshFloorSnapshot()
+                // 分片2:模型加载窗口内拒绝(重锚传送触碰加载线程独占的根变换)
+                modelSwitchBusy()?.let {
+                    Log.w(TAG, "重新放置: $it")
+                    brainHost?.notice("重新放置: $it")
+                } ?: run {
+                    mount?.reanchorToHead()
+                    refreshFloorSnapshot()
+                }
             },
             onPointGround = { x, z -> walkViaContract(x, z) },
             onNotice = { msg -> brain.notice(msg) },
             // P2 挥手回应:既有 play_anim 链路的落点(识别在 avatar-xr 的
             // XrHandWaveDetector;动画文件经 copyXrAvatar 打进 xrapp assets)
             onWaveGreet = {
-                val ok = mount?.setIdleAnimationFromAssets(XrInteraction.WAVE_ANIM_ASSET) ?: false
-                if (!ok) {
-                    Log.w(TAG, "WAVE: 挥手回应动画挂载失败(缺 ${XrInteraction.WAVE_ANIM_ASSET}?)")
+                // 分片2:模型加载窗口内拒绝(挂 VRMA 触碰加载线程独占的动画状态)
+                val busy = modelSwitchBusy()
+                if (busy != null) {
+                    Log.w(TAG, "WAVE: $busy")
+                } else {
+                    val ok = mount?.setIdleAnimationFromAssets(XrInteraction.WAVE_ANIM_ASSET) ?: false
+                    if (!ok) {
+                        Log.w(TAG, "WAVE: 挥手回应动画挂载失败(缺 ${XrInteraction.WAVE_ANIM_ASSET}?)")
+                    }
                 }
             },
         )
@@ -213,9 +231,13 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 渲染装配(主线程,与 S0.3 同链路):共享上下文引擎 → XrAvatarMount
-     * (VRM+idle+等身标定)→ XrStereoRenderer → RT 池 → 数值自检 → 交帧;
-     * 任务 3:装配期开虚拟地面(无界),模型就绪后大脑说开场白。
+     * 渲染装配(主线程,与 S0.3 同链路):共享上下文引擎 → XrAvatarMount 创建
+     * (本段保持同步,毫秒级)→ 模型加载装配按 [XRFeatureFlags.XR_BACKGROUND_LOAD]
+     * 分流(分片2):true = [loadAndAssembleAsync](加载移出主线程,加载窗口 XR
+     * 循环按 sink==null 既有路径交透视空帧,主线程不卡 1.2~10.2s);false =
+     * [loadAndAssembleSync] 现行同步加载逐位不变(一键回退)。两条路径汇入
+     * [assembleScene](回调用内按现装配序完成 idle/skybox/mapping/stereo/gait/
+     * floor/frameSink/onModelReady,首帧行为对拍现状)。
      */
     private fun setupRenderer(info: OpenXrHost.SessionInfo) {
         // 诊断旋钮:engine=0 → Engine.create()（无共享上下文,隔离 C1 变量）
@@ -230,14 +252,14 @@ class MainActivity : Activity() {
         }
         engine = eng
 
-        val tSetup0 = System.nanoTime()
         // S0 A/B 旋钮(intent extra):spring=0/1 弹簧骨, idle=0/1 VRMA idle+呼吸
         val springOn = intent.getIntExtra("spring", 1) == 1
         val idleOn = intent.getIntExtra("idle", 1) == 1
         val collidersOn = intent.getIntExtra("colliders", 1) == 1
         val subHz = intent.getFloatExtra("subhz", 45f)
         Log.i(TAG, ("KNOBS: spring=" + springOn + " idle=" + idleOn + " breath=" + idleOn +
-            " colliders=" + collidersOn + " subhz=" + subHz + " sharedEngine=" + sharedEngine))
+            " colliders=" + collidersOn + " subhz=" + subHz + " sharedEngine=" + sharedEngine +
+            " backgroundLoad=" + XRFeatureFlags.XR_BACKGROUND_LOAD))
         val avatarMount = XrAvatarMount.create(
             applicationContext, eng, AvatarConfig(
                 enableSpringBone = springOn,
@@ -248,21 +270,98 @@ class MainActivity : Activity() {
         // AvatarActor 晚绑定接线(大脑会话在 onCreate 已建,mount 此刻才存在;
         // FaceDriver 口型/对视、LocomotionDriver、WalkFinished 事件流随之激活)
         brainHost?.attachAvatarActor(avatarMount)
+
+        if (XRFeatureFlags.XR_BACKGROUND_LOAD) {
+            loadAndAssembleAsync(info, eng, avatarMount, idleOn)
+        } else {
+            loadAndAssembleSync(info, eng, avatarMount, idleOn)
+        }
+    }
+
+    /**
+     * 同步装配([XRFeatureFlags.XR_BACKGROUND_LOAD]=false 一键回退路径):与
+     * 本分片之前逐位一致——主线程 loadAvatarFromAssets(1.2~10.2s 阻塞窗口)后
+     * 进 [assembleScene]。
+     */
+    private fun loadAndAssembleSync(
+        info: OpenXrHost.SessionInfo,
+        eng: Engine,
+        avatarMount: XrAvatarMount,
+        idleOn: Boolean,
+    ) {
+        val tSetup0 = System.nanoTime()
         val avatarInfo = avatarMount.loadAvatarFromAssets(VRM_ASSET)
-        avatarMount.setBreathEnabled(idleOn)
         val tLoaded = System.nanoTime()
+        Log.i(TAG, ("TIMING: mount.create+loadModel=%.1fs").format(
+            (tLoaded - tSetup0) / 1e9))
+        assembleScene(info, eng, avatarMount, avatarInfo, idleOn)
+    }
+
+    /**
+     * 异步装配([XRFeatureFlags.XR_BACKGROUND_LOAD]=true,分片2 接线):模型
+     * 加载走 [XrAvatarMount.loadAvatarFromAssetsAsync](S0 遗留 13/19,此前零
+     * 调用点)。加载窗口合同(XrAvatarMount KDoc):加载线程是 SoulLink/Filament
+     * 状态唯一拥有者——主线程此刻不触碰 mount 任何方法;XR 循环按 sink==null
+     * 既有路径立即取消渲染帧、全节拍提交透视空帧(可见纯透视,不黑屏不空转);
+     * FaceDriver 尚未 start(onModelReady 在回调末尾),spatialTick 的 mount
+     * 直通读由桥窗口闸收口([XrBrainHost.pauseAvatarBridgeForLoad])。
+     * 失败 loudly(statusView+lastError,透传保节拍),不静默黑屏。
+     */
+    private fun loadAndAssembleAsync(
+        info: OpenXrHost.SessionInfo,
+        eng: Engine,
+        avatarMount: XrAvatarMount,
+        idleOn: Boolean,
+    ) {
+        brainHost?.pauseAvatarBridgeForLoad()
+        val tSetup0 = System.nanoTime()
+        Log.i(TAG, "LOAD-ASYNC: 初始装配改后台加载 $VRM_ASSET(主线程不阻塞;加载窗口透视空帧)")
+        val accepted = avatarMount.loadAvatarFromAssetsAsync(VRM_ASSET) { avatarInfo, error ->
+            // 主线程回调(loadAvatarFromAssetsAsync 经 mainHandler post)
+            brainHost?.resumeAvatarBridgeAfterLoad()
+            if (isFinishing || isDestroyed) {
+                Log.w(TAG, "LOAD-ASYNC: 回调到达时 Activity 已拆除,丢弃")
+                return@loadAvatarFromAssetsAsync
+            }
+            if (avatarInfo == null) {
+                val reason = error?.message ?: error?.let { it::class.java.simpleName } ?: "未知错误"
+                Log.e(TAG, "LOAD-ASYNC: 初始模型后台加载失败 $VRM_ASSET", error)
+                statusView?.text = "AIAvatarXR 模型加载失败:\n$reason\n透视保节拍,详见 logcat"
+                brainHost?.reportModelError("初始模型后台加载失败: $reason(透视透传,无模型)")
+                return@loadAvatarFromAssetsAsync
+            }
+            Log.i(TAG, ("TIMING: mount.create+loadModel(async)=%.1fs").format(
+                (System.nanoTime() - tSetup0) / 1e9))
+            assembleScene(info, eng, avatarMount, avatarInfo, idleOn)
+        }
+        if (!accepted) {
+            // 首次装配不存在并发加载,此臂只为合同完备(拒绝即 loudly,不静默)
+            brainHost?.resumeAvatarBridgeAfterLoad()
+            val msg = "初始装配被拒:已有加载在进行(异常现场)"
+            Log.e(TAG, "LOAD-ASYNC: $msg")
+            statusView?.text = "AIAvatarXR $msg"
+            brainHost?.reportModelError(msg)
+        }
+    }
+
+    /**
+     * 装配尾段(同步/异步两路汇入;**按现装配序逐位对拍**):idle/skybox →
+     * mapping → XrStereoRenderer+RT 池 → 数值自检 → 交帧 → gait → 虚拟地面 →
+     * onModelReady。异步路径下本段跑在加载回调内(主线程,加载线程已收口)。
+     */
+    private fun assembleScene(
+        info: OpenXrHost.SessionInfo,
+        eng: Engine,
+        avatarMount: XrAvatarMount,
+        avatarInfo: XrAvatarMount.MountInfo,
+        idleOn: Boolean,
+    ) {
+        avatarMount.setBreathEnabled(idleOn)
         val idleOk = idleOn && avatarMount.setIdleAnimationFromAssets(IDLE_ASSET)
         avatarMount.applyTransparentSkybox()
 
-        // (虚拟地面在装配序末尾开,见下方 bindStereoRenderer/setWalkGait 之后
-        // ——SoulLinkRenderer.setVirtualFloor 对 mapping=null 直接告警丢弃,
-        // XrAvatarMount KDoc 装配序:create → loadAvatar → 宿主建渲染层 →
-        // bindStereoRenderer → setWalkGait → setVirtualFloor。)
-        Log.i(TAG, ("TIMING: mount.create+loadModel=%.1fs").format(
-            (tLoaded - tSetup0) / 1e9))
-
         // 探针只观察正常 acquire/wait 后的真实帧，不能在装配期直接写 image 0。
-        val probeFrames = intent.getIntExtra("frames", 0).coerceAtLeast(0)
+        frameProbeFrames = intent.getIntExtra("frames", 0).coerceAtLeast(0)
         avatarMount.onFpsUpdated = { fps -> Log.i(TAG, "AVATAR-FPS: $fps") }
 
         // §3.4 等身映射:s=1/k;出生点=用户前方 1.5 m、面向用户(首帧按头部实测
@@ -335,7 +434,7 @@ class MainActivity : Activity() {
         Log.i(TAG, ("SELF-TEST: " + selfTestPass))
 
         host?.frameSink = XrFrameSink(
-            renderer, avatarMount, worldMapping, probeFrames, avatarInfo.metersPerWorldUnit)
+            renderer, avatarMount, worldMapping, frameProbeFrames, avatarInfo.metersPerWorldUnit)
 
         // 任务 5:透视红线开关(false=启动即不透明投影层,盖住透视)
         if (!XRFeatureFlags.XR_PASSTHROUGH) {
@@ -356,10 +455,61 @@ class MainActivity : Activity() {
         // 任务 1:模型就绪 → 面部驱动(FaceDriver.start 重捕表情词表,须在
         // loadAvatarFromAssets 之后)+ 开场白(TTS 自检)
         brainHost?.onModelReady()
+
+        // 分片2:模型切换执行体装配(初始模型即 currentAsset;load_model XR_CMD
+        // 通道与 state model= 行随之就位)
+        armModelPipeline(renderer, avatarMount, idleOn)
     }
+
+    /**
+     * 模型切换执行体装配(分片2;初始装配两条路径汇入点):以本帧渲染面为
+     * 基准建 [XrAvatarPipeline],接 XR_CMD 的 load_model/model 行/窗口期命令闸
+     * 三条缝。工厂闭包捕获 renderer/mount/probeFrames(同一 mount 换模型不换
+     * 渲染面)。
+     */
+    private fun armModelPipeline(renderer: XrStereoRenderer, avatarMount: XrAvatarMount, idleOn: Boolean) {
+        val h = host ?: return
+        val brain = brainHost ?: return
+        val pipeline = XrAvatarPipeline(
+            host = h,
+            stereo = renderer,
+            mount = avatarMount,
+            brain = brain,
+            log = { line -> Log.i(TAG, line) },
+            onMappingReplaced = { mapping = it },
+            defaultVrmAsset = VRM_ASSET,
+            idleAsset = if (idleOn) IDLE_ASSET else null,
+            breathEnabled = idleOn,
+            gaitAsset = WALK_GAIT_ASSET,
+            gaitBaseSpeed = WALK_GAIT_BASE_SPEED,
+            makeSink = { newMapping, mPerWu ->
+                XrFrameSink(renderer, avatarMount, newMapping, frameProbeFrames, mPerWu)
+            },
+            tickRestore = { t -> avatarMount.tick(t) },
+        )
+        modelPipeline = pipeline
+        commands?.modelSwitch = { arg -> pipeline.switchTo(arg) }
+        commands?.describeModel = { pipeline.describeCurrentModel() }
+        commands?.describeSwitchState = { pipeline.describeSwitchState() }
+        commands?.mountBusy = { modelPipeline?.busyReason() }
+        Log.i(TAG, "MODEL-PIPELINE: 装配完成(current=${pipeline.describeCurrentModel()}; " +
+            "XR_CMD load_model 切换链就绪)")
+    }
+
+    /**
+     * 模型加载窗口闸(交互层走动/放置类手势的窗口期拒绝;分片2):切换窗口内
+     * mount 触碰走动/重锚/挂动画都会踩到加载线程独占的 SoulLink 状态(主线程
+     * 纪律同 XR_CMD 命令闸)。null = 不忙。
+     */
+    private fun modelSwitchBusy(): String? = modelPipeline?.busyReason()
 
     /** 指地走命中(主线程,XrInteraction 投递):契约 A walkToStage。 */
     private fun walkViaContract(x: Float, z: Float) {
+        modelSwitchBusy()?.let {
+            Log.w(TAG, "指地走: $it")
+            brainHost?.notice("指地走: $it")
+            return
+        }
         val m = mount
         if (m == null) {
             Log.w(TAG, "指地走: 渲染挂载未就绪,忽略")
@@ -615,6 +765,18 @@ class MainActivity : Activity() {
         xrCmdReceiver = null
         handler.removeCallbacks(statusTicker)
         Choreographer.getInstance().removeFrameCallback(choreoProbe)
+        // 模型切换执行体先收口(分片2):置位后任何在途后台加载回调静默丢弃,
+        // 不再触碰下方即将拆除的渲染对象(切到一半退出的竞态防御)
+        modelPipeline?.shutdown()
+        // 切换窗口开着时退出:主闸把 frameSink 摘下会让 stop() 的 Filament 半场
+        // (sink.destroy)整段跳过,破坏 §10 #9「stereo 销毁先于 xrDestroySwapchain」
+        // ——把窗口期保存的 sink 挂回再 stop。挂回是安全的:sink.destroy 触碰的
+        // 只是 XrStereoRenderer 私有对象(views/相机/RT 池;hostScene 模式下不销
+        // 毁 SoulLink 的 scene/renderer),与在途加载线程触碰的 modelViewer 资产
+        // 不相交,Engine 调用本身多线程入队安全;此后 mount.destroy 仍按其合同
+        // join 加载线程再清 SoulLink 资产。窗口未开 = null,frameSink 不动。
+        modelPipeline?.sinkForTeardown()?.let { restored -> host?.frameSink = restored }
+        modelPipeline = null
         // 大脑半场:取消录音/关闭会话(内部 interrupt),再取消协程域
         brainHost?.close()
         brainHost = null
@@ -625,6 +787,8 @@ class MainActivity : Activity() {
         host = null
         stereoRenderer = null
         // §10 #9 顺序:XrStereoRenderer(经 sink.destroy)→ mount(模型资产)→ engine
+        // (mount.destroy 先 join 在途后台加载线程再清 Filament 资产,XrAvatarMount
+        // 合同;销毁序不被后台加载破坏)
         mount?.destroy()
         mount = null
         mapping = null

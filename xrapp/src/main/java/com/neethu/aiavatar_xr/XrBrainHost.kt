@@ -561,6 +561,38 @@ class XrBrainHost(
         }
     }
 
+    // ── 模型切换消费面(分片2;XrAvatarPipeline 调)────────────────────────────
+
+    /** 开 actor 桥加载窗口(见 [XrMountActorBridge.pauseForLoad];主线程)。 */
+    fun pauseAvatarBridgeForLoad() {
+        actorBridge.pauseForLoad()
+    }
+
+    /** 关 actor 桥加载窗口(见 [XrMountActorBridge.resumeAfterLoad];主线程)。 */
+    fun resumeAvatarBridgeAfterLoad() {
+        actorBridge.resumeAfterLoad()
+    }
+
+    /** actor 桥是否处于加载窗口(feedSpatialPose 同期收口:窗口内不喂方位)。 */
+    val avatarBridgeInLoadWindow: Boolean get() = actorBridge.inLoadWindow
+
+    /**
+     * 模型切换/恢复装载成功后调用一次([XrAvatarPipeline] 装配收尾、桥复接后
+     * ):重启面部驱动——FaceDriver.start 对已运行实例只 refreshExpressions,
+     * 重捕**新**模型的表情词表(旧词表会把新模型的 morph 名静默丢弃,计划
+     * §6.2 第3步「更新 FaceDriver 表情词表」)。与 [onModelReady] 的区别:
+     * 不重播开场白(greeted 闸不涉及,本方法无 greet 面)。
+     */
+    fun onModelReloaded() {
+        session?.startFaceDriving()
+        log("BRAIN: onModelReloaded(模型重载,FaceDriver 表情词表已重捕)")
+    }
+
+    /** 模型装卸链失败上屏(进 [lastError],XR_CMD state 可见;pipeline 调)。 */
+    fun reportModelError(msg: String) {
+        setError(msg)
+    }
+
     // ── 空间音频 v1:方位喂送(§5;全部主线程,契约 A 同线程纪律)──────────────
 
     private fun startSpatialPoseFeed() {
@@ -590,6 +622,11 @@ class XrBrainHost(
      */
     private fun feedSpatialPose() {
         val queue = spatialQueue ?: return
+        // 模型加载窗口同期收口(评审#3):本方法读 attachedMount 直通(不经桥的
+        // override,闸挡不住),窗口内 mount.cameraLookAt/getWalkState 触碰加载
+        // 线程独占的 SoulLink 状态——跳过本帧喂送,保持上一方位(该 item 按既有
+        // 方位继续播,窗口秒级,听感无跳变)
+        if (avatarBridgeInLoadWindow) return
         val mount = actorBridge.attachedMount ?: return
         val snap = mount.getWalkState() ?: return
         val look = mount.cameraLookAt()
@@ -1513,8 +1550,18 @@ enum class XrRebuildKind(private val label: String) {
  *   (模型未载时 soulLink 各 setter 本就 no-op,无害);
  * - startWalk 未接线回 NO_RENDERER(与手机 AvatarController 无渲染层同语义)。
  *
+ * **加载窗口闸**(分片2,评审#3「桥窗口闸」;[pauseForLoad]/[resumeAfterLoad]
+ * 由 XrAvatarPipeline 在模型切换窗口开/关):窗口内全部委托方法走上面既有的
+ * 「未接线安全空档」语义——FaceDriver tick(Choreographer,主线程)照常跑,但
+ * 对 mount 的每一触碰都落空档(setExpression/getAvailableExpressions/startWalk/
+ * getWalkState…),不触碰加载线程独占的 SoulLink/Filament 状态
+ * (XrAvatarMount.loadAvatarFromAssetsAsync 线程边界合同);resume 后由
+ * XrBrainHost.onModelReloaded() startFaceDriving 重捕新模型表情词表
+ * (FaceDriver.start 对已运行实例只 refreshExpressions,计划 §6.2 第3步)。
+ *
  * 线程:attach 与全部 override 只在主线程(会话 scope 与 FaceDriver tick 都在
- * 主线程,契约 A 同线程纪律)。
+ * 主线程,契约 A 同线程纪律)。闸位 [inLoadWindow] @Volatile(窗口开/关都在
+ * 主线程写,读侧同线程,volatile 仅作跨 Handler 可见性兜底)。
  */
 private class XrMountActorBridge(
     private val scope: CoroutineScope,
@@ -1525,6 +1572,28 @@ private class XrMountActorBridge(
     @Volatile
     var attachedMount: XrAvatarMount? = null
         private set
+
+    /**
+     * 模型加载窗口闸(true = 窗口内,全部委托方法落「未接线安全空档」;
+     * XrAvatarPipeline.openLoadWindow/closeLoadWindow 开关)。观测面
+     * [XrBrainHost.avatarBridgeInLoadWindow] 供 feedSpatialPose 同期收口
+     * (它读 attachedMount 直通,不经 override)。
+     */
+    @Volatile
+    var inLoadWindow: Boolean = false
+        private set
+
+    /** 开窗(pipeline 在发起后台加载前调;此后 FaceDriver/actor 消费面全部空档)。 */
+    fun pauseForLoad() {
+        inLoadWindow = true
+        log("BRAIN: actor 桥加载窗口开启(FaceDriver/actor 消费面落空档)")
+    }
+
+    /** 关窗(pipeline 装配收尾调;词表重捕由 onModelReloaded 另行触发)。 */
+    fun resumeAfterLoad() {
+        inLoadWindow = false
+        log("BRAIN: actor 桥加载窗口关闭(消费面复接)")
+    }
 
     private var relayJob: Job? = null
 
@@ -1545,88 +1614,110 @@ private class XrMountActorBridge(
 
     override val walkFinished: SharedFlow<WalkFinished> get() = _walkFinished
 
+    // ── 委托面(加载窗口闸:窗口内一律落「未接线安全空档」,见类 KDoc;
+    //    空档语义与 attachedMount=null 完全同款,不区分两种来源)────────────────
+
     override fun setExpression(name: String, weight: Float) {
+        if (inLoadWindow) return
         attachedMount?.setExpression(name, weight)
     }
 
     override fun clearAllExpressions() {
+        if (inLoadWindow) return
         attachedMount?.clearAllExpressions()
     }
 
+    /** 窗口内回空 = 词表门全开(FaceDriver 对模型重载期不再向旧骨架投表情)。 */
     override fun getAvailableExpressions(): List<String> =
-        attachedMount?.getAvailableExpressions() ?: emptyList()
+        if (inLoadWindow) emptyList()
+        else attachedMount?.getAvailableExpressions() ?: emptyList()
 
     override fun setExpressionTransitionDuration(durationMs: Long) {
+        if (inLoadWindow) return
         attachedMount?.setExpressionTransitionDuration(durationMs)
     }
 
     override fun loadVrmaAnimation(assetPath: String): Boolean =
-        attachedMount?.loadVrmaAnimation(assetPath) ?: false
+        !inLoadWindow && (attachedMount?.loadVrmaAnimation(assetPath) ?: false)
 
     override fun loadVrmaAnimationFromFile(path: String): Boolean =
-        attachedMount?.loadVrmaAnimationFromFile(path) ?: false
+        !inLoadWindow && (attachedMount?.loadVrmaAnimationFromFile(path) ?: false)
 
     override fun playVrmaAnimation(loop: Boolean, speed: Float, fadeSeconds: Float) {
+        if (inLoadWindow) return
         attachedMount?.playVrmaAnimation(loop, speed, fadeSeconds)
     }
 
     override fun stopVrmaAnimation(fadeSeconds: Float) {
+        if (inLoadWindow) return
         attachedMount?.stopVrmaAnimation(fadeSeconds)
     }
 
     override fun setVrmaIdleAnimation(assetPath: String): Boolean =
-        attachedMount?.setVrmaIdleAnimation(assetPath) ?: false
+        !inLoadWindow && (attachedMount?.setVrmaIdleAnimation(assetPath) ?: false)
 
     override fun setVrmaIdleAnimationFromFile(path: String): Boolean =
-        attachedMount?.setVrmaIdleAnimationFromFile(path) ?: false
+        !inLoadWindow && (attachedMount?.setVrmaIdleAnimationFromFile(path) ?: false)
 
     override fun clearVrmaIdleAnimation() {
+        if (inLoadWindow) return
         attachedMount?.clearVrmaIdleAnimation()
     }
 
     override fun setLookAtTarget(x: Float, y: Float, z: Float) {
+        if (inLoadWindow) return
         attachedMount?.setLookAtTarget(x, y, z)
     }
 
     override fun clearLookAtTarget() {
+        if (inLoadWindow) return
         attachedMount?.clearLookAtTarget()
     }
 
-    /** XR 口径 = 头部位姿源(FaceDriver GazeMode.CAMERA 取 eye 看向用户眼睛)。 */
+    /** 窗口内回 null = 注视保持(GazeMode.CAMERA 无数据源不写视线)。 */
     override fun getCameraLookAt(): Triple<FloatArray, FloatArray, FloatArray>? =
-        attachedMount?.cameraLookAt()
+        if (inLoadWindow) null else attachedMount?.cameraLookAt()
 
     override fun setBreathEnabled(enabled: Boolean) {
+        if (inLoadWindow) return
         attachedMount?.setBreathEnabled(enabled)
     }
 
     override fun setBreathAmplitudeScale(scale: Float) {
+        if (inLoadWindow) return
         attachedMount?.setBreathAmplitudeScale(scale)
     }
 
     override fun setBreathRateBpm(bpm: Float) {
+        if (inLoadWindow) return
         attachedMount?.setBreathRateBpm(bpm)
     }
 
     override fun setBreathSpeaking(speaking: Boolean) {
+        if (inLoadWindow) return
         attachedMount?.setBreathSpeaking(speaking)
     }
 
     override fun startWalk(targetX: Float, targetZ: Float, speed: Float): WalkStartResult =
-        attachedMount?.startWalk(targetX, targetZ, speed) ?: WalkStartResult.NO_RENDERER
+        if (inLoadWindow) WalkStartResult.NO_RENDERER
+        else attachedMount?.startWalk(targetX, targetZ, speed) ?: WalkStartResult.NO_RENDERER
 
     override fun stopWalk() {
+        if (inLoadWindow) return
         attachedMount?.stopWalk()
     }
 
     override fun turnTo(targetX: Float, targetZ: Float): Boolean =
-        attachedMount?.turnTo(targetX, targetZ) ?: false
+        !inLoadWindow && (attachedMount?.turnTo(targetX, targetZ) ?: false)
 
-    override fun getWalkState(): WalkSnapshot? = attachedMount?.getWalkState()
+    override fun getWalkState(): WalkSnapshot? =
+        if (inLoadWindow) null else attachedMount?.getWalkState()
 
-    override fun getActiveCameraShot(): CameraShot? = attachedMount?.getActiveCameraShot()
+    override fun getActiveCameraShot(): CameraShot? =
+        if (inLoadWindow) null else attachedMount?.getActiveCameraShot()
 
     override fun setCameraShot(shot: CameraShot) {
+        if (inLoadWindow) return
         attachedMount?.setCameraShot(shot)
     }
 }

@@ -23,6 +23,8 @@ import com.neethu.corelib.xr.XrWorldMapping
  * | come | 无 | 走到用户前约 1 m |
  * | place | 无 | 重新放置到当前头部前方 1.5 m(契约 A reanchorToHead 收口) |
  * | anchor | `<save|list|goto|remove> <名>` | 用户命名空间锚点(§6 P2):存虚拟人当前位置为名字/列出/走过去/删除;持久化 `demo_settings/xr_anchor_book_v1`,随存/删刷新 move_to 工具枚举 |
+ * | load_model | `<vrm名>` | 切换人物模型(分片2 真机冒烟观察通道):assets vrms/ 全集校验,受理后异步加载(加载窗口人物暂隐+透视保节拍),完成/失败经 lastNotice 异步回显;失败自动恢复切换前模型、再失败落默认 VRM |
+
  * | floor | `<±cm>` | 地面高度偏移**真生效**(XrAvatarMount.applyFloorOffsetCm:碰撞地面重挂+虚拟人根位随移;绝对值口径,重复发送不叠加) |
  * | scale | `<f>` | 等身缩放**真生效**(XrAvatarMount.applyAvatarScale;f=相对标定等身的目标系数,1.0=回到标定;走动中被拒) |
  * | play_anim | `<id>` | VRMA 动画(实现为挂成 idle 循环,见 applyPlayAnim) |
@@ -91,6 +93,16 @@ class XrCommands(
         }
         val name = cmd.substringBefore(' ').trim().lowercase()
         val arg = stripWrappingQuotes(cmd.substringAfter(' ', "").trim())
+        // 模型加载窗口闸(分片2):走动/放置类命令直接触碰 mount(根变换/走动链/
+        // 动画状态),窗口内会踩到加载线程独占的 SoulLink 状态——统一前置拒绝;
+        // state/send_chat/speak/panel/help/load_model 自身不触碰 mount,照常放行
+        // (state 正是窗口期的观察通道)
+        if (name in MOUNT_GATE_CMDS) {
+            mountBusy?.invoke()?.let { reason ->
+                logErr("${name}: $reason")
+                return
+            }
+        }
         when (name) {
             "place" -> {
                 val m = mount()
@@ -159,6 +171,7 @@ class XrCommands(
             "scale" -> applyScale(arg)
             "anchor" -> applyAnchor(arg)
             "play_anim" -> applyPlayAnim(arg)
+            "load_model" -> applyLoadModel(arg)
             "panel" -> applyPanel(arg)
             "help" -> printHelp()
             else -> logErr("未知命令 '$name'(help 查命令表)")
@@ -397,6 +410,48 @@ class XrCommands(
         emptyList()
     }
 
+    // ── load_model(分片2:真机冒烟机制的模型切换观察通道)────────────────────
+
+    /**
+     * load_model `<vrm名>`:切换人物模型。`<vrm名>` 接受 assets vrms/ 目录下
+     * 的文件名(带/不带 .vrm 后缀均可)或 vrms/ 相对路径,**assets.list("vrms")
+     * 全集校验**,不存在即拒绝并列出全集(缺失资源回退冒烟的负例入口)。受理
+     * 后同步 echo 只报受理/拒绝,加载完成/失败经 [XrBrainHost.notice]/lastError
+     * 异步回显(与 ctx/save 的异步提交同款口径);执行正本在 [XrAvatarPipeline]
+     * (XrModelSwitcher 状态机裁决),本层只做全集校验与转发。
+     */
+    private fun applyLoadModel(arg: String) {
+        val f = modelSwitch
+        if (f == null) {
+            logErr("load_model: 模型切换链未装配(渲染挂载未就绪)")
+            return
+        }
+        if (arg.isEmpty()) {
+            logErr("load_model: 缺参数,可用: ${listVrmIds().joinToString(", ").ifBlank { "(assets vrms/ 为空)" }}")
+            return
+        }
+        val fileName = arg.substringAfterLast('/').trim()
+        val target = if (fileName.endsWith(".vrm")) fileName else "$fileName.vrm"
+        val known = try {
+            appAssets.list("vrms")?.contains(target) == true
+        } catch (_: Throwable) {
+            false
+        }
+        if (!known) {
+            logErr("load_model: assets vrms/ 里没有 '$arg',可用: " +
+                listVrmIds().joinToString(", ").ifBlank { "(assets vrms/ 为空)" })
+            return
+        }
+        logOk("load_model: ${f("vrms/$target")}")
+    }
+
+    /** assets vrms/ 全集(状态/用法回显用;加载失败时也是排障入口)。 */
+    private fun listVrmIds(): List<String> = try {
+        appAssets.list("vrms")?.sorted() ?: emptyList()
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
     // ── state 快照 ───────────────────────────────────────────────────────────
 
     /** 全量状态快照:logcat `XR-STATE|` 行前缀 + 2D 兜底首行。 */
@@ -419,7 +474,9 @@ class XrCommands(
         } ?: "未标定") +
             " walking=" + (m?.isWalking() ?: "N/A") +
             " floorYStage=" + (m?.virtualFloorYStage()?.let { "%.2fm".format(it) } ?: "未开") +
-            " virtualFloorArmed=$virtualFloorArmed")
+            " virtualFloorArmed=$virtualFloorArmed" +
+            " model=" + (describeModel() ?: "未装配") +
+            " switch=" + (describeSwitchState() ?: "-"))
         add("floor/scale 生效: floor=" + (floorOffsetCmApplied?.let { "${it}cm" } ?: "-") +
             " scale=x$scaleApplied | pending(未生效): " +
             "floor=" + (floorOffsetCmRequested?.let { "${it}cm" } ?: "-") +
@@ -438,7 +495,7 @@ class XrCommands(
         add("xrCmd: executed=$commandsExecuted | ${describeInteraction()}")
         add("controls: PTT=右手 A/B(左手 X/Y 同效)按住,响一声=开录、两声=已收录、低音=没录上 | 指地走=右手握把+扳机 | 重新放置=左手握把+扳机 | " +
             "面板开关=握把单独长按600ms(命中面板时扳机=点击/拖动,摇杆=滚动) | " +
-            "命令=place/opaque/state/send_chat/speak/walk_to/come/floor/scale/anchor/play_anim/panel/help")
+            "命令=place/opaque/state/send_chat/speak/walk_to/come/floor/scale/anchor/play_anim/load_model/panel/help")
     }
 
     /** 交互层计数(state 行用;MainActivity 装配后注入)。 */
@@ -446,6 +503,26 @@ class XrCommands(
 
     /** panel 状态行(state 快照用;MainActivity 装配后注入,= panel state 同源)。 */
     var describePanel: () -> String = { "panel 未装配(XR_UI_PANEL 关?)" }
+
+    /**
+     * load_model 执行缝(分片2;MainActivity 装配后注入,执行正本 XrAvatarPipeline
+     * .switchTo):参数为已校验的 assets 相对路径(`vrms/<名>.vrm`),返回同步
+     * echo(受理/拒绝);完成/失败异步回显走 lastNotice/lastError。
+     */
+    var modelSwitch: ((String) -> String)? = null
+
+    /** 当前模型名缝(state avatar 行 model=;MainActivity 装配后注入,null=未装配)。 */
+    var describeModel: () -> String? = { null }
+
+    /** 切换状态机一行(state avatar 行 switch=;窗口期观察通道,null=未装配)。 */
+    var describeSwitchState: () -> String? = { null }
+
+    /**
+     * 模型加载窗口闸缝(分片2;MainActivity 装配后注入):返回 null = 不忙,
+     * 非 null = 窗口期拒绝原因。走动/放置类命令([MOUNT_GATE_CMDS])执行前统一
+     * 检查——窗口内触碰 mount 会踩到加载线程独占的 SoulLink 状态。
+     */
+    var mountBusy: (() -> String?)? = null
 
     /**
      * 阶段0 UI 面板子命令(MainActivity 装配后注入;XR_UI_PANEL 关时为 null):
@@ -513,7 +590,8 @@ class XrCommands(
         log(
             "XR_CMD 命令表: state | send_chat <text> | speak <text> | walk_to <x> <z> | " +
                 "come | place | floor <±cm> | scale <f> | anchor save/list/goto/remove <名> | " +
-                "play_anim <id> | panel ${PanelSmokeCmd.PANEL_SUBS_TEXT} | opaque | help " +
+                "play_anim <id> | load_model <vrm名> | panel ${PanelSmokeCmd.PANEL_SUBS_TEXT} | " +
+                "opaque | help " +
                 "(多词参数: adb shell am broadcast -a com.neethu.aiavatar_xr.XR_CMD " +
                 "--es cmd \"speak '你好 世界'\")"
         )
@@ -553,6 +631,15 @@ class XrCommands(
 
         /** 走原 UiPanel 面([panelControl])的子命令(阶段0 行为不变)。 */
         private val PANEL_PANEL_SUBS = setOf("open", "close", "toggle", "place", "state")
+
+        /**
+         * 直接触碰 mount 的命令集合(分片2 模型加载窗口闸):窗口内执行会踩到
+         * 加载线程独占的 SoulLink/Filament 状态(根变换/走动链/VRMA 动画),
+         * 统一前置拒绝(anchor 整族闸——save/goto 读虚拟人位姿,list/remove
+         * 虽不触碰但窗口秒级,整族拒绝换取不添特判)。
+         */
+        private val MOUNT_GATE_CMDS =
+            setOf("walk_to", "come", "place", "floor", "scale", "play_anim", "anchor")
 
         /** 走 [panelSmoke] 冒烟回调的子命令(分片5;解析正本 PanelSmokeCmd)。 */
         private val PANEL_SMOKE_SUBS = PanelSmokeCmd.SUBS

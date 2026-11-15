@@ -42,15 +42,16 @@ object XRFeatureFlags {
     const val XR_FENCE_PIPELINE_LEVEL: Int = 1
 
     /**
-     * 模型加载后台化(批次二,S0 遗留 13/19):true = 装配波次改走
-     * XrAvatarMount.loadAvatarFromAssetsAsync(加载移出主线程,加载窗口 XR 保
-     * 节拍交透视、主线程不卡 1.2~10.2s);false = 现行同步加载逐位不变。
-     * **接线归装配波次**(MainActivity.setupRenderer 调用点改写),开启前需
-     * 佩戴态冒烟验证(加载线程与 tick/FaceDriver 的装配序见 async KDoc)。
-     * ⚠接线未落地(装配路径仍是同步 loadAvatarFromAssets):翻 true 装配路径
-     * 不会变,[describe] 如实标 not-wired 防止 state 快照误导。
+     * 模型加载后台化(批次二,S0 遗留 13/19;**分片2 已接线**,2026-11-15 起
+     * 默认 true):true = 初始装配与 load_model 切换均走
+     * XrAvatarMount.loadAvatarFromAssetsAsync(加载移出主线程;初始装配加载
+     * 窗口 = XR 循环按 sink==null 既有路径交透视空帧,主线程不卡 1.2~10.2s;
+     * 切换窗口另有帧闸/桥闸收口,见 XrAvatarPipeline)。false = 一键回退:
+     * 现行同步加载逐位不变(loadAndAssembleSync 路径装配序与分片2 前完全
+     * 一致)。真机判据(加载窗口观感/切换峰值)归计划 §7 阶段3 冒烟矩阵,
+     * 观感不可接受时翻 false 即回旧路径。
      */
-    const val XR_BACKGROUND_LOAD: Boolean = false
+    const val XR_BACKGROUND_LOAD: Boolean = true
 
     /**
      * 字幕/聊天面板(批次二 P2,docs/xr-openxr-feasibility.md §6 P2 表):
@@ -75,11 +76,11 @@ object XRFeatureFlags {
      */
     const val XR_UI_PANEL: Boolean = true
 
-    /** state 快照用的一行摘要(backgroundLoad 接线落地前如实标 not-wired)。 */
+    /** state 快照用的一行摘要(backgroundLoad 已接线,分片2)。 */
     fun describe(): String =
         "passthrough=$XR_PASSTHROUGH spatialAudio=$XR_SPATIAL_AUDIO " +
             "shadowCatcherDefault=$XR_SHADOW_CATCHER " +
             "fenceLevel=$XR_FENCE_PIPELINE_LEVEL " +
-            "backgroundLoad=$XR_BACKGROUND_LOAD(not-wired) " +
+            "backgroundLoad=$XR_BACKGROUND_LOAD " +
             "subtitlePanel=$XR_SUBTITLE_PANEL uiPanel=$XR_UI_PANEL"
 }

@@ -68,8 +68,8 @@ class XrStereoRenderer(
     private val engine: Engine,
     /** assets 读取上下文（GLB 与内置 IBL 都从 assets 拿）。 */
     private val assetContext: Context,
-    /** STAGE 米制 → 世界单位映射（s = 1/k 等身还原）。 */
-    val mapping: XrWorldMapping,
+    /** STAGE 米制 → 世界单位映射（s = 1/k 等身还原；换引用走 [remap]，见属性注）。 */
+    mapping: XrWorldMapping,
     /** 日志出口（宿主接 logcat tag=AvatarXR）。 */
     private val log: (String) -> Unit = {},
     /**
@@ -110,6 +110,15 @@ class XrStereoRenderer(
         val textures = ArrayList<Texture>()
         val renderTargets = ArrayList<RenderTarget>()
     }
+
+    /**
+     * STAGE 米制 → 世界单位映射（s = 1/k 等身还原）。**换引用走 [remap]**（切
+     * 模型 k 变化，xrapp 分片2 缝）——帧内所有读点（renderFrame 的
+     * mapPoint/mapOrientation/near/far 与数值自检）都是帧内现读本属性，无构造
+     * 期固化，整体换引用即全帧生效；不重建 View/RT 池（避免帧内销毁竞态）。
+     */
+    var mapping: XrWorldMapping = mapping
+        private set
 
     /** 左右眼目标池（attachEyeTargets 填充）。 */
     val eyes: Array<EyeTargets> = arrayOf(EyeTargets(), EyeTargets())
@@ -360,6 +369,24 @@ class XrStereoRenderer(
         log("loadGlb OK: $assetPath entities=${loaded.entities.size} " +
             "bbox=[%.2f,%.2f,%.2f] scale=%.3f → 中心(%.2f,%.2f,%.2f)m".format(
                 half[0], half[1], half[2], scale, centerXMeters, centerYMeters, centerZMeters))
+    }
+
+    // ── 切模型映射重算（xrapp 分片2 缝;主线程,加载窗口帧闸关闭期调用）────────
+
+    /**
+     * 整体换引用重算映射（切模型 k 变化）:宿主新建 [XrWorldMapping]（继承旧
+     * placement/world 原点,k=新模型实测 hipsRenderScaleK）传入,本方法只换
+     * [mapping] 引用——帧内读点全部现读该属性,下一帧即按新 s 取近远平面与
+     * 位姿映射;**不重建** View/RT 池（View/RenderTarget 与 swapchain 图像绑定,
+     * 帧内销毁重建 = 竞态面）。调用纪律:主线程,且加载窗口帧闸关闭期
+     * （sink==null,renderFrame 不在跑）;换引用后宿主负责重绑头部位姿源
+     * （XrAvatarMount.bindStereoRenderer,位姿源持旧 mapping 引用）。
+     */
+    fun remap(newMapping: XrWorldMapping) {
+        check(!destroyed) { "XrStereoRenderer 已销毁" }
+        mapping = newMapping
+        log("XrStereoRenderer.remap: k=${newMapping.unitCubeScaleK} " +
+            "s=${newMapping.metersPerWorldUnit} (切换模型映射重算,引用已换)")
     }
 
     // ── 帧管线（主线程）─────────────────────────────────────────────────────

@@ -7,9 +7,25 @@ plugins {
 // P1(评审①)加打包走动步态 VRMA:与手机端默认走步正本同文件
 // (app SceneMetaParser.DEFAULT_WALK_CLIP),无步态 = walkToStage/comeToUser
 // NO_GAIT 拒绝(MainActivity.WALK_GAIT_ASSET 与此一致)。
+//
+// ── XR 打包资产正本与体积/授权预算(分片2 落档,结题文档登记位)──────────────
+// 正本:app/src/main/assets/vrms(app/src/main/assets/animations)单一来源,
+// XR 经本 copyXrAvatar 引用同一源文件——「两端产物同一份源」由 gradle copy
+// 保证,不迁独立源目录(对计划 §4 公共资产行/§7 阶段3 行的决策变更,理由=
+// 免第二正本漂移,回退条件=两端模型清单不再重合时另立源目录)。
+// 体积预算(方案分片2):每增一模型 APK 增量 ≤25MB,XR 打包模型总数 ≤3。
+//   当前 2 模型 = 默认 29MB + 第二模型 18MB(4705834820915235427.vrm,既有
+//   4 个 VRM 中最小;真机对拍其 FaceDriver 表情词表为空再换 10.vrm +27MB,
+//   不影响切换机制)。
+// 授权:全部沿用 app/src/main/assets/vrms 既有正本(4 文件 120MB 已随手机
+// APK 出货),XR 无新增来源与二次拷贝源码。
+// 运行时对应:XrCommands.load_model 做 assets.list("vrms") 全集校验,
+// MainActivity.VRM_ASSET 为默认/兜底模型。
 val copyXrAvatar by tasks.registering(Sync::class) {
     from(rootProject.file("app/src/main/assets/vrms")) {
         include("Doubao_SideSweptBob_BlackHair_ARKit52_v4.vrm")
+        // 分片2:第二模型(load_model 切换链真机冒烟的切换目标)
+        include("4705834820915235427.vrm")
         into("vrms")
     }
     from(rootProject.file("app/src/main/assets/animations")) {
