@@ -23,6 +23,8 @@ import java.io.RandomAccessFile
  *   直打 [XrCompanionHost.routeImport](纯 JVM 唯一分流正本)。三事实按评审
  *   定夺锁定:①顶层 name+entries 的 ST 书正本落书库不被吞成空壳卡;②真实卡
  *   仍落卡库且内嵌书提取自动绑定;③SAF kind 直入失败如实报错不静默跨类。
+ *   另锁生效落点(评审修复:独立书导入落库即定生效,手机正本
+ *   importLorebookBytes 同款)——有激活卡即绑卡、无卡设全局书,回显声明落点。
  *
  * 执行体接线(importInboxFile 的 IO 编排/importSafDocument 的 Uri 读)依赖
  * Android Context,归真机冒烟;本类只锁文件面与分流裁决。
@@ -224,6 +226,10 @@ class XrImportInboxTest {
         assertEquals(1, lorebooks.entries.size)
         assertEquals(imported.entry.fileName, lorebooks.entries.single().fileName)
         assertTrue(route.echo.contains("已导入世界书"))
+        // 无激活卡 = 设全局书(手机正本 importLorebookBytes 同款),回显声明落点
+        assertNull(imported.boundCardFile)
+        assertEquals(imported.entry.fileName, lorebooks.globalFile)
+        assertTrue(route.echo.contains("无激活卡,已设全局书"))
     }
 
     @Test
@@ -237,6 +243,46 @@ class XrImportInboxTest {
         assertTrue(route is XrCompanionHost.ImportRoute.BookImported)
         assertEquals(0, cards.cards.size)
         assertEquals(1, lorebooks.entries.size)
+        // 回退臂同样落全局书(导入即生效,不留零生效窗口)
+        val imported = route as XrCompanionHost.ImportRoute.BookImported
+        assertNull(imported.boundCardFile)
+        assertEquals(imported.entry.fileName, lorebooks.globalFile)
+    }
+
+    @Test
+    fun `book import with active card binds to it instead of global`() {
+        val (cards, lorebooks) = newLibraries()
+
+        // 先导入一张卡并激活(真实卡走 cardImported 臂落卡库;内嵌书缺省不提取)
+        val cardRoute = XrCompanionHost.routeImport(
+            cardBytes("星野"), "card.png", kindHint = null, cards, lorebooks)
+        val card = (cardRoute as XrCompanionHost.ImportRoute.CardImported).entry
+        cards.setActive(card.fileName)
+
+        // 有激活卡:独立书导入即绑激活卡(手机正本 importLorebookBytes 同款
+        // bindCard 臂),不占全局位
+        val bookRoute = XrCompanionHost.routeImport(
+            stBookBytes("雨夜志"), "雨夜志.json", kindHint = null, cards, lorebooks)
+
+        val imported = bookRoute as XrCompanionHost.ImportRoute.BookImported
+        assertEquals(card.fileName, imported.boundCardFile)
+        assertEquals(imported.entry.fileName, lorebooks.boundFile(card.fileName))
+        assertNull(lorebooks.globalFile)
+        assertTrue(bookRoute.echo.contains("已绑定激活卡(${card.fileName})"))
+    }
+
+    @Test
+    fun `saf book direct entry sets global when no active card`() {
+        val (cards, lorebooks) = newLibraries()
+
+        // SAF 直入臂与 inbox 仲裁臂同一生效语义:无激活卡 = 设全局书
+        val route = XrCompanionHost.routeImport(
+            stBookBytes("雨夜志"), "雨夜志.json", kindHint = XrImportKind.BOOK, cards, lorebooks)
+
+        val imported = route as XrCompanionHost.ImportRoute.BookImported
+        assertNull(imported.boundCardFile)
+        assertEquals(imported.entry.fileName, lorebooks.globalFile)
+        assertTrue(route.echo.contains("无激活卡,已设全局书"))
     }
 
     @Test

@@ -57,6 +57,21 @@ class MainActivity : Activity() {
     // ── 模型切换执行体(分片2;assembleScene 末尾装配,load_model 切换链)────────
     private var modelPipeline: XrAvatarPipeline? = null
 
+    /**
+     * 初始装配后台加载窗口旗(评审修复:XR_BACKGROUND_LOAD=true 时模型加载走
+     * loadAvatarFromAssetsAsync,modelPipeline 要到加载回调内的 assembleScene
+     * 末尾才装配——窗口内 [modelSwitchBusy] 若只读 pipeline 会恒 null,XR_CMD
+     * 的 MOUNT_GATE_CMDS 与交互手势闸全部放行,play_anim/挥手等 setIdleAnimation
+     * 调用会在主线程触碰加载线程独占的 SoulLink 动画状态,违反 XrAvatarMount
+     * .loadAvatarFromAssetsAsync 的加载窗口合同「主线程不得触碰本桥任何方法」)。
+     * 发起加载前置位,回调到达(加载线程已 markFinished 收口、写入经 mainHandler
+     * post 建立 happens-before,主线程恢复拥有者身份)即清;发起被拒的同臂也清。
+     * 主线程读写(XrInteraction 回调 main.post、广播 onReceive、回调经 mainHandler),
+     * volatile 仅作标记冗余。切换链窗口(modelPipeline 装配后)不经过此旗,闸源
+     * 仍是 pipeline.busyReason。
+     */
+    @Volatile private var initialLoadWindow = false
+
     /** FRAME-PROBE 采样帧数(assembleScene 从 intent 读;sink 工厂闭包消费)。 */
     private var frameProbeFrames = 0
 
@@ -319,10 +334,15 @@ class MainActivity : Activity() {
         idleOn: Boolean,
     ) {
         brainHost?.pauseAvatarBridgeForLoad()
+        // 加载窗口旗先于发起置位(评审修复:mountBusy 缝在窗口内报忙,MOUNT_GATE
+        // _CMDS 与交互手势闸不再放行;见 initialLoadWindow KDoc)
+        initialLoadWindow = true
         val tSetup0 = System.nanoTime()
         Log.i(TAG, "LOAD-ASYNC: 初始装配改后台加载 $VRM_ASSET(主线程不阻塞;加载窗口透视空帧)")
         val accepted = avatarMount.loadAvatarFromAssetsAsync(VRM_ASSET) { avatarInfo, error ->
-            // 主线程回调(loadAvatarFromAssetsAsync 经 mainHandler post)
+            // 主线程回调(loadAvatarFromAssetsAsync 经 mainHandler post):回调到达
+            // = 加载线程已收口,窗口旗先清再走装配(装配序触碰 mount 合法)
+            initialLoadWindow = false
             brainHost?.resumeAvatarBridgeAfterLoad()
             if (isFinishing || isDestroyed) {
                 Log.w(TAG, "LOAD-ASYNC: 回调到达时 Activity 已拆除,丢弃")
@@ -341,6 +361,7 @@ class MainActivity : Activity() {
         }
         if (!accepted) {
             // 首次装配不存在并发加载,此臂只为合同完备(拒绝即 loudly,不静默)
+            initialLoadWindow = false
             brainHost?.resumeAvatarBridgeAfterLoad()
             val msg = "初始装配被拒:已有加载在进行(异常现场)"
             Log.e(TAG, "LOAD-ASYNC: $msg")
@@ -496,11 +517,14 @@ class MainActivity : Activity() {
         commands?.modelSwitch = { arg -> pipeline.switchTo(arg) }
         commands?.describeModel = { pipeline.describeCurrentModel() }
         commands?.describeSwitchState = { pipeline.describeSwitchState() }
-        commands?.mountBusy = { modelPipeline?.busyReason() }
+        // MOUNT_GATE_CMDS 前置闸与交互手势同源(评审修复:初始装配加载窗口也
+        // 报忙——此前本缝只读 pipeline,窗口内恒 null、闸全放行)
+        commands?.mountBusy = { modelSwitchBusy() }
         // 分片3:人物切换事务的模型装载缝(tx 经此发起 switchTo 并观察收口,
-        // pipeline 的闸序/装配序/回调链不经此改动,分片2 合同原样)
+        // pipeline 的闸序/装配序/回调链不经此改动,分片2 合同原样;回执结构化
+        // =SwitchOutcome,事务侧据此即时区分受理/拒绝,不解析文案)
         companionHost?.modelSwitchSeam = XrCompanionHost.XrModelSwitchSeam(
-            switchTo = { asset -> pipeline.switchTo(asset) },
+            switchTo = { asset -> pipeline.switchToOutcome(asset) },
             busyReason = { pipeline.busyReason() },
             currentModelFile = { pipeline.describeCurrentModel() },
         )
@@ -509,11 +533,15 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 模型加载窗口闸(交互层走动/放置类手势的窗口期拒绝;分片2):切换窗口内
-     * mount 触碰走动/重锚/挂动画都会踩到加载线程独占的 SoulLink 状态(主线程
-     * 纪律同 XR_CMD 命令闸)。null = 不忙。
+     * 模型加载窗口闸(交互层走动/放置类手势与 XR_CMD MOUNT_GATE_CMDS 共用同
+     * 一缝;分片2 + 评审修复):窗口内 mount 触碰走动/重锚/挂动画都会踩到加载
+     * 线程独占的 SoulLink 状态(主线程纪律同 XR_CMD 命令闸)。两个窗口期闸源:
+     * 初始装配后台加载([initialLoadWindow],此时 pipeline 尚未装配)与切换链
+     * 装载窗口(pipeline.busyReason)。null = 不忙。
      */
-    private fun modelSwitchBusy(): String? = modelPipeline?.busyReason()
+    private fun modelSwitchBusy(): String? =
+        if (initialLoadWindow) "初始模型加载中(加载窗口人物暂隐+透视保节拍),稍后再试"
+        else modelPipeline?.busyReason()
 
     /** 指地走命中(主线程,XrInteraction 投递):契约 A walkToStage。 */
     private fun walkViaContract(x: Float, z: Float) {

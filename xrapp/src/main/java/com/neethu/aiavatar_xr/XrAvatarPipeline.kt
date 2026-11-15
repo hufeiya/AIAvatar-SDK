@@ -108,18 +108,43 @@ class XrAvatarPipeline(
     // ── 入口:同步回显只报受理/拒绝,完成结果异步回显(brain.notice,ctx 同款口径)──
 
     /**
+     * switchTo 的结构化回执(评审修复:人物事务要消费「受理/拒绝」——拒绝 =
+     * 装载未发生,事务应即时失败释放认领,而不是进 awaitPipelineSettled 白等
+     * 别人的装载收口;此前只回文案,消费方只能解析字符串)。文案与 [switchTo]
+     * 同正本,拒绝与否由类型承载,不靠 echo 前缀匹配。
+     */
+    sealed class SwitchOutcome {
+        abstract val echo: String
+
+        /** 装载已受理(加载窗口已开,完成/失败异步回显;等待收口)。 */
+        data class Accepted(override val echo: String) : SwitchOutcome()
+
+        /** 目标已是当前模型(无加载发生;收口判据立即成立)。 */
+        data class AlreadyCurrent(override val echo: String) : SwitchOutcome()
+
+        /** 装载未发生(同步拒绝;[echo] = 拒绝原因文案)。 */
+        data class Rejected(override val echo: String) : SwitchOutcome()
+    }
+
+    /**
      * 切换到 [assetPath](assets 相对路径,XrCommands 已做全集校验)。返回同步
      * echo(受理/拒绝);加载完成/失败的异步 echo 经 brain.notice 上屏。
      * currentAsset=null(兜底加载失败的透传态)也允许发起:恢复臂按默认 VRM 兜底。
      */
-    fun switchTo(assetPath: String): String {
-        if (shutDown) return "load_model 被拒:宿主已拆除"
+    fun switchTo(assetPath: String): String = switchToOutcome(assetPath).echo
+
+    /**
+     * [switchTo] 的结构化版(人物事务装载缝消费;决策/闸序/回调链与 [switchTo]
+     * 完全同一条,只把「受理/拒绝」从文案提升为类型)。
+     */
+    fun switchToOutcome(assetPath: String): SwitchOutcome {
+        if (shutDown) return SwitchOutcome.Rejected("load_model 被拒:宿主已拆除")
         if (assetPath == currentAsset) {
-            return "load_model: '$assetPath' 已是当前模型,忽略"
+            return SwitchOutcome.AlreadyCurrent("load_model: '$assetPath' 已是当前模型,忽略")
         }
         return when (val action =
             switcher.switchTo(target = assetPath, prev = currentAsset ?: defaultVrmAsset)) {
-            is XrModelSwitcher.Action.None -> switcher.busyRejectMessage()
+            is XrModelSwitcher.Action.None -> SwitchOutcome.Rejected(switcher.busyRejectMessage())
             is XrModelSwitcher.Action.OpenGatesAndLoad -> {
                 val attemptGen = switcher.state.generation
                 openLoadWindow()
@@ -129,13 +154,15 @@ class XrAvatarPipeline(
                     switcher.abort(attemptGen)
                     closeLoadWindow(restoreSavedSink = true)
                     Log.w(TAG, "load_model: loadAvatarFromAssetsAsync 拒绝(已有加载在进行),已回滚")
-                    return "load_model 被拒:已有加载在进行($assetPath)"
+                    return SwitchOutcome.Rejected("load_model 被拒:已有加载在进行($assetPath)")
                 }
                 log("MODEL-SWITCH: 受理 '$assetPath'(gen=$attemptGen;" +
                     "加载窗口=透视空帧+人物暂隐,完成/失败异步回显)")
-                "load_model: '$assetPath' 已受理(加载窗口人物暂隐+透视保节拍;完成/失败异步回显)"
+                SwitchOutcome.Accepted(
+                    "load_model: '$assetPath' 已受理(加载窗口人物暂隐+透视保节拍;完成/失败异步回显)")
             }
-            else -> "load_model 被拒:状态机未给出加载动作(${describeSwitchState()})"
+            else -> SwitchOutcome.Rejected(
+                "load_model 被拒:状态机未给出加载动作(${describeSwitchState()})")
         }
     }
 

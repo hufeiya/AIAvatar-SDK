@@ -74,7 +74,10 @@ import kotlinx.coroutines.withContext
  * 只试书,失败不跨类静默兜底),inbox 无 kind 走字节仲裁(先卡后书,唯一修正
  * =JSON 双解析都成功判书,见 [routeImport] KDoc);[importInboxFile]/
  * [importSafDocument] 两条入口共用这一个分流函数。卡成功后内嵌书提取绑定
- * (OMate 同款)。
+ * (OMate 同款);独立书成功后按手机正本 importLorebookBytes 语义定生效落点
+ * (有激活卡即绑卡、无卡设全局,[routeImport] 内落库+落生效位一体)并由两条
+ * 入口在主线程段热应用活会话([hotApplyLorebook])——导入即生效,不留「躺在
+ * 库里不进会话」的零生效窗口。
  *
  * 世界书操作(分片5,页手指路径与 `panel lore` 冒烟同一条执行面):[setLorebookEnabled]/
  * [setLorebookGlobal]/[bindLorebook]/[unbindLorebook]/[deleteLorebook] 只动库键
@@ -409,51 +412,66 @@ class XrCompanionHost(
      * inbox 逐文件导入(人物页导入区「导入」按钮;主线程调):读文件(防穿越+
      * 25MB 上限,失败留置+lastError)→ [routeImport](kindHint=null 字节仲裁)
      * → 成功移 done/ 归档(归档失败不算导入失败,echo 附注)。导入只动卡/书
-     * 库键,不改会话、不写 AI 配置键,与重建链无互斥面,不设 busy 闸(与
-     * deactivate/delete 的「会话触碰与重建互斥」闸语义区分)。
+     * 库键,不写 AI 配置键,与重建链无互斥面,不设 busy 闸(与 deactivate/
+     * delete 的「会话触碰与重建互斥」闸语义区分);独立书导入后活会话热应用
+     * (手机正本 applyLorebookToSession 口径——绑定/全局落点已由 [routeImport]
+     * 定好,主线程段直写 session.lorebook,见 [hotApplyLorebook];无会话 = 仅
+     * 持久,重启/下次装配由库正本重放恢复)。
      *
-     * @return 完成 echo(含「卡/书/内嵌书提取绑定」事实;调用方上屏)。
+     * @return 完成 echo(含「卡/书/内嵌书提取绑定/生效落点」事实;调用方上屏)。
      */
-    suspend fun importInboxFile(fileName: String): String = withContext(Dispatchers.IO) {
-        val bytes = importInbox.read(fileName)
-        if (bytes == null) {
-            val reason = importInbox.lastError ?: "文件不可读"
-            log("IMPORT: inbox '$fileName' 拒绝: $reason(文件留置)")
-            return@withContext "导入失败: $reason(文件留置收件箱)"
+    suspend fun importInboxFile(fileName: String): String {
+        val (route, echo) = withContext(Dispatchers.IO) {
+            val bytes = importInbox.read(fileName)
+            if (bytes == null) {
+                val reason = importInbox.lastError ?: "文件不可读"
+                log("IMPORT: inbox '$fileName' 拒绝: $reason(文件留置)")
+                return@withContext null to "导入失败: $reason(文件留置收件箱)"
+            }
+            val routed = routeImport(bytes, fileName, kindHint = null, cards, lorebooks)
+            if (routed is ImportRoute.Failed) {
+                log("IMPORT: inbox '$fileName' ${routed.echo}(文件留置)")
+                return@withContext null to routed.echo + "(文件留置收件箱)"
+            }
+            val archiveNote =
+                if (importInbox.moveToDone(fileName)) ""
+                else ";注意: ${importInbox.lastError ?: "归档 done/ 失败"}(文件留置,重导入会重放)"
+            log("IMPORT: inbox '$fileName' → ${routed.echo}$archiveNote")
+            routed to routed.echo + archiveNote
         }
-        val route = routeImport(bytes, fileName, kindHint = null, cards, lorebooks)
-        if (route is ImportRoute.Failed) {
-            log("IMPORT: inbox '$fileName' ${route.echo}(文件留置)")
-            return@withContext route.echo + "(文件留置收件箱)"
-        }
-        val archiveNote =
-            if (importInbox.moveToDone(fileName)) ""
-            else ";注意: ${importInbox.lastError ?: "归档 done/ 失败"}(文件留置,重导入会重放)"
-        log("IMPORT: inbox '$fileName' → ${route.echo}$archiveNote")
-        route.echo + archiveNote
+        // 独立书导入的会话热应用(主线程段,与 lore 操作入口同一缝;卡导入不动
+        // ——内嵌书绑的是新卡,激活卡生效面不变,与手机正本 extractEmbedded
+        // Lorebook 不 applyTo 同口径)
+        if (route is ImportRoute.BookImported) hotApplyLorebook()
+        return echo
     }
 
     /**
      * SAF 回传导入([XrDocumentImporter] 双码回传 → MainActivity → 本缝;主线程
      * 调):bytes 读取在本缝的 IO 段(回传回调不碰 IO,计划 §5.2),分流走
-     * [routeImport](kindHint=发起方 kind 直入,失败不跨类静默兜底)。
+     * [routeImport](kindHint=发起方 kind 直入,失败不跨类静默兜底);独立书
+     * 导入后活会话热应用([importInboxFile] 同款手机正本口径,主线程段)。
      *
      * @return 完成 echo(调用方上屏)。
      */
-    suspend fun importSafDocument(kind: XrImportKind, uri: Uri): String = withContext(Dispatchers.IO) {
-        val bytes = runCatching {
-            appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-        }.getOrNull()
-        if (bytes == null) {
-            val echo = "导入失败: 文档流不可读(scheme=${uri.scheme})"
-            log("IMPORT: SAF ${kind.label} $echo")
-            return@withContext echo
+    suspend fun importSafDocument(kind: XrImportKind, uri: Uri): String {
+        val (route, echo) = withContext(Dispatchers.IO) {
+            val bytes = runCatching {
+                appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }.getOrNull()
+            if (bytes == null) {
+                val failure = "导入失败: 文档流不可读(scheme=${uri.scheme})"
+                log("IMPORT: SAF ${kind.label} $failure")
+                return@withContext null to failure
+            }
+            // 建议名取尾段(书落盘名经 LorebookLibrary.save 消毒;卡名来自卡本体不受此影响)
+            val name = uri.lastPathSegment?.substringAfterLast('/') ?: "saf_import"
+            val routed = routeImport(bytes, name, kindHint = kind, cards, lorebooks)
+            log("IMPORT: SAF ${kind.label} → ${routed.echo}")
+            routed to routed.echo
         }
-        // 建议名取尾段(书落盘名经 LorebookLibrary.save 消毒;卡名来自卡本体不受此影响)
-        val name = uri.lastPathSegment?.substringAfterLast('/') ?: "saf_import"
-        val route = routeImport(bytes, name, kindHint = kind, cards, lorebooks)
-        log("IMPORT: SAF ${kind.label} → ${route.echo}")
-        route.echo
+        if (route is ImportRoute.BookImported) hotApplyLorebook()
+        return echo
     }
 
     /** host 导入缝的分流产物([echo] = 上屏文案,含「卡/书/内嵌书提取绑定」事实)。 */
@@ -470,10 +488,18 @@ class XrCompanionHost(
                     (embeddedBookFile?.let { ";内嵌世界书已提取并绑定($it)" } ?: "")
         }
 
-        /** 书导入成功([LorebookLibrary.Entry.source] = imported/embedded)。 */
-        data class BookImported(val entry: LorebookLibrary.Entry) : ImportRoute() {
+        /**
+         * 书导入成功([LorebookLibrary.Entry.source] = imported/embedded;
+         * [boundCardFile] = 生效落点——非空 = 已绑该激活卡,空 = 无激活卡已设
+         * 全局书,手机正本 importLorebookBytes 同款语义;echo 声明落点事实)。
+         */
+        data class BookImported(
+            val entry: LorebookLibrary.Entry,
+            val boundCardFile: String?,
+        ) : ImportRoute() {
             override val echo: String
-                get() = "已导入世界书「${entry.fileName}」(来源=${entry.source})"
+                get() = "已导入世界书「${entry.fileName}」(来源=${entry.source})" +
+                    (boundCardFile?.let { ";已绑定激活卡($it)" } ?: ";无激活卡,已设全局书")
         }
 
         /** 分流失败(reason 如实;SAF 臂不跨类兜底,inbox 臂文件留置)。 */
@@ -659,6 +685,10 @@ class XrCompanionHost(
         val preTxPrefs: AiChatPrefs,
         /** 目标卡(激活实体;activate 的入参)。 */
         val entry: CharacterCardStore.Entry,
+        /** 激活前的当前卡文件名(null=无激活卡;activate 失败臂还原源——
+         *  setActive 是 activate 唯一的持久写动,还原后重试=完整激活,不被
+         *  「同卡 no-op」吞掉)。 */
+        val preActiveCardFile: String?,
         /** 解析后绑定音色(null=空绑定沿用全局,不写音色维度)。 */
         val boundVoice: String?,
         /** 本事务要切的模型文件名(绑定模型或替代选择;null=无模型维度)。 */
@@ -672,17 +702,19 @@ class XrCompanionHost(
      * 原样)。收口判据 = [busyReason] 清零(pipeline 状态机 Idle/FellBack),
      * 成败按 [currentModelFile] 是否已为目标名裁决——pipeline 自身的失败恢复臂
      * (重载旧模型/兜底默认 VRM)保持分片2 原样,事务只认「目标是否已装载」。
+     * 发起切换返回 [XrAvatarPipeline.SwitchOutcome](结构化受理/拒绝,评审修复:
+     * 拒绝 = 装载未发生,执行体即时失败释放认领,不白等别人的装载收口)。
      */
     class XrModelSwitchSeam(
-        /** 发起切换(=XrAvatarPipeline.switchTo;返回同步 echo 受理/拒绝)。 */
-        private val switchTo: (assetPath: String) -> String,
+        /** 发起切换(=XrAvatarPipeline.switchToOutcome;结构化受理/拒绝)。 */
+        private val switchTo: (assetPath: String) -> XrAvatarPipeline.SwitchOutcome,
         /** 切换在途拒绝原因(null=收口;pipeline.busyReason)。 */
         val busyReason: () -> String?,
         /** 当前装载模型名(=XrAvatarPipeline.describeCurrentModel;透传态为描述文案)。 */
         val currentModelFile: () -> String,
     ) {
         /** 发起切换(转发;调用方在主线程)。 */
-        fun switch(assetPath: String): String = switchTo(assetPath)
+        fun switch(assetPath: String): XrAvatarPipeline.SwitchOutcome = switchTo(assetPath)
     }
 
     /** 模型切换执行缝(见 [XrModelSwitchSeam];未装配 = 渲染面未就绪)。 */
@@ -772,6 +804,7 @@ class XrCompanionHost(
             preApply = preApply,
             preTxPrefs = preTxPrefs,
             entry = entry,
+            preActiveCardFile = cards.activeFile,
             boundVoice = boundVoice,
             modelFile = if (started is XrCharacterTx.State.AwaitModelChoice) null else boundModel,
         )
@@ -868,8 +901,20 @@ class XrCompanionHost(
             }
             // 发起装载(主线程;窗口期 XR 循环交透视空帧,人物暂隐状态行可见)
             val asset = "vrms/$targetModel"
-            val echo = seam.switch(asset)
-            log("CHAR-TX: pipeline.switchTo($asset) → $echo")
+            val receipt = seam.switch(asset)
+            log("CHAR-TX: pipeline.switchTo($asset) → ${receipt.echo}")
+            if (receipt is XrAvatarPipeline.SwitchOutcome.Rejected) {
+                // 受理/拒绝回显消费(评审修复:pipeline.busy 等同步拒绝此前只进
+                // 日志,事务照旧 awaitPipelineSettled 白等别人的装载收口——至多
+                // 60s,期间共享认领被拉长,设置页/ctx 操作全被 busy 拒)。拒绝 =
+                // 装载未发生,即时按 SAVED 臂失败释放(结构同下方收口失败臂);
+                // voice 尚未写,零还原。重试 = 等在途装载收口后重新 activate
+                //(目标已在装即 AlreadyCurrent,收口判据立即成立)。
+                charTx.pipelineSettled(mounted = false, reason = receipt.echo)
+                brain.markApplyFailed(ctx.applyGen, receipt.echo)
+                charTxContext = null
+                return XrPanelCharCmd.failedEcho("activate", receipt.echo)
+            }
             val settle = awaitPipelineSettled(seam, targetModel)
             if (!settle.first) {
                 // pipeline 失败回调发生在 beginApply 之前 = SAVED 态(评审#2 收口):
@@ -921,7 +966,30 @@ class XrCompanionHost(
             )
         }
         // APPLIED:activate 全链(setActive 持久+卡人设+书+清当前历史+开场白三策略)
-        selectCharacter.activate(ctx.entry)
+        try {
+            selectCharacter.activate(ctx.entry)
+        } catch (t: Throwable) {
+            // activate 失败臂(评审修复:事务全链最后一个无出口的推进步——上游
+            // voice/rebuild/校验全有失败臂,唯 activate 裸奔:抛错未捕获 = 协程
+            // 异常崩进程;进程若存活则 tx 机楔死 Committing,后续激活全被拒到
+            // 重启,违背 XrCharacterTx「全链任何认领后的失败都有推进出口」不变量)。
+            // 收口三件事:①激活卡按激活前值还原——setActive 是 activate 唯一的
+            // 持久写动(异常必发生在其之后),还原后重试=完整激活,不被 activate
+            // 的「同卡 no-op」吞掉;②commitFailed 给 tx 机出口(共享机已随
+            // rebuild APPLIED 终态,markApplyFailed 代次不再接受,跳过);③echo
+            // 如实声明残留(会话已重建,人物面可能只写入了一部分,重新激活收敛)。
+            val reason = "卡激活执行失败: ${t.message ?: t::class.java.simpleName}"
+            log("CHAR-TX: activate 异常收口: $reason(激活卡还原为 ${ctx.preActiveCardFile ?: "无"})")
+            runCatching { selectCharacter.setActive(ctx.preActiveCardFile) }
+                .onFailure { log("CHAR-TX: 激活卡还原失败: ${it.message ?: it::class.java.simpleName}") }
+            charTx.commitFailed(reason)
+            charTxContext = null
+            return XrPanelCharCmd.failedEcho(
+                "activate",
+                reason + "(激活卡已还原切换前值;会话已按人物切换重建,人物面可能只完成一部分" +
+                    "——重新激活可重试)",
+            )
+        }
         check(charTx.committed()) { "APPLIED 推进被拒: ${charTx.describe()}" }
         charTxContext = null
         brain.resetSubtitlePanel()
@@ -1133,7 +1201,9 @@ class XrCompanionHost(
          *   修正会把标准书 JSON 吞成空壳卡。探针只解析不落库,零副作用。
          *
          * 卡成功后内嵌书提取绑定([LorebookLibrary.importFromCard],OMate 同款;
-         * 空书不算失败不落库)。
+         * 空书不算失败不落库)。独立书成功后按手机正本 importLorebookBytes 同款
+         * 语义定生效落点([bookImported]):有激活卡即 bindCard,无卡 setGlobal
+         * ——落库不落生效位会让书躺在库里不进会话(与手机正本分歧已修)。
          */
         fun routeImport(
             bytes: ByteArray,
@@ -1148,7 +1218,7 @@ class XrCompanionHost(
                     else -> ImportRoute.Failed("不是可解析的角色卡(按发起方「人物卡」直入,不跨类兜底)")
                 }
                 XrImportKind.BOOK -> return when (val r = lorebooks.import(bytes, suggestedName)) {
-                    is LibraryResult.Success -> ImportRoute.BookImported(r.value)
+                    is LibraryResult.Success -> bookImported(r.value, cards, lorebooks)
                     else -> ImportRoute.Failed("不是可解析的世界书(按发起方「世界书」直入,不跨类兜底)")
                 }
                 null -> Unit // inbox:字节仲裁臂,见下
@@ -1163,7 +1233,7 @@ class XrCompanionHost(
             return when {
                 cardProbe != null && bookProbe != null ->
                     when (val r = lorebooks.import(bytes, suggestedName)) {
-                        is LibraryResult.Success -> ImportRoute.BookImported(r.value)
+                        is LibraryResult.Success -> bookImported(r.value, cards, lorebooks)
                         else -> ImportRoute.Failed("世界书落库失败(双解析重叠判书后落库异常)")
                     }
                 cardProbe != null ->
@@ -1173,11 +1243,27 @@ class XrCompanionHost(
                     }
                 bookProbe != null ->
                     when (val r = lorebooks.import(bytes, suggestedName)) {
-                        is LibraryResult.Success -> ImportRoute.BookImported(r.value)
+                        is LibraryResult.Success -> bookImported(r.value, cards, lorebooks)
                         else -> ImportRoute.Failed("世界书落库失败")
                     }
                 else -> ImportRoute.Failed("不是可解析的角色卡或世界书(卡/书解析均失败)")
             }
+        }
+
+        /**
+         * 独立书导入成功产物(手机正本 MainActivity.importLorebookBytes 同款生效
+         * 语义:落库后 `if (card != null) bindCard(card, fileName) else setGlobal
+         * (fileName)`——导入即生效,不留「躺在库里不进会话」的零生效窗口);
+         * 落点随 [ImportRoute.BookImported.boundCardFile] 交回显声明。
+         */
+        private fun bookImported(
+            entry: LorebookLibrary.Entry,
+            cards: CardLibrary,
+            lorebooks: LorebookLibrary,
+        ): ImportRoute {
+            val card = cards.activeFile
+            if (card != null) lorebooks.bindCard(card, entry.fileName) else lorebooks.setGlobal(entry.fileName)
+            return ImportRoute.BookImported(entry, card)
         }
 
         /** 卡导入成功产物:内嵌书提取绑定(空书不落库 = importFromCard 契约,echo 不附书事实)。 */
