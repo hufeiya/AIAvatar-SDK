@@ -81,7 +81,11 @@ object LorebookMatcher {
         if (!primaryHit) return false
         if (entry.selective) {
             val secondary = entry.secondaryKeys.filter { it.isNotBlank() }
-            if (secondary.isEmpty()) return false
+            // ST World Info 语义:selective 仅在有次键时启用 AND 联合判定;
+            // 空次键回落仅主键判定(ST UI 默认导出 selective=true + 空
+            // keysecondary,实现成「永不命中」会让导入的标准书全部哑火——
+            // 2026-11-15 真机冒烟实锤,导入书 lore=0ch 零注入)。
+            if (secondary.isEmpty()) return true
             return secondary.any { keyHit(it, entry, texts, scan) }
         }
         return true

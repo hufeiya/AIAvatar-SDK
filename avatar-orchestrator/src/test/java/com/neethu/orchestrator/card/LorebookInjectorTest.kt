@@ -85,6 +85,20 @@ class LorebookInjectorTest {
     }
 
     @Test
+    fun `selective with empty secondary keys falls back to primary-only (ST export default)`() {
+        // ST UI 默认导出 selective=true + keysecondary=[]:次键列表为空时
+        // 须按仅主键判定,而非永不命中(2026-11-15 真机冒烟:导入 ST 正本书
+        // 全部哑火的根因)。
+        val book = Lorebook(
+            entries = listOf(
+                entry(keys = listOf("XRTEST7F3A"), selective = true, secondary = emptyList(), content = "B2"),
+            ),
+        )
+        assertNotNull(inject(book, "听说XRTEST7F3A有个传说")) // 主键命中即注入
+        assertNull(inject(book, "与关键词无关的一句话")) // 主键未命中不注入
+    }
+
+    @Test
     fun `disabled entries never match - constant entries always in`() {
         val book = Lorebook(
             entries = listOf(
