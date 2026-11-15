@@ -64,6 +64,17 @@ data class XrApplyStatus(
     }
 
     /**
+     * busy 拒绝回显文案的**中性认领版**(评审#2 第二半;非 AI 配置类入口——
+     * 上下文切换/新建/删除等——共用同一状态机,拒绝文案不该再带「AI 配置保存」
+     * 语境):[action] = 发起方动作名(如「上下文切换」),拒绝措辞只描述
+     * 「上一次应用仍在进行」,不暗示本次是保存操作。[XrApplyStatusTest] 锁定。
+     */
+    fun busyRejectMessageNeutral(action: String): String = when (phase) {
+        ApplyPhase.SAVED -> "${action}被拒:上一次应用已认领、正在排队执行,稍后再试"
+        else -> "${action}被拒:上一次应用仍在进行中,稍后再试"
+    }
+
+    /**
      * 四态状态行直显文案(计划 §6.1「已保存 / 正在应用 / 已生效 / 失败及原因,
      * 不以写入 prefs 冒充生效」;UiPanel 设置页状态行渲染源,纯 JVM 锁定):
      * IDLE 空(页面隐藏该行);APPLIED 轮换时附新 contextId;FAILED 直显原因
@@ -85,8 +96,10 @@ data class XrApplyStatus(
  *   FAILED 的重试 = 直接 [requestSave] 重新走链(「再按保存」,不经 IDLE——
  *   IDLE 仅初始态)。
  * - [beginApply]:SAVED → APPLYING。
- * - [markApplied]/[markFailed]:仅当前态为 APPLYING 且代次与发起一致才接受
- *   (旧代次迟到结果拒绝,状态与代次原地不动)。
+ * - [markApplied]:仅当前态为 APPLYING 且代次与发起一致才接受(旧代次迟到
+ *   结果拒绝,状态与代次原地不动)。
+ * - [markFailed]:APPLYING 或 SAVED 且代次一致才接受(SAVED 臂 = 评审#2,
+ *   认领后应用前的失败路径,防状态机楔死 SAVED)。
  */
 class XrApplyStatusMachine(initial: XrApplyStatus = XrApplyStatus()) {
 
@@ -124,10 +137,24 @@ class XrApplyStatusMachine(initial: XrApplyStatus = XrApplyStatus()) {
             ApplyPhase.APPLIED, cur.generation + 1, null, contextRotated, contextId)
     }
 
-    /** 应用失败(APPLYING → FAILED,携带 [reason])。代次不符 = 旧代次迟到结果,拒绝。 */
+    /**
+     * 应用失败(APPLYING/SAVED → FAILED,携带 [reason])。代次不符 = 旧代次
+     * 迟到结果,拒绝。
+     *
+     * SAVED 失败臂(评审#2):认领(SAVED)之后、beginApply(APPLYING)之前的
+     * 失败路径——上下文删除的 DAO IO 抛错(SelectContext.deleteContext)、参数
+     * 校验失败、分片3 pipeline 在应用前的失败回调——统一走本臂,否则状态机
+     * 永久楔死 SAVED(busy 拒绝一切后续请求直到重启;同族坑已在阶段2 低危#3
+     * 出现过一次)。reason 语义 = 已认领未应用(或应用中)时点失败。
+     */
     fun markFailed(generation: Long, reason: String): Boolean = cas { cur ->
-        if (cur.phase != ApplyPhase.APPLYING || cur.generation != generation) null
-        else XrApplyStatus(ApplyPhase.FAILED, cur.generation + 1, reason)
+        if ((cur.phase == ApplyPhase.APPLYING || cur.phase == ApplyPhase.SAVED) &&
+            cur.generation == generation
+        ) {
+            XrApplyStatus(ApplyPhase.FAILED, cur.generation + 1, reason)
+        } else {
+            null
+        }
     }
 
     /** CAS 推进:[next] 返回 null = 拒绝(状态不动),否则换到 [next];竞争自旋重试。 */

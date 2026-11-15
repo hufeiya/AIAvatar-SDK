@@ -26,7 +26,7 @@ import com.neethu.corelib.xr.XrWorldMapping
  * | floor | `<±cm>` | 地面高度偏移**真生效**(XrAvatarMount.applyFloorOffsetCm:碰撞地面重挂+虚拟人根位随移;绝对值口径,重复发送不叠加) |
  * | scale | `<f>` | 等身缩放**真生效**(XrAvatarMount.applyAvatarScale;f=相对标定等身的目标系数,1.0=回到标定;走动中被拒) |
  * | play_anim | `<id>` | VRMA 动画(实现为挂成 idle 循环,见 applyPlayAnim) |
- * | panel | `open/close/toggle/place/state` + 冒烟 `page/form/save/status/probe` | UI 面板开关/重新放置/状态;冒烟=页导航/表单读写草稿/保存生效链/状态回显/文件选择器探针(解析与回显正本 PanelSmokeCmd,分片5) |
+ * | panel | `open/close/toggle/place/state` + 冒烟 `page/form/save/status/probe/ctx` | UI 面板开关/重新放置/状态;冒烟=页导航/表单读写草稿/保存生效链/状态回显/文件选择器探针/上下文族(解析与回显正本 PanelSmokeCmd,分片5/分片1) |
  * | opaque | 无 | 诊断 A/B:不透明投影层 ↔ 透视 |
  * | help | 无 | 命令表 |
  *
@@ -459,9 +459,10 @@ class XrCommands(
     /**
      * panel 冒烟子命令缝(分片5,评审意见6「入口统一挂既有 panel 子命令」;
      * MainActivity 装配后注入;XR_UI_PANEL 关时为 null):`panel page|form|save|
-     * status|probe <参数>` 的**整段参数原样**传入(大小写不折——form set 的
+     * status|probe|ctx <参数>` 的**整段参数原样**传入(大小写不折——form set 的
      * Key/模型名大小写敏感),返回回显文本。解析与回显构造正本在 [PanelSmokeCmd]
-     * (纯 JVM,PanelSmokeCmdTest 锁定),执行在 UiPanel 冒烟入口与探针。
+     * (纯 JVM,PanelSmokeCmdTest 锁定;ctx 族委托 XrPanelCtxCmd,分片1),执行在
+     * UiPanel 冒烟入口与探针/上下文操作缝。
      */
     var panelSmoke: ((String) -> String)? = null
 
@@ -477,8 +478,8 @@ class XrCommands(
     }
 
     /**
-     * panel 子命令路由(分片5):open/close/toggle/place/state 走原 UiPanel 面
-     * ([panelControl]);page/form/save/status/probe 走冒烟回调([panelSmoke],
+     * panel 子命令路由(分片5 起):open/close/toggle/place/state 走原 UiPanel 面
+     * ([panelControl]);page/form/save/status/probe/ctx 走冒烟回调([panelSmoke],
      * 参数整段原样);白名单外拒绝。两条缝均为「未装配→错误、装配→logOk 回显」。
      * 错误回显的「收到」段一律经 [PanelSmokeCmd.echoSafe] 脱敏:拼错子命令的
      * 余段可能携带 Key(如 `panel frm set key sk-…`),§6.3「Key 不写日志」在

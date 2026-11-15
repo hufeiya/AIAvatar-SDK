@@ -9,8 +9,13 @@ import com.neethu.orchestrator.facade.TtsEngine
 /**
  * XR 宿主的 AI 配置读取:与手机 demo **同一个 SharedPreferences 名与同一套
  * 键名**(`demo_settings`,push-api-keys 脚本写入,键名/默认值正本
- * :avatar-companion 的 com.neethu.avatarcompanion.ai.AiPrefsCodec),AI 配置键
- * XR 侧只读不写(头显无设置页)。
+ * :avatar-companion 的 com.neethu.avatarcompanion.ai.AiPrefsCodec)。
+ *
+ * 读写现状(阶段2 遗留 low #2 修正,原「XR 侧只读不写」的契约注释已被阶段2
+ * 证伪):XR 设置页的保存生效链经 UpdateAiSettings→saveAiPrefs **全量写回**
+ * AI 配置键(头显有自己的设置页);本类是 XR 侧的读模型与构造期快照源,写路径
+ * 不经本类(saveAiPrefs 契约正本直写 SP)。卡/书/绑定/上下文等其余键仍由
+ * 各自用例正本管理,与本类无写交集。
  *
  * 例外:XR 命名锚点是 XR 侧自有运行期数据([XrAnchorBook] 持久化,键
  * `xr_anchor_book_v1`),本类提供读写口——不属于 push-api-keys 的 AI 配置键,

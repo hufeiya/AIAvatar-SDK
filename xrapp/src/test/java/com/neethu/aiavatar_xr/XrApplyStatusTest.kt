@@ -202,4 +202,70 @@ class XrApplyStatusTest {
             "失败:TTS 适配器装配失败",
             XrApplyStatus(ApplyPhase.FAILED, 4L, "TTS 适配器装配失败").statusLine())
     }
+
+    // ── 分片1扩充(评审#2):SAVED 阶段失败臂 / 中性认领文案 ──────────────────
+
+    @Test
+    fun `saved phase failure arm releases the claim so later requests can claim`() {
+        val m = XrApplyStatusMachine()
+        assertTrue(m.requestSave())
+        val savedGen = m.current.generation
+        // 认领后、beginApply 前失败(deleteContext DAO IO 抛错/参数校验失败):
+        // SAVED → FAILED,不再楔死 SAVED(busy 拒绝一切直到重启的同族坑)
+        assertTrue(m.markFailed(savedGen, "上下文删除预步骤失败: DAO IO 抛错"))
+        val failed = m.current
+        assertEquals(ApplyPhase.FAILED, failed.phase)
+        assertEquals("上下文删除预步骤失败: DAO IO 抛错", failed.reason)
+        assertTrue("FAILED 状态不再 busy,后续请求可重新认领", !failed.busy)
+        // 重新认领走链完整可推进(FAILED → SAVED → APPLYING → APPLIED)
+        assertTrue(m.requestSave())
+        assertEquals(ApplyPhase.SAVED, m.current.phase)
+        assertTrue(m.current.generation > failed.generation)
+        assertTrue(m.beginApply())
+        assertTrue(m.markApplied(m.current.generation))
+        assertEquals(ApplyPhase.APPLIED, m.current.phase)
+    }
+
+    @Test
+    fun `saved failure arm keeps stale generation and phase guards`() {
+        val m = XrApplyStatusMachine()
+        // IDLE 仍不接受失败结果(与既有闸一致)
+        assertFalse(m.markFailed(0L, "x"))
+        assertEquals(ApplyPhase.IDLE, m.current.phase)
+        m.requestSave()
+        m.beginApply()
+        assertTrue(m.markApplied(m.current.generation))
+        // 走完一轮链后:旧代次(SAVED/APPLYING 期)的失败结果不得覆写 APPLIED
+        val staleGen = m.current.generation - 1
+        assertFalse(m.markFailed(staleGen, "迟到失败"))
+        assertEquals(ApplyPhase.APPLIED, m.current.phase)
+        // 新认领后本轮代次失败正常接受(状态机可继续推进)
+        assertTrue(m.requestSave())
+        val cur = m.current
+        assertTrue(m.markFailed(cur.generation, "本轮失败"))
+        assertEquals(ApplyPhase.FAILED, m.current.phase)
+    }
+
+    @Test
+    fun `neutral busy rejection message drops the ai config wording`() {
+        // SAVED 被拒:中性措辞只描述「已认领、排队执行」,不带「AI 配置保存」语境
+        val m = XrApplyStatusMachine()
+        assertTrue(m.requestSave())
+        assertEquals(
+            "上下文切换被拒:上一次应用已认领、正在排队执行,稍后再试",
+            m.current.busyRejectMessageNeutral("上下文切换"))
+        // APPLYING 被拒:同为中性措辞(评审#2:上下文/人物操作不该读作保存)
+        assertTrue(m.beginApply())
+        assertEquals(
+            "上下文删除被拒:上一次应用仍在进行中,稍后再试",
+            m.current.busyRejectMessageNeutral("上下文删除"))
+        // 拒绝不改状态
+        val before = m.current
+        assertFalse(m.requestSave())
+        assertEquals(before, m.current)
+        // AI 配置链的原生文案保持不变(分片4 既有口径)
+        assertEquals(
+            "AI 配置保存被拒:正在应用上一次配置,稍后再试",
+            m.current.busyRejectMessage())
+    }
 }

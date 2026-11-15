@@ -390,6 +390,7 @@ class MainActivity : Activity() {
         }
         val panel = UiPanel(
             applicationContext, h, ::chatSummaryLines, ::saveAiSettingsFromPanel,
+            ::ctxLoadRowsSeam, ::ctxRunActionSeam, ::ctxLoadHistorySeam, ::ctxCurrentId,
         ) { line -> Log.i(TAG, line) }
         uiPanel = panel
         OpenXrHost.uiPanelListener = panel
@@ -428,7 +429,7 @@ class MainActivity : Activity() {
 
     /**
      * XR_CMD panel 面板面子命令路由(分片5 起= open/place/close/toggle/state;
-     * page/form/save/status/probe 五个冒烟子命令改走 [panelSmokeControl])。
+     * page/form/save/status/probe/ctx 冒烟子命令改走 [panelSmokeControl])。
      */
     private fun panelControl(arg: String): String {
         val p = uiPanel ?: return "面板未装配(XR_UI_PANEL 关?)"
@@ -446,7 +447,9 @@ class MainActivity : Activity() {
      * XR_CMD panel 冒烟子命令路由(分片5,评审意见6):解析正本 [PanelSmokeCmd
      * .parse]、回显构造在其 companion——page/form/save/status 走 [UiPanel] 冒烟
      * 入口(form/save 与手指编辑同一条草稿数据路径),probe 走分片2 探针实现
-     * (解析并入同一对象统一收口)。
+     * (解析并入同一对象统一收口),ctx 走 [contextAction](分片1:读走 IO 读缝、
+     * 写走认领+重建链;同步回显只报接受,完成结果异步回显——与 save 的异步
+     * 提交同款口径)。
      */
     private fun panelSmokeControl(arg: String): String {
         val p = uiPanel ?: return PanelSmokeCmd.notReadyEcho("面板")
@@ -464,9 +467,87 @@ class MainActivity : Activity() {
                     PanelSmokeCmd.probeEcho(probe.describeState())
                 }
             }
+            is PanelSmokeCmd.Ctx -> {
+                mainScope.launch {
+                    val echo = contextAction(cmd.op)
+                    Log.i(TAG, "XR_CMD: panel: $echo")
+                    brainHost?.notice(echo)
+                    uiPanel?.onCtxOpCompleted()
+                }
+                XrPanelCtxCmd.acceptedEcho(cmd.op.op)
+            }
             is PanelSmokeCmd.Usage -> PanelSmokeCmd.usageEcho(cmd.message)
         }
     }
+
+    // ── 上下文操作缝(分片1;上下文子页手指路径与 ctx 冒烟共用同一条)──────────
+
+    /**
+     * ctx 命令执行(list/new/switch/delete/view):读 = [XrCompanionHost] IO 读缝
+     * (sessions/countFor/history),写 = 认领+重建链(switchContext/newContext/
+     * deleteContext);`<n|id>` 目标按最新列表序号解析([XrContextRows
+     * .resolveTarget]),解析失败回错误 echo(token 经 echoSafe 脱敏)。
+     *
+     * @return 完成 echo(多行列表/历史行含在文本内;调用方回显到 logcat/lastNotice)。
+     */
+    private suspend fun contextAction(cmd: XrPanelCtxCmd): String {
+        val companion = companionHost
+            ?: return "ctx: companion 未接线(用例装配未完成)"
+        return when (cmd) {
+            XrPanelCtxCmd.List -> {
+                val current = companion.contexts.contextId
+                XrPanelCtxCmd.listEcho(
+                    companion.contextRows().mapIndexed { i, row ->
+                        XrContextRows.listRow(i + 1, row.id, row.messages, row.id == current)
+                    },
+                )
+            }
+            XrPanelCtxCmd.New -> companion.newContext()
+            is XrPanelCtxCmd.Switch -> withResolvedTarget(cmd.op, cmd.target) { companion.switchContext(it) }
+            is XrPanelCtxCmd.Delete -> withResolvedTarget(cmd.op, cmd.target) { companion.deleteContext(it) }
+            is XrPanelCtxCmd.View -> XrPanelCtxCmd.viewEcho(
+                companion.recentHistory(cmd.count).map {
+                    XrContextRows.historyLine(it.role, it.content, XrContextRows.HISTORY_MAX_CHARS)
+                },
+                companion.contexts.contextId,
+            )
+            is XrPanelCtxCmd.Usage -> PanelSmokeCmd.usageEcho(cmd.message)
+        }
+    }
+
+    /** `<n|id>` 解析 + 转发(解析失败 = 目标未匹配 echo,不进操作链)。 */
+    private suspend fun withResolvedTarget(
+        op: String,
+        token: String,
+        action: suspend (String) -> String,
+    ): String {
+        val companion = companionHost ?: return "ctx: companion 未接线(用例装配未完成)"
+        val ids = companion.contextRows().map { it.id }
+        val id = XrContextRows.resolveTarget(token, ids)
+            ?: return XrPanelCtxCmd.targetNotFoundEcho(op, token, ids.size)
+        return action(id)
+    }
+
+    /** 上下文子页列表读缝(IO 线程读,mainScope 回主线程)。 */
+    private fun ctxLoadRowsSeam(onDone: (List<XrContextRows.CtxRow>) -> Unit) {
+        mainScope.launch { onDone(companionHost?.contextRows() ?: emptyList()) }
+    }
+
+    /** 上下文子页操作执行缝(与 ctx 冒烟同一 [contextAction];完成 echo 回主线程)。 */
+    private fun ctxRunActionSeam(cmd: XrPanelCtxCmd, onDone: (String) -> Unit) {
+        mainScope.launch { onDone(contextAction(cmd)) }
+    }
+
+    /** 上下文子页历史读缝(IO 线程读,mainScope 回主线程)。 */
+    private fun ctxLoadHistorySeam(max: Int, onDone: (List<XrContextRows.HistoryItem>) -> Unit) {
+        mainScope.launch {
+            onDone(companionHost?.recentHistory(max) ?: emptyList())
+        }
+    }
+
+    /** 当前上下文 id(同步读;companion 未装配时回退种子 id,与 brain 口径一致)。 */
+    private fun ctxCurrentId(): String =
+        companionHost?.contexts?.contextId ?: XrBrainHost.SESSION_ID
 
     /** panel 状态行(XR_CMD state 快照的 panel 行;= panel state 同源,含探针结果缓存)。 */
     private fun panelStateLine(): String {

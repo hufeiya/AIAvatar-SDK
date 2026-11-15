@@ -13,8 +13,9 @@ import org.junit.Test
  * panel 冒烟子命令解析与回显锁(阶段2 分片5,PanelSmokeCmd.kt):子命令解析与
  * 白名单外拒绝、form 字段白名单、page 中文/数字双写法归一、回显不含 Key 明文
  * (遮罩对拍)、probe 解析与分片2 实现同口径(分片2 的 XrFilePickerProbe 实现
- * 不变,解析并入同一 Probe 命令对象;真机执行路径归 MainActivity)、以及
- * XrCommands 白名单/help 三方同口径(评审意见6)。纯 JVM,零 Android 依赖。
+ * 不变,解析并入同一 Probe 命令对象;真机执行路径归 MainActivity)、ctx 族首词
+ * 委托 XrPanelCtxCmd(分片1)、以及 XrCommands 白名单/help 三方同口径(评审意见6)。
+ * 纯 JVM,零 Android 依赖。
  */
 class PanelSmokeCmdTest {
 
@@ -30,6 +31,33 @@ class PanelSmokeCmdTest {
         assertEquals(
             PanelSmokeCmd.FormSet(PanelFormField.KEY, "sk-x"),
             PanelSmokeCmd.parse("form set key sk-x"))
+    }
+
+    // ── ctx 委托路由(分片1):首词 ctx 整段余行委托 XrPanelCtxCmd ────────────────
+
+    @Test
+    fun `parse delegates ctx family to XrPanelCtxCmd`() {
+        assertEquals(
+            PanelSmokeCmd.Ctx(XrPanelCtxCmd.List),
+            PanelSmokeCmd.parse("ctx list"))
+        assertEquals(
+            PanelSmokeCmd.Ctx(XrPanelCtxCmd.New),
+            PanelSmokeCmd.parse("ctx new"))
+        assertEquals(
+            "目标 token 原样透传(数字/完整 id 双写法,解析正本 XrPanelCtxCmd)",
+            PanelSmokeCmd.Ctx(XrPanelCtxCmd.Switch("3")),
+            PanelSmokeCmd.parse("ctx switch 3"))
+        assertEquals(
+            PanelSmokeCmd.Ctx(XrPanelCtxCmd.Delete("2")),
+            PanelSmokeCmd.parse("ctx delete 2"))
+        assertEquals(
+            PanelSmokeCmd.Ctx(XrPanelCtxCmd.View(9)),
+            PanelSmokeCmd.parse("ctx view 9"))
+        // ctx 段内的用法错误映射成本类 Usage(回显统一走 usageEcho)
+        assertIsUsage("ctx 段内缺参映射 Usage", PanelSmokeCmd.parse("ctx switch"))
+        assertIsUsage("ctx 段内白名单外映射 Usage", PanelSmokeCmd.parse("ctx bogus"))
+        // 子命令大小写不敏感
+        assertEquals(PanelSmokeCmd.Ctx(XrPanelCtxCmd.List), PanelSmokeCmd.parse("CTX list"))
     }
 
     @Test
@@ -291,7 +319,7 @@ class PanelSmokeCmdTest {
         val helpSubs = PanelSmokeCmd.PANEL_SUBS_TEXT.split("/")
         assertEquals("help 一段文案与白名单一一对应(任一正本漂移即红)",
             stage0 + PanelSmokeCmd.SUBS, helpSubs.toSet())
-        assertEquals("十个子命令不重不漏", 10, helpSubs.size)
+        assertEquals("十一个子命令不重不漏(阶段2 十个 + 分片1 ctx)", 11, helpSubs.size)
         for (sub in PanelSmokeCmd.SUBS) {
             assertTrue("用法文案覆盖冒烟子命令 $sub", PanelSmokeCmd.USAGE.contains(sub))
         }

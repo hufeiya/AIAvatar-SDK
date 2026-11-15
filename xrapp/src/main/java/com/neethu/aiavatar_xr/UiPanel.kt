@@ -68,12 +68,14 @@ object XrHeadPoseCache {
  * 个 XrCompositionLayerQuad),View 树 =「页签栏 + 页容器」,页签清单正本在
  * [PanelTab](对话/人物/动作表情/设置)。页内容:对话 = 会话状态摘要
  * ([chatSummaryLines] 回调取行文本,聊天展示仍由 SubtitlePanel 独立 quad 承担,
- * 不做聊天列表);人物/动作表情 = 占位(阶段3/4 接入);设置 = AI 表单
- * ([UiPanelSettingsPage],分片3 五字段草稿 + 分片4「保存并生效」接线:按钮经
- * [onSaveSettings] → XrCompanionHost.apply,状态行随 [onApplyStatus] 直显四态,
- * Key 明文不出现在任何回显/日志/状态行)。XR_CMD 冒烟入口(分片5:page/form/
- * save/status,解析与回显正本在 [PanelSmokeCmd],form/save 与手指编辑同一条
- * 草稿数据路径)见文末「冒烟入口」节。
+ * 不做聊天列表);人物/动作表情 = 占位(阶段3/4 接入);设置 = 子导航容器
+ * ([SettingsSubTab] 四子页,分片1:AI 表单 [UiPanelSettingsPage] 逐位保留 +
+ * 上下文子页 [UiPanelContextPage];世界书/拟人感占位归分片5/阶段4;AI 表单的
+ * 分片3 五字段草稿 + 分片4「保存并生效」接线不变:按钮经 [onSaveSettings] →
+ * XrCompanionHost.apply,状态行随 [onApplyStatus] 直显四态,Key 明文不出现在
+ * 任何回显/日志/状态行)。XR_CMD 冒烟入口(分片5:page/form/save/status/probe;
+ * 分片1 增 ctx 族,解析与回显正本在 [PanelSmokeCmd]/[XrPanelCtxCmd],form/save
+ * 与手指编辑同一条草稿数据路径)见文末「冒烟入口」节。
  * POC 验证控件(按钮 A/▲▼/滑杆/测试开关/IME 实验编辑框)已删除,其结论固定
  * 在 poc 文档 §2。
  *
@@ -82,8 +84,8 @@ object XrHeadPoseCache {
  *   安全;lockCanvas 与字幕一样线程无关);
  * - 变化驱动重排+绘制:输入/文本/滚动/焦点/hover(量化去抖)才重画,且每次重画
  *   前统一 measure/layout([drawOnce] 收口)——树永不 attach,visibility 翻转
- *   (切页签/键盘显隐/表单行显隐/状态行)与文本变化后的 requestLayout 在未
- *   attach 树上静默失效(POC §3-3 同族),不重排就会画出旧零边界(空白页);
+ *   (切页签/设置子导航/键盘显隐/表单行显隐/状态行)与文本变化后的 requestLayout
+ *   在未 attach 树上静默失效(POC §3-3 同族),不重排就会画出旧零边界(空白页);
  *   光标焦点期 500ms 心跳;关闭态(desired=false)停写,不向不显示的层继续写内容;
  * - [quiesceBeforeTeardown] 先于 teardown 停写(spec STOPPING 约束,OpenXrHost
  *   .stop() 主线程同步调用);
@@ -108,6 +110,17 @@ class UiPanel(
      * (进设置页时的 loadAiPrefs 快照,音色写回检测基准/失败臂恢复源)。
      */
     private val onSaveSettings: (next: AiChatPrefs, previous: AiChatPrefs) -> Unit,
+    /**
+     * 上下文列表读缝(分片1;MainActivity 注入:IO 线程取,回调回主线程)。
+     * 上下文子页手指路径与 ctx 冒烟共用一条缝。
+     */
+    private val ctxLoadRows: (onDone: (List<XrContextRows.CtxRow>) -> Unit) -> Unit,
+    /** 上下文操作执行缝(MainActivity 注入;切换/新建/删除走认领+重建链)。 */
+    private val ctxRunAction: (cmd: XrPanelCtxCmd, onDone: (String) -> Unit) -> Unit,
+    /** 上下文历史读缝(MainActivity 注入;IO 线程取,回调回主线程)。 */
+    private val ctxLoadHistory: (max: Int, onDone: (List<XrContextRows.HistoryItem>) -> Unit) -> Unit,
+    /** 当前上下文 id(同步读 companion.contexts.contextId;行当前标记用)。 */
+    private val ctxCurrentId: () -> String,
     private val log: (String) -> Unit,
 ) : OpenXrHost.UiPanelListener {
 
@@ -162,6 +175,18 @@ class UiPanel(
 
     /** 设置页表单(分片3;进入该页时 [UiPanelSettingsPage.onEnter] 载入草稿)。 */
     private var settingsPage: UiPanelSettingsPage? = null
+
+    /** 上下文子页(分片1;进入子页/操作完成时 [UiPanelContextPage.onEnter] 刷新行)。 */
+    private var contextPage: UiPanelContextPage? = null
+
+    /** 设置子导航当前子页(进设置页恒落 [SettingsSubTab.first] = AI,与现状一致)。 */
+    private var currentSettingsSub: SettingsSubTab = SettingsSubTab.first()
+
+    /** 设置子导航按钮(切子页刷选中态;清单正本 [SettingsSubTab])。 */
+    private val settingsSubButtons = HashMap<SettingsSubTab, Button>()
+
+    /** 设置子页容器(visibility=当前子页 VISIBLE,其余 GONE;drawOnce 统一重排)。 */
+    private val settingsSubPages = HashMap<SettingsSubTab, View>()
 
     /**
      * 最近一次应用状态(分片4;[onApplyStatus] 主线程更新,进设置页时与按钮
@@ -471,13 +496,64 @@ class UiPanel(
             PanelTab.MOTION -> list.addView(text(
                 "动作/表情目录与预览:阶段4 接入(本页为占位)。", 28f, COLOR_TEXT))
             PanelTab.SETTINGS -> {
-                // 分片3:AI 设置表单(五字段草稿);分片4:保存按钮接线——提交经
-                // [onSaveSettings] 走 XrCompanionHost.apply(next, previous),状态行
-                // 随 [onApplyStatus] 直显。草稿读写只经 SettingsFormState。
-                val page = UiPanelSettingsPage(
-                    themed, ::loadSettingsDraft, onSaveSettings, ::makeEditor, ::markDirty, log)
-                settingsPage = page
-                list.addView(page.build())
+                // 设置子导航(分片1;§5.2「设置内再分 AI、世界书、上下文、拟人感」):
+                // 子导航按钮行 + 四子页容器(FrameLayout 叠放,visibility 切换,
+                // drawOnce 统一重排)。AI 子页 = 既有表单逐位保留(分片3 草稿 +
+                // 分片4 保存接线);上下文子页 = [UiPanelContextPage](分片1);
+                // 世界书/拟人感占位归分片5/阶段4。布局唯一入口仍本方法(layoutTree
+                // +drawOnce 收口),不另起重排。
+                val subBar = LinearLayout(themed).apply { orientation = LinearLayout.HORIZONTAL }
+                for (sub in SettingsSubTab.ORDER) {
+                    val b = Button(themed).apply {
+                        text = sub.label
+                        textSize = 24f
+                        setPadding(0, 8, 0, 8)
+                        styleTab(selected = false)
+                        clickWhenDetached { switchSettingsSub(sub) }
+                    }
+                    settingsSubButtons[sub] = b
+                    subBar.addView(b, LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        setMargins(3, 0, 3, 0)
+                    })
+                }
+                list.addView(subBar, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+                val subPages = FrameLayout(themed)
+                for (sub in SettingsSubTab.ORDER) {
+                    val box = LinearLayout(themed).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(4, 0, 4, 0)
+                    }
+                    when (sub) {
+                        SettingsSubTab.AI -> {
+                            // AI 设置表单(分片3/4 原样;进 AI 子页行为与子导航引入前逐位一致)
+                            val page = UiPanelSettingsPage(
+                                themed, ::loadSettingsDraft, onSaveSettings,
+                                ::makeEditor, ::markDirty, log)
+                            settingsPage = page
+                            box.addView(page.build())
+                        }
+                        SettingsSubTab.LOREBOOK -> box.addView(text(
+                            "世界书列表/绑定/导入:分片5 接入(本子页为占位)。", 28f, COLOR_TEXT))
+                        SettingsSubTab.CONTEXT -> {
+                            val page = UiPanelContextPage(
+                                themed, ctxLoadRows, ctxRunAction, ctxLoadHistory,
+                                ctxCurrentId, ::markDirty, log)
+                            contextPage = page
+                            box.addView(page.build())
+                        }
+                        SettingsSubTab.PERSONA -> box.addView(text(
+                            "拟人感(呼吸/视线/眨眼/表情):阶段4 接入(本子页为占位)。", 28f, COLOR_TEXT))
+                    }
+                    box.visibility = View.GONE
+                    subPages.addView(box, FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    settingsSubPages[sub] = box
+                }
+                list.addView(subPages, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             }
         }
         return list
@@ -507,11 +583,40 @@ class UiPanel(
     /**
      * 进设置页(打开面板落在设置页 / 切到设置页):载入或保留草稿([UiPanelSettingsPage
      * .onEnter],分片4 定稿语义:切页/关板保留未保存编辑)后,把最近一次应用
-     * 状态对齐进页面(状态行直显 + busy 期间保存按钮禁用,如保存后切页再回)。
+     * 状态对齐进页面(状态行直显 + busy 期间保存按钮禁用,如保存后切页再回);
+     * 子导航恒复位到 AI 子页(进设置页行为与子导航引入前逐位一致)。
      */
     private fun enterSettingsPage() {
         settingsPage?.onEnter()
         settingsPage?.onApplyStatus(lastApplyStatus)
+        switchSettingsSub(SettingsSubTab.first())
+    }
+
+    /**
+     * 设置子导航切换(子导航按钮点击;语义对齐 [switchTab]:清编辑框焦点+键盘
+     * 收起、滚动复位、切可见子页;进上下文子页刷新行快照)。可见性翻转由
+     * [drawOnce] 的统一重排兜底(POC §3-3 同族坑)。
+     */
+    private fun switchSettingsSub(sub: SettingsSubTab) {
+        if (settingsSubPages.isEmpty()) return
+        clearEditorFocus()
+        for ((s, v) in settingsSubPages) v.visibility = if (s == sub) View.VISIBLE else View.GONE
+        currentSettingsSub = sub
+        settingsSubButtons.forEach { (s, b) -> b.styleTab(selected = s == sub) }
+        scroller?.scrollTo(0, 0)
+        if (sub == SettingsSubTab.CONTEXT) contextPage?.onEnter()
+        markDirty()
+    }
+
+    /**
+     * ctx 冒烟操作完成后的上下文子页行刷新(分片1):面板开着且正落在上下文
+     * 子页才刷(行快照跟随最新 Room 态);未开/不在子页 = 下次 [enterSettingsPage]
+     * →[switchSettingsSub] 的 onEnter 自然刷新。主线程(MainActivity 异步缝回调)。
+     */
+    fun onCtxOpCompleted() {
+        if (currentTab == PanelTab.SETTINGS && currentSettingsSub == SettingsSubTab.CONTEXT) {
+            contextPage?.onEnter()
+        }
     }
 
     /**

@@ -96,6 +96,17 @@ class SubtitlePanel(private val log: (String) -> Unit) {
         postDraw()
     }
 
+    /**
+     * 清空显示面(评审#9,新增公开方法——原公开面无 reset):委托
+     * [SubtitleTranscript.clear](清历史行与状态行,version++ 单调递增)并触发
+     * 重画。上下文切换/删除成功后由 XrBrainHost 调用:历史都在各自 Room 行里,
+     * 显示面不清会把旧上下文的对话串写进新上下文的显示面。
+     */
+    fun reset() {
+        transcript.clear()
+        postDraw()
+    }
+
     // ── Surface 生命周期(OpenXrHost.SubtitleListener 主线程回调)────────────────
 
     fun onSubtitleSurface(surface: Surface, width: Int, height: Int) {

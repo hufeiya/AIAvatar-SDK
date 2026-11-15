@@ -47,6 +47,7 @@ enum class PanelFormField(val key: String) {
  * panel save                             触发保存生效链(=「保存并生效」同一提交)
  * panel status                           页签+草稿摘要+applyStatus 单行(Key 遮罩)
  * panel probe                            文件选择器可达性探针(分片2 实现,解析并入本类)
+ * panel ctx <list|new|switch|delete|view> 上下文冒烟族(分片1;首词委托 XrPanelCtxCmd)
  * ```
  */
 sealed class PanelSmokeCmd {
@@ -69,13 +70,21 @@ sealed class PanelSmokeCmd {
     /** probe:文件选择器可达性探针(分片2 实现不变;解析并入本类统一收口)。 */
     data object Probe : PanelSmokeCmd()
 
+    /**
+     * ctx 上下文冒烟族(分片1):[PanelSmokeCmd.parse] 首词 ctx 委托
+     * [XrPanelCtxCmd.parse] 的产物(list/new/switch/delete/view;Usage 已先映射
+     * 成 [Usage],不进本壳)。执行侧 MainActivity.contextAction 与上下文子页
+     * 同一条缝。
+     */
+    data class Ctx(val op: XrPanelCtxCmd) : PanelSmokeCmd()
+
     /** 白名单外/参数缺失:拒绝(message=具体原因,回显经 [Companion.usageEcho])。 */
     data class Usage(val message: String) : PanelSmokeCmd()
 
     companion object {
 
         /** 冒烟子命令白名单正本(XrCommands 路由与测试对拍;不含阶段0 五个子命令)。 */
-        val SUBS = setOf("page", "form", "save", "status", "probe")
+        val SUBS = setOf("page", "form", "save", "status", "probe", "ctx")
 
         /** 词切分([echoSafe] 数词用;连续空白合一)。 */
         private val whitespace = Regex("\\s+")
@@ -85,13 +94,14 @@ sealed class PanelSmokeCmd {
          * XrCommands.printHelp/PanelSmokeCmdTest 三方同口径,防止两处漂移)。
          */
         const val PANEL_SUBS_TEXT =
-            "open/close/toggle/place/state/page/form/save/status/probe"
+            "open/close/toggle/place/state/page/form/save/status/probe/ctx"
 
         /** 冒烟子命令用法文案正本(白名单外拒绝回显的正文;测试锁定)。 */
         const val USAGE =
             "用法 panel page <0-3|对话|人物|动作|设置> | " +
                 "form get <provider|model|baseUrl|key|voice> | " +
-                "form set <字段> <值> | save | status | probe"
+                "form set <字段> <值> | save | status | probe | " +
+                XrPanelCtxCmd.USAGE
 
         /**
          * 用法错误回显的 token 遮罩阈值:首个词 ≥ 此长度视为形似密钥(Key/粘贴
@@ -139,6 +149,11 @@ sealed class PanelSmokeCmd {
                 "save" -> if (rest.isEmpty()) Save else Usage("save 不带参数")
                 "status" -> if (rest.isEmpty()) Status else Usage("status 不带参数")
                 "probe" -> if (rest.isEmpty()) Probe else Usage("probe 不带参数")
+                // ctx 上下文冒烟族(分片1):整段余行委托 XrPanelCtxCmd,Usage 先映射
+                "ctx" -> when (val c = XrPanelCtxCmd.parse(rest)) {
+                    is XrPanelCtxCmd.Usage -> Usage(c.message)
+                    else -> Ctx(c)
+                }
                 else -> Usage("未知子命令 '${echoSafe(arg)}'")
             }
         }

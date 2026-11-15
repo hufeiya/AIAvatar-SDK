@@ -147,6 +147,16 @@ class XrBrainHost(
     fun requestApplySave(): Boolean = applyStatusMachine.requestSave()
 
     /**
+     * 认领后的失败标记(评审#2 SAVED 失败臂的宿主出口;[XrApplyStatusMachine
+     * .markFailed] 已扩为同时接受 SAVED):「认领后、beginApply 前」的失败路径
+     * ——上下文删除的 DAO IO 抛错、参数校验失败、分片3 pipeline 应用前的失败
+     * 回调——统一走这里释放认领,状态机回 FAILED,杜绝楔死 SAVED(busy 拒绝
+     * 一切直到重启)。代次不符 = 迟到结果拒绝(状态机语义不变)。
+     */
+    fun markApplyFailed(generation: Long, reason: String): Boolean =
+        applyStatusMachine.markFailed(generation, reason)
+
+    /**
      * companion 用例装配([XrCompanionHost] init 反向挂接;null = 尚未装配,
      * 上下文 id 回退 [SESSION_ID]——与 ai_context_id 种子值同字面,Room 历史
      * 连续不受装配顺序影响)。
@@ -347,6 +357,11 @@ class XrBrainHost(
             eventsJob = scope.launch {
                 s.events.collect { event -> onEvent(event) }
             }
+            // 会话重放(分片1;null 防御——companion 装配先于 brain.start,但装配
+            // 失败路径仍可能为空):有激活卡 = 重放卡人设+世界书,开场白只在
+            // pendingGreeting 延迟激活时补播(greeted 闸 + onSessionAvailable 语义
+            // 双保险,计划 §6.2「重建 session 不重复触发」)
+            companionHost?.selectCharacter?.onSessionAvailable(s)
         }
         log("BRAIN: 会话装配 ${if (brainReady) "完成" else "失败"} " +
             "llm=${prefs.llmConfigured} ttsReady=${prefs.ttsReady} " +
@@ -401,6 +416,16 @@ class XrBrainHost(
         }
         log("SUBTITLE: 字幕面板装配(XR_SUBTITLE_PANEL=true;层挂 avatar-xr xr_subtitle.cpp," +
             "扩展启用状态见 logcat [XR-SUBTITLE])")
+    }
+
+    /**
+     * 清空字幕显示面(评审#9 落点):上下文切换/删除成功后由上下文操作调用
+     * ([SubtitlePanel.reset] 委托 SubtitleTranscript.clear)——历史都在各自
+     * Room 行里,不清会把旧上下文的对话串写进新上下文的显示面。面板未装配时
+     * no-op。fail-safe:switch 成功后手动调,避免随会话重建的隐式时序。
+     */
+    fun resetSubtitlePanel() {
+        subtitlePanel?.reset()
     }
 
     // ── 免按说话档主循环(主线程;SPEAKING 期间暂停收音 = 半双工兜底)────────────
@@ -778,51 +803,73 @@ class XrBrainHost(
     // ── 会话重建(保存生效链执行半;计划 §6.1 + ContextHandover 契约)──────────
 
     /**
-     * 按当前配置重建会话([XrCompanionHost.apply] 在保存认领后调用):
+     * 按当前配置重建会话(认领方在 SAVED 后调用;调用方 = AI 配置保存链
+     * [XrCompanionHost.apply] 与分片1 上下文操作 [XrCompanionHost.switchContext]
+     * 族,同一状态机串行化):
      * 代次认领(APPLYING)→ 重取配置快照(评审意见1:eager val 不重取则仍按旧
      * provider 装配)→ ①停录音/播放侧 → ②取消旧事件 collector → ③④⑤按
      * ContextHandover 契约 flush 旧 store → close 旧会话 → build 新(顺序固定;
      * close 后旧 store 不再有写入,同 contextId 不产生双镜像分叉)。
      *
      * 失败臂(§6.1「失败时…或明确恢复旧配置,提供重试」):新配置 build 失败 →
-     * 回指 [preApply] 快照再重建一次;成功 = FAILED(已恢复旧配置,可再按保存
-     * 重试);再失败 = session=null + FAILED(两次原因)。
+     * 回指 [preApply] 快照再重建一次;成功 = FAILED(已恢复旧配置,重试方式随
+     * [kind] 措辞);再失败 = session=null + FAILED(两次原因)。失败文案与
+     * APPLIED 日志随 [kind](评审#10:上下文/人物切换不再套「新配置/再按保存」
+     * 的 AI 配置语境)。
+     *
+     * beginApply 之后、ContextHandover 之前的段(快照重取/录音复位/撤 Job)包
+     * 异常兜底(阶段2 低危#3):前段抛出原会让状态机永久卡 APPLYING(busy 拒绝
+     * 一切直到重启)——兜底 = markFailed 释放认领 + 错误上屏,前段未触 teardown
+     * 前旧会话仍在,保留现场等重试。
      *
      * @param preApply 保存前快照(AI 配置 + 上下文身份;apply 入口捕获穿透,
      *   失败臂恢复源)。
      * @param contextRotated 本次保存是否轮换了上下文(UpdateAiSettings.Outcome
      *   透传;APPLIED 时随状态机透传,状态行「已生效」附新上下文)。
      * @param newContextId 应用后的当前上下文 id(轮换时为新 id;同上透传上屏)。
+     * @param kind 重建动机(评审#10;失败文案与 APPLIED 日志随 kind,默认 =
+     *   AI 配置保存链,阶段2 行为不变)。
      */
     suspend fun rebuildSession(
         preApply: XrPreApplySnapshot,
         contextRotated: Boolean,
         newContextId: String,
+        kind: XrRebuildKind = XrRebuildKind.AI_CONFIG,
     ): XrRebuildOutcome {
         check(applyStatusMachine.beginApply()) {
             "rebuildSession 须经 apply 入口(requestApplySave 认领 SAVED)后调用," +
                 "当前 ${applyStatusMachine.state.value.phase}"
         }
         val gen = applyStatusMachine.state.value.generation
-        // 重取快照:SP 已是刚保存的新配置;provider/ttsProvider/ttsEngine 构造期
-        // eager,必须换实例才读得到(XrAiPrefs.load 每次新建实例读当前 SP)
-        prefs = XrAiPrefs.load(appContext)
-        log("BRAIN: 应用新配置重建会话 gen=$gen ${prefs.describe()}")
-        // ①停录音/播放侧(对齐 close() 录制复位段;免按说话轮询保留,逐 tick 自愈)
-        recorder.cancel()
-        freeDialogFsm.abort()
-        freeDialogRecording = false
-        pttRecording = false
-        pttRecognizing = false
-        // ②取消旧 events collector + 撤旧会话生命周期 Job(旧回调不得写新会话,
-        // 见 [staleCallback]/[newSessionScope]):close 只撤 turnJob/走动订阅,
-        // 摘要压缩与记忆提炼等会话级协程不随 close 死——handOver(flush→close→
-        // build)前整颗撤,旧适配器(旧端点/旧 Key)不再有恢复点,共享 memoryStore
-        // 的待提炼窗口不再被旧协调器回写
-        eventsJob?.cancel()
-        eventsJob = null
-        sessionJob?.cancel()
-        sessionJob = null
+        // ── beginApply 之后、ContextHandover 之前的段(阶段2 低危#3 兜底):
+        //    抛出即释放认领,不楔死 APPLYING;此段未触 teardown,旧会话保留 ──
+        try {
+            // 重取快照:SP 已是刚保存的新配置;provider/ttsProvider/ttsEngine 构造期
+            // eager,必须换实例才读得到(XrAiPrefs.load 每次新建实例读当前 SP)
+            prefs = XrAiPrefs.load(appContext)
+            log("BRAIN: ${kind.appliedLabel()}重建会话 gen=$gen ${prefs.describe()}")
+            // ①停录音/播放侧(对齐 close() 录制复位段;免按说话轮询保留,逐 tick 自愈)
+            recorder.cancel()
+            freeDialogFsm.abort()
+            freeDialogRecording = false
+            pttRecording = false
+            pttRecognizing = false
+            // ②取消旧 events collector + 撤旧会话生命周期 Job(旧回调不得写新会话,
+            // 见 [staleCallback]/[newSessionScope]):close 只撤 turnJob/走动订阅,
+            // 摘要压缩与记忆提炼等会话级协程不随 close 死——handOver(flush→close→
+            // build)前整颗撤,旧适配器(旧端点/旧 Key)不再有恢复点,共享 memoryStore
+            // 的待提炼窗口不再被旧协调器回写
+            eventsJob?.cancel()
+            eventsJob = null
+            sessionJob?.cancel()
+            sessionJob = null
+        } catch (t: Throwable) {
+            val reason = "重建前段失败: ${t.message ?: t::class.java.simpleName}" +
+                "(认领已释放,原会话保留;稍后重试)"
+            applyStatusMachine.markFailed(gen, reason)
+            setError(reason)
+            return XrRebuildOutcome.FAILED_NO_SESSION
+        }
         // ③④⑤ flush 旧 store → close 旧会话(=interrupt+停驱动+queue.release+
         // 撤走动订阅,覆盖「取消在途回合/释放旧队列」)→ build 新
         val old = session
@@ -830,7 +877,7 @@ class XrBrainHost(
             ContextHandover.handOver(old) { buildSessionOrThrow() }
         } catch (t: Throwable) {
             val firstReason = t.message ?: t::class.java.simpleName
-            setError("新配置重建失败: $firstReason")
+            setError(kind.rebuildFailBrief(firstReason))
             // 失败臂:按保存前快照再重建一次(pre-apply 快照穿透 apply→rebuild)
             prefs = preApply.prefs
             // 上下文身份一并还原(§6.1「失败时……明确恢复旧配置」):轮换在
@@ -849,19 +896,12 @@ class XrBrainHost(
                 // 无主协程到下次保存/关闭
                 sessionJob?.cancel()
                 sessionJob = null
-                applyStatusMachine.markFailed(
-                    gen,
-                    "新配置装配失败: $firstReason;按保存前配置恢复也失败: $secondReason" +
-                        "(会话已停止,再按保存可重试)",
-                )
+                applyStatusMachine.markFailed(gen, kind.rebuildFailDouble(firstReason, secondReason))
                 setError("按保存前配置恢复也失败: $secondReason(会话已停止,再按保存可重试)")
                 return XrRebuildOutcome.FAILED_NO_SESSION
             }
             adoptRebuiltSession(restored)
-            applyStatusMachine.markFailed(
-                gen,
-                "新配置装配失败: $firstReason;已恢复保存前配置,再按保存可重试",
-            )
+            applyStatusMachine.markFailed(gen, kind.rebuildFailRestored(firstReason))
             log("BRAIN: 已按保存前配置恢复会话 context=${currentContextId()}")
             return XrRebuildOutcome.RESTORED_TO_PREVIOUS
         }
@@ -869,20 +909,22 @@ class XrBrainHost(
         // APPLIED 回显(分片4):轮换标记与新上下文 id 随状态透传,设置页状态行
         // 「已生效(新上下文 …)」;身份未变(voice/Key 变化)不带标记
         applyStatusMachine.markApplied(gen, contextRotated, newContextId)
-        log("BRAIN: 新配置已生效 gen=$gen context=${currentContextId()}" +
+        log("BRAIN: ${kind.appliedLabel()}已生效 gen=$gen context=${currentContextId()}" +
             if (contextRotated) "(身份轮换)" else "")
         return XrRebuildOutcome.APPLIED
     }
 
     /** 重建成功收尾:换引用 → 面部驱动重启(FaceDriver 随会话实例重建,必须在
      *  新会话上再 start;开场白不重播——greeted 闸已挡,计划 §6.2「重建 session
-     *  不重复触发」)→ 重挂事件 collector。 */
+     *  不重复触发」)→ 重挂事件 collector → 会话重放(companion 已装配时重放卡
+     *  人设+世界书,分片1;开场白只在 pendingGreeting 延迟激活时补播,同上)。 */
     private fun adoptRebuiltSession(s: AvatarSession) {
         session = s
         s.startFaceDriving()
         eventsJob = scope.launch {
             s.events.collect { event -> onEvent(event) }
         }
+        companionHost?.selectCharacter?.onSessionAvailable(s)
     }
 
     /** buildSession 的抛错版([ContextHandover.handOver] 的 buildNew 要求非 null;
@@ -1296,6 +1338,12 @@ class XrBrainHost(
         appendLine("stores: history=Room(session=${currentContextId()}) " +
             "memory=${if (s?.memoryCoordinator != null) "on" else "off(纯 TTS 会话无检索链)"} " +
             "relationship=${if (s?.relationship != null) "on" else "off"}")
+        // 卡/人物重放可见性(分片1):activeCard=当前激活卡(无=未激活),cards=卡
+        // 库张数,contextId=当前上下文 id(与 stores 行 history 同源,轮换/切换即见)
+        appendLine("card: " + (companionHost?.let { c ->
+            "activeCard=${c.selectCharacter.activeFileValue ?: "无"} " +
+                "cards=${c.cards.cards.size} contextId=${c.contexts.contextId}"
+        } ?: "companion 未接线"))
         val applySt = applyStatusMachine.state.value
         appendLine("apply: phase=${applySt.phase} gen=${applySt.generation}" +
             (applySt.contextId?.let { " contextId=$it" } ?: "") +
@@ -1405,6 +1453,48 @@ data class XrPreApplySnapshot(
  * FAILED_NO_SESSION=恢复也失败,会话已停止(可再按保存重试)。
  */
 enum class XrRebuildOutcome { APPLIED, RESTORED_TO_PREVIOUS, FAILED_NO_SESSION }
+
+/**
+ * 重建动机(评审#10 kind 化:[rebuildSession] 的失败文案与 APPLIED 日志随
+ * kind,不再硬编码 AI 配置语境——上下文切换/人物切换共用同一重建链,「新配置
+ * 装配失败」「再按保存可重试」的措辞只对保存链成立)。
+ */
+enum class XrRebuildKind(private val label: String) {
+
+    /** AI 配置保存链(阶段2 既有路径;文案保持阶段2 原措辞,冒烟证据可比对)。 */
+    AI_CONFIG("AI 配置"),
+
+    /** 上下文切换/新建/删除(分片1 ctx 操作;失败臂还原原上下文)。 */
+    CONTEXT_SWITCH("上下文切换"),
+
+    /** 人物卡激活/切换(分片3 tx 独占消费;本分片仅定义正本)。 */
+    CHARACTER_SWITCH("人物切换"),
+    ;
+
+    /** APPLIED 日志/重建中日志的主体名(AI 配置链保持「新配置」原措辞)。 */
+    fun appliedLabel(): String = if (this == AI_CONFIG) "新配置" else label
+
+    /** build 第一次失败的错误行(setError 上屏)。 */
+    fun rebuildFailBrief(reason: String): String = when (this) {
+        AI_CONFIG -> "新配置重建失败: $reason"
+        else -> "${label}重建失败: $reason"
+    }
+
+    /** 恢复成功后的 FAILED 文案(重试方式随 kind)。 */
+    fun rebuildFailRestored(reason: String): String = when (this) {
+        AI_CONFIG -> "新配置装配失败: $reason;已恢复保存前配置,再按保存可重试"
+        CONTEXT_SWITCH -> "上下文切换重建失败: $reason;已还原原上下文,重新切换可重试"
+        CHARACTER_SWITCH -> "人物切换重建失败: $reason;已恢复原人物与配置,重新切换人物可重试"
+    }
+
+    /** 恢复也失败(会话已停止)的 FAILED 文案。 */
+    fun rebuildFailDouble(reason: String, second: String): String = when (this) {
+        AI_CONFIG ->
+            "新配置装配失败: $reason;按保存前配置恢复也失败: $second(会话已停止,再按保存可重试)"
+        else ->
+            "${label}重建失败: $reason;恢复也失败: $second(会话已停止,稍后重试)"
+    }
+}
 
 /**
  * 晚绑定 AvatarActor 桥(PICO 冒烟 R2:controller=null → FaceDriver/GestureDriver/
