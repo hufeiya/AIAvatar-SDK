@@ -1381,6 +1381,9 @@ class XrBrainHost(
             "activeCard=${c.selectCharacter.activeFileValue ?: "无"} " +
                 "cards=${c.cards.cards.size} contextId=${c.contexts.contextId}"
         } ?: "companion 未接线"))
+        // 人物切换事务行(分片3):tx 机 phase/gen/target=目标卡(装载段附目标模型);
+        // 与 apply 行(共享状态机)同看——事务 PREPARING 段 = apply SAVED + tx preparing
+        appendLine("tx: " + (companionHost?.describeCharTx() ?: "companion 未接线"))
         val applySt = applyStatusMachine.state.value
         appendLine("apply: phase=${applySt.phase} gen=${applySt.generation}" +
             (applySt.contextId?.let { " contextId=$it" } ?: "") +

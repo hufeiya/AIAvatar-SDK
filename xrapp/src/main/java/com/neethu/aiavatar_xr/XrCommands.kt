@@ -28,7 +28,7 @@ import com.neethu.corelib.xr.XrWorldMapping
  * | floor | `<±cm>` | 地面高度偏移**真生效**(XrAvatarMount.applyFloorOffsetCm:碰撞地面重挂+虚拟人根位随移;绝对值口径,重复发送不叠加) |
  * | scale | `<f>` | 等身缩放**真生效**(XrAvatarMount.applyAvatarScale;f=相对标定等身的目标系数,1.0=回到标定;走动中被拒) |
  * | play_anim | `<id>` | VRMA 动画(实现为挂成 idle 循环,见 applyPlayAnim) |
- * | panel | `open/close/toggle/place/state` + 冒烟 `page/form/save/status/probe/ctx` | UI 面板开关/重新放置/状态;冒烟=页导航/表单读写草稿/保存生效链/状态回显/文件选择器探针/上下文族(解析与回显正本 PanelSmokeCmd,分片5/分片1) |
+ * | panel | `open/close/toggle/place/state` + 冒烟 `page/form/save/status/probe/ctx/char` | UI 面板开关/重新放置/状态;冒烟=页导航/表单读写草稿/保存生效链/状态回显/文件选择器探针/上下文族/人物族(解析与回显正本 PanelSmokeCmd,分片5/分片1/分片3) |
  * | opaque | 无 | 诊断 A/B:不透明投影层 ↔ 透视 |
  * | help | 无 | 命令表 |
  *

@@ -1,6 +1,7 @@
 package com.neethu.aiavatar_xr
 
 import android.content.Context
+import android.os.SystemClock
 import com.neethu.avatarcompanion.ai.AiChatPrefs
 import com.neethu.avatarcompanion.ai.llmIdentitySignature
 import com.neethu.avatarcompanion.ai.loadAiPrefs
@@ -11,9 +12,12 @@ import com.neethu.avatarcompanion.card.LorebookLibrary
 import com.neethu.avatarcompanion.usecase.SelectCharacter
 import com.neethu.avatarcompanion.usecase.SelectContext
 import com.neethu.avatarcompanion.usecase.UpdateAiSettings
+import com.neethu.orchestrator.card.CharacterCardStore
+import com.neethu.orchestrator.card.expandCardMacros
 import com.neethu.orchestrator.history.ConversationDatabase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -52,6 +56,13 @@ import kotlinx.coroutines.withContext
  * requestApplySave 认领 → pre-apply 快照 → 落库 → rebuildSession(kind=上下文
  * 切换);**无会话时不认领状态机**(没有 rebuild 可推进,认领必楔死 SAVED),
  * 直接落 Room/翻转上下文态,重建延迟到下次装配。
+ *
+ * 人物切换事务(分片3,评审#1 修订版):[activateCharacter] 走「认领先行 →
+ * pre-tx 快照 → 纯机器校验([XrCharacterTx])→ 缺失模型 AWAIT_CHOICE →
+ * pipeline 装载(PREPARING,成功回调后 voice 才持久)→ rebuildSession
+ * (kind=人物切换)→ activate」全链;任一失败臂按 pre-tx 快照统一还原,
+ * 详见该节各方法 KDoc。取消激活/删除卡 = [deactivateCharacter]/[deleteCharacter]
+ * 直连(不走事务/认领)。
  */
 class XrCompanionHost(
     appContext: Context,
@@ -108,11 +119,15 @@ class XrCompanionHost(
      * 人物卡激活事务用例(共享正本装配,分片1;端口如实直通):
      * - sessionProvider/voiceRestore/currentVoice/speak 按宿主现实接线;音色恢复
      *   **不走** [apply]、不触发重建(音色不在身份签名 = 不轮换,直接落盘);
-     * - modelRestore **终态钉死恒 no-op+日志**:模型切换由分片3 tx 独占(单
-     *   mount 受控卸载/加载),分片1 无卡激活路径该端口不被触发;
+     * - modelRestore **终态钉死恒 no-op+日志**(评审#6,分片3 起恒定):模型
+     *   切换由人物事务执行体([activateCharacter])独占并先行完成——本端口被
+     *   [SelectCharacter.activate] 内部触发(SelectCharacter.kt:100「绑定模型
+     *   ∈knownModels 就恢复」)时,loadGate 此时空闲、真调会二次装载 1-10s+gen
+     *   空转,故恒 no-op:装载成功臂只发生一次(事务 PREPARING 段),activate
+     *   到达时模型已就位;
      * - localize 直通(entry.card;XR 无预置英文卡)、promptOverrideFor/clear
      *   空实现(XR 无提示词编辑 UI,sandbox 独立)、userAlias = Lang.ZH 默认「你」
-     *   (PromptTexts ZH 正本同值)。
+     *   (PromptTexts ZH 正本同值,[USER_ALIAS] 同源)。
      */
     val selectCharacter = SelectCharacter(
         cards = cards,
@@ -125,16 +140,15 @@ class XrCompanionHost(
         },
         currentVoice = { loadAiPrefs(sp).voice },
         modelRestore = { file ->
-            log("COMPANION: 卡绑定模型恢复 no-op(模型切换由分片3 tx 独占)model=$file")
+            log("COMPANION: 卡绑定模型恢复 no-op(模型切换由人物事务 PREPARING 段独占," +
+                "到达此端口时模型已就位;二次装载防再入)model=$file")
         },
-        knownModels = {
-            appContext.assets.list("vrms")?.toList() ?: emptyList()
-        },
+        knownModels = { knownModelFiles() },
         localize = { entry -> entry.card },
         promptOverrideFor = { null },
         clearPromptOverride = { },
         speak = { s, t -> scope.launch { runCatching { s.speak(t) } } },
-        userAlias = { "你" },
+        userAlias = { USER_ALIAS },
     )
 
     init {
@@ -357,6 +371,446 @@ class XrCompanionHost(
         }
     }
 
+    // ── 人物切换事务(分片3;评审#1 认领先行/voice 后置持久/失败臂统一)────────
+
+    /**
+     * 人物切换事务状态机(纯 JVM [XrCharacterTx];执行体在本类,校验输入现读
+     * 各库装配)。与共享状态机的配对不变量:本机在途 ⇒ 共享机 busy——执行体
+     * 每笔事务都先 requestApplySave 认领,故共享机空闲时本机必不在途(接线错误
+     * 的防御臂见 [activateCharacter] 内)。
+     */
+    private val charTx = XrCharacterTx()
+
+    /**
+     * 在途事务的执行面上下文(认领后建立;AWAIT_MODEL_CHOICE 挂起与 PREPARING
+     * 轮询期间保留,任一终态清空)。状态机只载决策面(卡名/候选/目标),快照/
+     * 代次/激活实体在此。
+     */
+    private var charTxContext: CharTxContext? = null
+
+    /** [charTxContext] 的载体(private;执行面字段不出本类)。 */
+    private class CharTxContext(
+        /** 共享状态机认领代次(markApplyFailed / rebuildSession 时序用)。 */
+        val applyGen: Long,
+        /** pre-tx 快照(rebuildSession 穿透用;失败臂的身份还原/内存回指源)。 */
+        val preApply: XrPreApplySnapshot,
+        /** pre-tx 的 AI 配置全量快照(AiChatPrefs 形态,saveAiPrefs 契约口径;
+         *  评审#1 失败臂统一还原源——rebuild 失败臂用它整份回写 SP,voice 写动
+         *  随之还原。与 [preApply].prefs(XrAiPrefs 读模型)同读一份 SP)。 */
+        val preTxPrefs: AiChatPrefs,
+        /** 目标卡(激活实体;activate 的入参)。 */
+        val entry: CharacterCardStore.Entry,
+        /** 解析后绑定音色(null=空绑定沿用全局,不写音色维度)。 */
+        val boundVoice: String?,
+        /** 本事务要切的模型文件名(绑定模型或替代选择;null=无模型维度)。 */
+        var modelFile: String?,
+    )
+
+    /**
+     * 模型切换执行缝(人物事务消费 [XrAvatarPipeline] 的最小面;MainActivity
+     * armModelPipeline 装配后注入,null = 渲染面未就绪/切换链未装配):发起切换
+     * 与读收口状态各一缝,pipeline 的闸序/装配序/回调链不经此改动(分片2 合同
+     * 原样)。收口判据 = [busyReason] 清零(pipeline 状态机 Idle/FellBack),
+     * 成败按 [currentModelFile] 是否已为目标名裁决——pipeline 自身的失败恢复臂
+     * (重载旧模型/兜底默认 VRM)保持分片2 原样,事务只认「目标是否已装载」。
+     */
+    class XrModelSwitchSeam(
+        /** 发起切换(=XrAvatarPipeline.switchTo;返回同步 echo 受理/拒绝)。 */
+        private val switchTo: (assetPath: String) -> String,
+        /** 切换在途拒绝原因(null=收口;pipeline.busyReason)。 */
+        val busyReason: () -> String?,
+        /** 当前装载模型名(=XrAvatarPipeline.describeCurrentModel;透传态为描述文案)。 */
+        val currentModelFile: () -> String,
+    ) {
+        /** 发起切换(转发;调用方在主线程)。 */
+        fun switch(assetPath: String): String = switchTo(assetPath)
+    }
+
+    /** 模型切换执行缝(见 [XrModelSwitchSeam];未装配 = 渲染面未就绪)。 */
+    var modelSwitchSeam: XrModelSwitchSeam? = null
+
+    /**
+     * 激活一张卡 = 人物切换事务入口(`panel char activate <n>` 与分片4 人物页
+     * 共用;方案「评审#1 顺序修正」):
+     * 1. **认领先行**:[XrBrainHost.requestApplySave] 先于一切写动——busy 拒绝
+     *    (SAVED/APPLYING 在途)发生在任何 prefs 写动之前,连发激活的被拒者
+     *    零 prefs 写动;
+     * 2. pre-tx 快照(XrPreApplySnapshot = XrAiPrefs.load+contexts.contextId/
+     *    identitySig,供 rebuildSession 穿透;loadAiPrefs(sp) 的 AiChatPrefs 全量
+     *    快照供失败臂 saveAiPrefs 正本口径回写):全部失败臂的统一还原源;
+     * 3. 校验(纯机器 [XrCharacterTx.validate] 四臂):卡可解析(序号解析天然
+     *    成立)/绑定书∈书库/绑定模型∈knownModels(assets vrms);音色空绑定 =
+     *    沿用全局([XrCharacterTx.resolveBoundVoice]),不算失败。失败臂 =
+     *    共享机 SAVED 阶段 markFailed,零 prefs 写动;
+     * 4. AWAIT_MODEL_CHOICE(绑定模型缺失):挂起事务,候选 = knownModels,
+     *    `char model <n>` 选替代(**仅本次生效,不回写绑定**)/`char cancel`
+     *    取消(同 SAVED 臂);
+     * 5. PREPARING:[XrAvatarPipeline.switchTo] 装载「vrms/绑定模型」,等收口
+     *    (pipeline 状态机 busy 清零)按「当前装载名 == 目标名」判成败。失败
+     *    回调发生在 beginApply 之前 = SAVED 态 → SAVED 失败臂(voice 尚未写,
+     *    零还原;旧模型恢复臂由分片2 pipeline 承担);
+     * 6. **成功回调后 voice 持久**(评审#1 顺序):loadAiPrefs.copy(voice=绑定
+     *    音色非空时)→saveAiPrefs;rebuild 的 buildSession 现读 prefs 即拿到
+     *    (满足时序),SelectCharacter.activate 内的 voiceRestore 因现值已同
+     *    不再重复写;
+     * 7. COMMITTING:rebuildSession(preApply, rotated=false, currentId,
+     *    kind=人物切换)——失败臂 = 阶段2 机制(rebuildSession 内 restoreContextIdentity
+     *    +内存回指 preApply),本侧再补 SP 的 AI 配置键还原(saveAiPrefs(preTxPrefs),
+     *    覆盖第 6 步的 voice 写动);active card 未变(activate 未调);
+     * 8. APPLIED:selectCharacter.activate(entry)(setActive 持久 + 卡人设 +
+     *    lorebooks.applyTo + session.clearHistory 清当前历史 = 手机正本语义,
+     *    非新建 context + 开场白三策略/chooser 意图),字幕显示面与已清历史对齐。
+     *
+     * 无会话不设特殊分支:rebuildSession 对 session=null 的形状 = 直接 build
+     * 新会话(ContextHandover.handOver(null)),失败臂照常回落,事务出口完整。
+     *
+     * @return 完成 echo(调用方上屏/进 lastNotice;同步「已接受」由命令层先回)。
+     */
+    suspend fun activateCharacter(index1: Int): String {
+        // 目标解析(纯读,不触状态):序号越界不认领、不写任何东西
+        val entries = cards.cards
+        val entry = entries.getOrNull(index1 - 1)
+            ?: return XrPanelCharCmd.targetNotFoundEcho("activate", index1, entries.size)
+        // ①认领先行:busy 拒绝先于一切写动
+        if (!brain.requestApplySave()) {
+            return brain.applyStatus.value.busyRejectMessageNeutral("人物切换")
+        }
+        val applyGen = brain.applyStatus.value.generation
+        // ②pre-tx 快照(评审#1 失败臂统一还原源):XrPreApplySnapshot 供 rebuildSession
+        //   穿透(身份还原/内存回指),AiChatPrefs 全量快照供失败臂 saveAiPrefs 正本口径回写
+        val preApply = XrPreApplySnapshot(
+            prefs = XrAiPrefs.load(appContext),
+            contextId = contexts.contextId,
+            identitySig = contexts.identitySig,
+        )
+        val preTxPrefs = loadAiPrefs(sp)
+        // ③校验(纯机器四臂;书缺失/卡不可解析在此臂终结,零 prefs 写动)
+        val binding = bindings.forCard(entry.fileName)
+        val boundVoice = charTx.resolveBoundVoice(binding?.voice)
+        val boundModel = binding?.modelFile?.takeIf { it.isNotBlank() }
+        val validation = charTx.validate(
+            entryResolved = true,
+            boundModel = boundModel,
+            knownModels = knownModelFiles(),
+            boundBook = lorebooks.boundFile(entry.fileName)?.takeIf { it.isNotBlank() },
+            knownBooks = lorebooks.entries.map { it.fileName },
+        )
+        val started = charTx.begin(entry.fileName, validation)
+        if (started == null) {
+            // tx 机 busy 而共享机已认领 = 配对不变量被破坏(防御臂):释放认领,
+            // 如实回显 tx 机现场(正常接线不可达,XrCharacterTxTest 锁 busy 拒绝)
+            val reason = charTx.busyRejectMessage()
+            brain.markApplyFailed(applyGen, "$reason;共享认领已释放")
+            return reason
+        }
+        if (started is XrCharacterTx.State.Failed) {
+            // 校验失败臂(卡不可解析/书缺失):SAVED 阶段 markFailed,零 prefs 写动
+            brain.markApplyFailed(applyGen, started.reason)
+            return XrPanelCharCmd.failedEcho("activate", started.reason)
+        }
+        charTxContext = CharTxContext(
+            applyGen = applyGen,
+            preApply = preApply,
+            preTxPrefs = preTxPrefs,
+            entry = entry,
+            boundVoice = boundVoice,
+            modelFile = if (started is XrCharacterTx.State.AwaitModelChoice) null else boundModel,
+        )
+        return when (started) {
+            is XrCharacterTx.State.AwaitModelChoice ->
+                // 挂起:候选清单回显,等 char model <n> / char cancel 续行
+                XrPanelCharCmd.awaitModelEcho(
+                    entry.card.name, started.missingModel, started.alternatives)
+            is XrCharacterTx.State.Validated -> prepareAndCommit()
+            else -> {
+                // 不可达(begin 只落三态);防御收口释放认领
+                val reason = "事务发起未落预期态(${charTx.describe()})"
+                brain.markApplyFailed(applyGen, reason)
+                XrPanelCharCmd.failedEcho("activate", reason)
+            }
+        }
+    }
+
+    /**
+     * 缺失模型的替代选择(`panel char model <n>`;AWAIT_MODEL_CHOICE 续行):
+     * [index1] = 候选清单序号(**仅本次生效不回写绑定**——绑定正本语义 = 隐式
+     * 记忆,只在用户真改配置时写);null(不带参)= 重列待选候选;选择后从事务
+     * 的 PREPARING 段继续(装载→voice→rebuild→activate,同 [activateCharacter]
+     * 第 5-8 步)。
+     */
+    suspend fun chooseAlternativeModel(index1: Int?): String {
+        val st = charTx.state
+        val ctx = charTxContext
+        if (st !is XrCharacterTx.State.AwaitModelChoice || ctx == null) {
+            return "char model: 无待选模型事务(绑定模型缺失的 activate 才进入候选选择)"
+        }
+        if (index1 == null) {
+            return XrPanelCharCmd.awaitModelEcho(
+                ctx.entry.card.name, st.missingModel, st.alternatives)
+        }
+        val chosen = st.alternatives.getOrNull(index1 - 1)
+            ?: return XrPanelCharCmd.targetNotFoundEcho("model", index1, st.alternatives.size)
+        if (!charTx.chooseReplacement(chosen)) {
+            return "char model: 选择被拒(事务状态已变化: ${charTx.describe()})"
+        }
+        ctx.modelFile = chosen
+        return prepareAndCommit()
+    }
+
+    /**
+     * 取消进行中的人物切换事务(`panel char cancel`):仅校验/选择阶段可达
+     * (纯机器裁决,PREPARING 起装载窗口不可中断=既有 loadGate 语义);取消 =
+     * SAVED 阶段失败臂(零 prefs 写动,认领释放),重试 = 重新 activate。
+     */
+    fun cancelCharacterTx(): String {
+        if (!charTx.cancel()) {
+            return when (charTx.state) {
+                is XrCharacterTx.State.Idle,
+                is XrCharacterTx.State.Applied,
+                is XrCharacterTx.State.Failed,
+                -> "char cancel: 无进行中的人物切换事务"
+                else ->
+                    "char cancel: 当前阶段不可取消(${charTx.describe()};" +
+                        "装载窗口期不可中断,等收口后再试)"
+            }
+        }
+        val ctx = charTxContext
+        if (ctx != null) brain.markApplyFailed(ctx.applyGen, XrCharacterTx.CANCEL_REASON)
+        charTxContext = null
+        return XrCharacterTx.CANCEL_REASON + ";认领已释放,可重新发起"
+    }
+
+    /**
+     * 事务的 PREPARING→COMMITTING→APPLIED 段([activateCharacter]/
+     * [chooseAlternativeModel] 共用续行;失败臂与各步时序见 [activateCharacter]):
+     * 装载收口等待 → voice 持久 → rebuild(kind=人物切换)→ activate。
+     * 入口两形态:Validated(直接激活,先推进 PREPARING)/ Preparing(替代选择
+     * 续行,[chooseReplacement] 已推进)。
+     */
+    private suspend fun prepareAndCommit(): String {
+        val ctx = requireNotNull(charTxContext) { "prepareAndCommit 需在途事务上下文" }
+        val targetModel = ctx.modelFile
+        if (charTx.state is XrCharacterTx.State.Validated) {
+            check(charTx.proceed(targetModel)) { "PREPARING 推进被拒: ${charTx.describe()}" }
+        } else {
+            check(charTx.state is XrCharacterTx.State.Preparing) {
+                "续行入口态异常: ${charTx.describe()}"
+            }
+        }
+        if (targetModel != null) {
+            val seam = modelSwitchSeam
+            if (seam == null) {
+                // 切换链未装配(渲染面未就绪):SAVED 臂释放,零 prefs 写动
+                val reason = "模型切换链未装配(渲染面未就绪;稍后再试)"
+                charTx.fail(reason)
+                brain.markApplyFailed(ctx.applyGen, reason)
+                charTxContext = null
+                return XrPanelCharCmd.failedEcho("activate", reason)
+            }
+            // 发起装载(主线程;窗口期 XR 循环交透视空帧,人物暂隐状态行可见)
+            val asset = "vrms/$targetModel"
+            val echo = seam.switch(asset)
+            log("CHAR-TX: pipeline.switchTo($asset) → $echo")
+            val settle = awaitPipelineSettled(seam, targetModel)
+            if (!settle.first) {
+                // pipeline 失败回调发生在 beginApply 之前 = SAVED 态(评审#2 收口):
+                // SAVED 失败臂释放;voice 尚未写,零还原;旧模型恢复臂归分片2 pipeline
+                charTx.pipelineSettled(mounted = false, reason = settle.second)
+                brain.markApplyFailed(ctx.applyGen, settle.second)
+                charTxContext = null
+                return XrPanelCharCmd.failedEcho("activate", settle.second)
+            }
+        }
+        check(charTx.pipelineSettled(mounted = true)) { "COMMITTING 推进被拒: ${charTx.describe()}" }
+        // 成功回调后 voice 持久(评审#1 顺序;rebuild 的 buildSession 现读 prefs 即拿到)
+        if (ctx.boundVoice != null) {
+            try {
+                saveAiPrefs(sp, loadAiPrefs(sp).copy(voice = ctx.boundVoice))
+                log("CHAR-TX: 卡绑定音色已落盘 voice=${ctx.boundVoice}(装载成功后、rebuild 前)")
+            } catch (t: Throwable) {
+                // SAVED 臂(rebuild 尚未 beginApply):写动可能已部分落盘,按
+                // pre-tx 全量快照回写还原(评审#1 失败臂统一;装载不改 prefs)
+                val reason = "卡绑定音色落盘失败: ${t.message ?: t::class.java.simpleName}"
+                runCatching { saveAiPrefs(sp, ctx.preTxPrefs) }
+                charTx.commitFailed(reason)
+                brain.markApplyFailed(ctx.applyGen, reason)
+                charTxContext = null
+                return XrPanelCharCmd.failedEcho("activate", reason)
+            }
+        }
+        // COMMITTING:rebuild(失败臂 = 阶段2 机制:身份还原+内存回指 preApply)
+        val currentId = contexts.contextId
+        val outcome = brain.rebuildSession(
+            ctx.preApply,
+            contextRotated = false,
+            newContextId = currentId,
+            kind = XrRebuildKind.CHARACTER_SWITCH,
+        )
+        if (outcome != XrRebuildOutcome.APPLIED) {
+            // 评审#1 失败臂统一:voice 写动按 pre-tx 快照还原(镜像 apply 失败臂的
+            // saveAiPrefs(sp, previous) 写法;active card 未变,activate 未调;
+            // 模型无恢复臂——装载已成功,rebuild 失败不卸模型)
+            saveAiPrefs(sp, ctx.preTxPrefs)
+            val reason = brain.applyStatus.value.reason ?: outcome.name
+            charTx.commitFailed("会话重建失败($outcome): $reason")
+            charTxContext = null
+            return XrPanelCharCmd.failedEcho(
+                "activate",
+                "$reason(人物/音色/上下文已按切换前还原" +
+                    (targetModel?.let { ";绑定模型已切换至 $it" } ?: "") +
+                    ",重新激活可重试)",
+            )
+        }
+        // APPLIED:activate 全链(setActive 持久+卡人设+书+清当前历史+开场白三策略)
+        selectCharacter.activate(ctx.entry)
+        check(charTx.committed()) { "APPLIED 推进被拒: ${charTx.describe()}" }
+        charTxContext = null
+        brain.resetSubtitlePanel()
+        return XrPanelCharCmd.activatedEcho(
+            ctx.entry.card.name,
+            targetModel,
+            chooserHintOrNull(),
+        )
+    }
+
+    /**
+     * 等模型装载收口(pipeline 状态机 busy 清零即收口,主线程轮询——轮询只读
+     * pipeline 观测面,不触碰渲染状态;收口成败按「当前装载名 == 目标名」裁决,
+     * 途中 pipeline 自身的失败恢复臂照分片2 原样执行,事务不干预)。
+     *
+     * 超时 = 事务失败(SAVED 臂释放认领):装载链(1-10s 量级×恢复臂至多两程)
+     * 取 60s 上限防楔死;超时后 pipeline 继续自转,结果经 state avatar 行可见。
+     *
+     * @return (mounted, 失败原因)——成功时 second 为空串。
+     */
+    private suspend fun awaitPipelineSettled(
+        seam: XrModelSwitchSeam,
+        targetModel: String,
+    ): Pair<Boolean, String> {
+        val deadline = SystemClock.elapsedRealtime() + CHAR_TX_SWITCH_TIMEOUT_MS
+        while (true) {
+            val busy = seam.busyReason()
+            if (busy == null) {
+                val current = seam.currentModelFile()
+                return if (current == targetModel) {
+                    Pair(true, "")
+                } else {
+                    Pair(
+                        false,
+                        "绑定模型 '$targetModel' 未装载(当前=$current;切换链失败恢复臂已执行," +
+                            "详见 state avatar 行)",
+                    )
+                }
+            }
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                return Pair(
+                    false,
+                    "等待模型装载收口超时(${CHAR_TX_SWITCH_TIMEOUT_MS / 1000}s;" +
+                        "切换链仍在途,结果见 state avatar 行;事务已释放可重试)",
+                )
+            }
+            delay(CHAR_TX_SWITCH_POLL_MS)
+        }
+    }
+
+    /** 开场白待选提示(activate 后 chooser 意图挂起时随成功 echo 附;null=无)。 */
+    private fun chooserHintOrNull(): String? =
+        if (selectCharacter.greetingChooser.value != null) {
+            "开场白待选:char greeting [n] 查看候选并选择"
+        } else {
+            null
+        }
+
+    /**
+     * 取消激活(`panel char deactivate`;直连不走事务):session 存在即
+     * clearCharacterCard+clearHistory+书回退全局;无会话 = 仅状态翻转,后续
+     * 会话不再重放卡(onSessionAvailable else 分支)。busy(保存/重建在途)拒绝
+     * ——clearHistory 类会话触碰与重建链互斥(防御;正常操作窗口不重叠)。
+     */
+    fun deactivateCharacter(): String {
+        if (brain.applyStatus.value.busy) {
+            return brain.applyStatus.value.busyRejectMessageNeutral("取消激活")
+        }
+        if (cards.activeFile == null) {
+            return "char deactivate: 当前无激活卡"
+        }
+        selectCharacter.deactivate()
+        brain.resetSubtitlePanel()
+        return "已取消激活(卡人设清空、当前历史清空、世界书回退全局" +
+            if (brain.session == null) ";无会话,重建延迟到下次装配)" else ")"
+    }
+
+    /**
+     * 删除卡(`panel char delete <n>`;直连不走事务):库删除+绑定/提示词覆盖/
+     * 书绑定引用清理(LorebookLibrary.delete 已清绑定与全局位);删的是激活卡
+     * = 同 [deactivateCharacter] 的会话侧语义。busy 拒绝同上;删非激活卡不动
+     * 字幕显示面。
+     */
+    fun deleteCharacter(index1: Int): String {
+        if (brain.applyStatus.value.busy) {
+            return brain.applyStatus.value.busyRejectMessageNeutral("删除卡")
+        }
+        val entries = cards.cards
+        val entry = entries.getOrNull(index1 - 1)
+            ?: return XrPanelCharCmd.targetNotFoundEcho("delete", index1, entries.size)
+        val wasActive = cards.activeFile == entry.fileName
+        selectCharacter.deleteCard(entry)
+        if (wasActive) brain.resetSubtitlePanel()
+        return "已删除卡「${entry.card.name}」(绑定/书绑定引用一并清理" +
+            if (wasActive) ";删的是激活卡,会话卡人设与当前历史已清空)" else ")"
+    }
+
+    /**
+     * 开场白 chooser 操作(`panel char greeting [n]`):不带参 = 列待选候选
+     * (宏展开后预览);带参 = 按序号选择(展开文本交 [SelectCharacter.chooseGreeting],
+     * 选择记入卡绑定 greetingIndex,P2-3 口径)。无待选意图 = 明示。
+     */
+    fun chooseGreeting(index1: Int?): String {
+        val chooserFile = selectCharacter.greetingChooser.value
+        if (chooserFile == null) {
+            return "char greeting: 无待选开场白(带备选开场白的卡激活时才进入选择)"
+        }
+        val choices = greetingChoices(chooserFile)
+        if (index1 == null) {
+            return XrPanelCharCmd.greetingListEcho(chooserFile, choices)
+        }
+        val chosen = choices.getOrNull(index1 - 1)
+            ?: return XrPanelCharCmd.targetNotFoundEcho("greeting", index1, choices.size)
+        selectCharacter.chooseGreeting(chosen)
+        return XrPanelCharCmd.greetingChosenEcho(index1)
+    }
+
+    /** 开场白候选(宏展开正本 = SelectCharacter.announceGreeting 同口径;1 起)。 */
+    private fun greetingChoices(file: String): List<String> {
+        val entry = cards.cards.firstOrNull { it.fileName == file } ?: return emptyList()
+        val card = entry.card
+        return (listOf(card.firstMessage) + card.alternateGreetings)
+            .map { expandCardMacros(it, card.name, USER_ALIAS).trim() }
+    }
+
+    /** 卡列表行(名称/激活态/绑定 voice·model·book 徽标;[XrPanelCharCmd.listRow] 正本)。 */
+    fun characterRows(): List<String> {
+        val active = cards.activeFile
+        return cards.cards.mapIndexed { i, entry ->
+            val b = bindings.forCard(entry.fileName)
+            XrPanelCharCmd.listRow(
+                index = i + 1,
+                name = entry.card.name,
+                active = entry.fileName == active,
+                voice = charTx.resolveBoundVoice(b?.voice),
+                model = b?.modelFile?.takeIf { it.isNotBlank() },
+                book = lorebooks.boundFile(entry.fileName)?.takeIf { it.isNotBlank() },
+            )
+        }
+    }
+
+    /** tx 状态机一行(XrBrainHost.describeState 的 tx 行;phase/gen/target)。 */
+    fun describeCharTx(): String = charTx.describe()
+
+    /** knownModels 全集(assets vrms;校验门与 SelectCharacter 端口共用一份口径)。 */
+    private fun knownModelFiles(): List<String> =
+        appContext.assets.list("vrms")?.filter { it.isNotBlank() }?.sorted() ?: emptyList()
+
     // ── 上下文读缝(IO 线程取;上下文子页与 ctx 冒烟共用)──────────────────────
 
     /**
@@ -389,5 +843,17 @@ class XrCompanionHost(
     companion object {
         /** 上下文 id 键(SelectContext.kt:14 键名契约;此处只做缺失种子写入)。 */
         private const val CONTEXT_ID_KEY = "ai_context_id"
+
+        /** 开场白宏展开的用户代称(Lang.ZH 默认;PromptTexts ZH 正本同值)。 */
+        private const val USER_ALIAS = "你"
+
+        /**
+         * 人物事务等模型装载收口的超时上限(装载 1-10s 量级 × 恢复臂至多两程,
+         * 取 60s 防事务楔死;超时后 pipeline 继续自转,结果经 state 可见)。
+         */
+        private const val CHAR_TX_SWITCH_TIMEOUT_MS = 60_000L
+
+        /** 装载收口轮询周期(主线程只读 pipeline 观测面,不触碰渲染状态)。 */
+        private const val CHAR_TX_SWITCH_POLL_MS = 150L
     }
 }

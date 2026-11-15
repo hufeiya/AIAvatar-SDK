@@ -48,6 +48,8 @@ enum class PanelFormField(val key: String) {
  * panel status                           页签+草稿摘要+applyStatus 单行(Key 遮罩)
  * panel probe                            文件选择器可达性探针(分片2 实现,解析并入本类)
  * panel ctx <list|new|switch|delete|view> 上下文冒烟族(分片1;首词委托 XrPanelCtxCmd)
+ * panel char <list|activate|deactivate|delete|greeting|model|cancel>
+ *                                        人物冒烟族(分片3;首词委托 XrPanelCharCmd)
  * ```
  */
 sealed class PanelSmokeCmd {
@@ -78,13 +80,22 @@ sealed class PanelSmokeCmd {
      */
     data class Ctx(val op: XrPanelCtxCmd) : PanelSmokeCmd()
 
+    /**
+     * char 人物冒烟族(分片3):[PanelSmokeCmd.parse] 首词 char 委托
+     * [XrPanelCharCmd.parse] 的产物(list/activate/deactivate/delete/greeting/
+     * model/cancel;Usage 已先映射成 [Usage],不进本壳)。执行侧 MainActivity
+     * .charAction 分派:activate 走 XrCompanionHost 人物切换事务执行体,
+     * deactivate/delete/greeting 直连 SelectCharacter(分片4 人物页同一条缝)。
+     */
+    data class Char(val op: XrPanelCharCmd) : PanelSmokeCmd()
+
     /** 白名单外/参数缺失:拒绝(message=具体原因,回显经 [Companion.usageEcho])。 */
     data class Usage(val message: String) : PanelSmokeCmd()
 
     companion object {
 
         /** 冒烟子命令白名单正本(XrCommands 路由与测试对拍;不含阶段0 五个子命令)。 */
-        val SUBS = setOf("page", "form", "save", "status", "probe", "ctx")
+        val SUBS = setOf("page", "form", "save", "status", "probe", "ctx", "char")
 
         /** 词切分([echoSafe] 数词用;连续空白合一)。 */
         private val whitespace = Regex("\\s+")
@@ -94,14 +105,14 @@ sealed class PanelSmokeCmd {
          * XrCommands.printHelp/PanelSmokeCmdTest 三方同口径,防止两处漂移)。
          */
         const val PANEL_SUBS_TEXT =
-            "open/close/toggle/place/state/page/form/save/status/probe/ctx"
+            "open/close/toggle/place/state/page/form/save/status/probe/ctx/char"
 
         /** 冒烟子命令用法文案正本(白名单外拒绝回显的正文;测试锁定)。 */
         const val USAGE =
             "用法 panel page <0-3|对话|人物|动作|设置> | " +
                 "form get <provider|model|baseUrl|key|voice> | " +
                 "form set <字段> <值> | save | status | probe | " +
-                XrPanelCtxCmd.USAGE
+                XrPanelCtxCmd.USAGE + " | " + XrPanelCharCmd.USAGE
 
         /**
          * 用法错误回显的 token 遮罩阈值:首个词 ≥ 此长度视为形似密钥(Key/粘贴
@@ -153,6 +164,11 @@ sealed class PanelSmokeCmd {
                 "ctx" -> when (val c = XrPanelCtxCmd.parse(rest)) {
                     is XrPanelCtxCmd.Usage -> Usage(c.message)
                     else -> Ctx(c)
+                }
+                // char 人物冒烟族(分片3):整段余行委托 XrPanelCharCmd,Usage 先映射
+                "char" -> when (val c = XrPanelCharCmd.parse(rest)) {
+                    is XrPanelCharCmd.Usage -> Usage(c.message)
+                    else -> Char(c)
                 }
                 else -> Usage("未知子命令 '${echoSafe(arg)}'")
             }

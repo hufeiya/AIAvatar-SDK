@@ -62,7 +62,8 @@ class MainActivity : Activity() {
     // ── 大脑/交互/命令(任务 1-4)─────────────────────────────────────────────
     private var brainHost: XrBrainHost? = null
 
-    /** companion 用例装配(分片4:保存生效链入口 XrCompanionHost.apply 的持有方)。 */
+    /** companion 用例装配(分片4:保存生效链入口 XrCompanionHost.apply 的持有方;
+     *  分片3:人物切换事务执行体与模型装载缝 XrCompanionHost.modelSwitchSeam 的持有方)。 */
     private var companionHost: XrCompanionHost? = null
 
     private var interaction: XrInteraction? = null
@@ -492,8 +493,15 @@ class MainActivity : Activity() {
         commands?.describeModel = { pipeline.describeCurrentModel() }
         commands?.describeSwitchState = { pipeline.describeSwitchState() }
         commands?.mountBusy = { modelPipeline?.busyReason() }
+        // 分片3:人物切换事务的模型装载缝(tx 经此发起 switchTo 并观察收口,
+        // pipeline 的闸序/装配序/回调链不经此改动,分片2 合同原样)
+        companionHost?.modelSwitchSeam = XrCompanionHost.XrModelSwitchSeam(
+            switchTo = { asset -> pipeline.switchTo(asset) },
+            busyReason = { pipeline.busyReason() },
+            currentModelFile = { pipeline.describeCurrentModel() },
+        )
         Log.i(TAG, "MODEL-PIPELINE: 装配完成(current=${pipeline.describeCurrentModel()}; " +
-            "XR_CMD load_model 切换链就绪)")
+            "XR_CMD load_model 切换链就绪;char tx 装载缝已接)")
     }
 
     /**
@@ -598,8 +606,9 @@ class MainActivity : Activity() {
      * .parse]、回显构造在其 companion——page/form/save/status 走 [UiPanel] 冒烟
      * 入口(form/save 与手指编辑同一条草稿数据路径),probe 走分片2 探针实现
      * (解析并入同一对象统一收口),ctx 走 [contextAction](分片1:读走 IO 读缝、
-     * 写走认领+重建链;同步回显只报接受,完成结果异步回显——与 save 的异步
-     * 提交同款口径)。
+     * 写走认领+重建链),char 走 [charAction](分片3:activate 走人物切换事务
+     * 执行体,deactivate/delete/greeting 直连 SelectCharacter);同步回显只报
+     * 接受,完成结果异步回显——与 save 的异步提交同款口径。
      */
     private fun panelSmokeControl(arg: String): String {
         val p = uiPanel ?: return PanelSmokeCmd.notReadyEcho("面板")
@@ -626,7 +635,41 @@ class MainActivity : Activity() {
                 }
                 XrPanelCtxCmd.acceptedEcho(cmd.op.op)
             }
+            is PanelSmokeCmd.Char -> {
+                mainScope.launch {
+                    val echo = charAction(cmd.op)
+                    Log.i(TAG, "XR_CMD: panel: $echo")
+                    brainHost?.notice(echo)
+                }
+                XrPanelCharCmd.acceptedEcho(cmd.op.op)
+            }
             is PanelSmokeCmd.Usage -> PanelSmokeCmd.usageEcho(cmd.message)
+        }
+    }
+
+    // ── 人物冒烟族分派缝(分片3;char 命令与分片4 人物页共用同一执行面)────────
+
+    /**
+     * char 命令执行(list/activate/deactivate/delete/greeting/model/cancel):
+     * 读 = [XrCompanionHost.characterRows](内存读);activate = 人物切换事务执行体
+     * (认领先行,PREPARING 段经模型装载缝等收口,见 [XrCompanionHost
+     * .activateCharacter]);model = 缺失模型替代选择(事务续行);cancel 仅校验/
+     * 选择阶段可达;deactivate/delete/greeting 直连 SelectCharacter。
+     *
+     * @return 完成 echo(多行列表/候选行含在文本内;调用方回显到 logcat/lastNotice)。
+     */
+    private suspend fun charAction(cmd: XrPanelCharCmd): String {
+        val companion = companionHost
+            ?: return "char: companion 未接线(用例装配未完成)"
+        return when (cmd) {
+            XrPanelCharCmd.List -> XrPanelCharCmd.listEcho(companion.characterRows())
+            is XrPanelCharCmd.Activate -> companion.activateCharacter(cmd.index)
+            XrPanelCharCmd.Deactivate -> companion.deactivateCharacter()
+            is XrPanelCharCmd.Delete -> companion.deleteCharacter(cmd.index)
+            is XrPanelCharCmd.Greeting -> companion.chooseGreeting(cmd.index)
+            is XrPanelCharCmd.Model -> companion.chooseAlternativeModel(cmd.index)
+            XrPanelCharCmd.Cancel -> companion.cancelCharacterTx()
+            is XrPanelCharCmd.Usage -> PanelSmokeCmd.usageEcho(cmd.message)
         }
     }
 

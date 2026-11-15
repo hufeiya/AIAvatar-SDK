@@ -60,6 +60,30 @@ class PanelSmokeCmdTest {
         assertEquals(PanelSmokeCmd.Ctx(XrPanelCtxCmd.List), PanelSmokeCmd.parse("CTX list"))
     }
 
+    // ── char 委托路由(分片3):首词 char 整段余行委托 XrPanelCharCmd ─────────────
+
+    @Test
+    fun `parse delegates char family to XrPanelCharCmd`() {
+        assertEquals(PanelSmokeCmd.Char(XrPanelCharCmd.List), PanelSmokeCmd.parse("char list"))
+        assertEquals(
+            "序号原样进命令对象(执行侧按最新列表序号解析,不缓存)",
+            PanelSmokeCmd.Char(XrPanelCharCmd.Activate(2)),
+            PanelSmokeCmd.parse("char activate 2"))
+        assertEquals(PanelSmokeCmd.Char(XrPanelCharCmd.Deactivate), PanelSmokeCmd.parse("char deactivate"))
+        assertEquals(PanelSmokeCmd.Char(XrPanelCharCmd.Delete(3)), PanelSmokeCmd.parse("char delete 3"))
+        assertEquals(
+            "不带参 greeting/model = 重列(null 序号,解析正本 XrPanelCharCmd)",
+            PanelSmokeCmd.Char(XrPanelCharCmd.Greeting(null)),
+            PanelSmokeCmd.parse("char greeting"))
+        assertEquals(PanelSmokeCmd.Char(XrPanelCharCmd.Model(1)), PanelSmokeCmd.parse("char model 1"))
+        assertEquals(PanelSmokeCmd.Char(XrPanelCharCmd.Cancel), PanelSmokeCmd.parse("char cancel"))
+        // char 段内的用法错误映射成本类 Usage(回显统一走 usageEcho)
+        assertIsUsage("char 段内缺参映射 Usage", PanelSmokeCmd.parse("char activate"))
+        assertIsUsage("char 段内白名单外映射 Usage", PanelSmokeCmd.parse("char bogus"))
+        // 子命令大小写不敏感
+        assertEquals(PanelSmokeCmd.Char(XrPanelCharCmd.List), PanelSmokeCmd.parse("CHAR list"))
+    }
+
     @Test
     fun `parse rejects blank unknown subs and extra args`() {
         assertIsUsage(PanelSmokeCmd.parse(""))
@@ -319,7 +343,7 @@ class PanelSmokeCmdTest {
         val helpSubs = PanelSmokeCmd.PANEL_SUBS_TEXT.split("/")
         assertEquals("help 一段文案与白名单一一对应(任一正本漂移即红)",
             stage0 + PanelSmokeCmd.SUBS, helpSubs.toSet())
-        assertEquals("十一个子命令不重不漏(阶段2 十个 + 分片1 ctx)", 11, helpSubs.size)
+        assertEquals("十二个子命令不重不漏(阶段2 十个 + 分片1 ctx + 分片3 char)", 12, helpSubs.size)
         for (sub in PanelSmokeCmd.SUBS) {
             assertTrue("用法文案覆盖冒烟子命令 $sub", PanelSmokeCmd.USAGE.contains(sub))
         }
