@@ -1,10 +1,10 @@
 # XR 阶段 3 结题报告:人物卡、世界书与上下文
 
-> 2026-11-15 完成。实施设计 [xr-app-feature-port-plan.md](xr-app-feature-port-plan.md)(§6.2/§6.3、§7 阶段 3 行),上游结题报告 [xr-stage2-panel-navigation.md](xr-stage2-panel-navigation.md)。本文是阶段 3(上下文装配底座、模型装卸、人物切换事务、人物页/世界书页 UI、卡与书导入、冒烟命令族)的施工与验收结题记录:五个分片(`b8b082465`→`553575686`)加一轮评审修复(`caed51878`)。自动化门禁全绿(收片时全量实跑 221/221,§3.1);**真机冒烟 blocked——设备 PA8110MGGC170339G 整个验收窗口不可达**,复跑清单与夹具已备齐待设备恢复补跑(§3.2),内存峰值等真机数字零测得(§3.2 末)。佩戴验收全部待人工(§5)。文中分片级门禁结果为施工期实测记录的转述,全量单测为本文档落档当日实跑(命令与计数见 §3.1),其余未跑/未验项逐处如实标注。
+> 2026-11-15 完成。实施设计 [xr-app-feature-port-plan.md](xr-app-feature-port-plan.md)(§6.2/§6.3、§7 阶段 3 行),上游结题报告 [xr-stage2-panel-navigation.md](xr-stage2-panel-navigation.md)。本文是阶段 3(上下文装配底座、模型装卸、人物切换事务、人物页/世界书页 UI、卡与书导入、冒烟命令族)的施工与验收结题记录:五个分片(`b8b082465`→`553575686`)加一轮评审修复(`caed51878`)。自动化门禁全绿(收片时全量实跑 221/221,§3.1);**真机冒烟初轮 blocked——设备 PA8110MGGC170339G 整个验收窗口不可达**(§3.2);**同日设备恢复后按复跑清单补跑完成,真机半边全过,另修两项冒烟期真缺陷(`fff630d0e`/`b939df0f5`),详见 §8**。佩戴验收全部待人工(§5)。文中分片级门禁结果为施工期实测记录的转述,全量单测为本文档落档当日实跑(命令与计数见 §3.1),其余未跑/未验项逐处如实标注。
 
 ## 1. 结论
 
-计划 §7 阶段 3 出口「两个人物及两个上下文反复切换、重启和缺失资源回退;书优先级正确」:**代码与 JVM 层全部落地,出口判据的真机半边(切换/重启/回退/优先级四项)因设备不可达零执行,阶段不能据此判全过**。已坐实的部分:人物切换事务按 §6.2 四步语义实现并由 XrCharacterTxTest 17 例锁定状态机转移(校验四臂/认领先行/voice 后置持久/各失败臂统一);书应用链「总开关→卡绑定>全局」口径由 XrPanelLoreCmdTest 24 例锁回显正本;卡/书导入仲裁按评审定夺收进唯一分流缝;模型装卸机制三层闸+代次由 XrModelSwitcherTest 12 例锁定。评审发现 13 条(5 medium+8 low),`caed51878` 修复 4 条 medium,余 1 条 medium unconfirmed+8 条 low 登记遗留(§7)。真机补跑前,本阶段的验收判定为「施工完成、自动化门禁绿、真机冒烟 blocked、佩戴验收待人工」。
+计划 §7 阶段 3 出口「两个人物及两个上下文反复切换、重启和缺失资源回退;书优先级正确」:**代码与 JVM 层全部落地;初轮真机冒烟因设备不可达 blocked,同日设备恢复后按复跑清单补跑完成——双人物切换/双上下文切换/重启恢复/缺失资源回退/书优先级五项真机全过,出口判据达成**(结果矩阵与两项冒烟期修复见 §8:异步装配 Filament 线程契约 SIGABRT `fff630d0e`、世界书 selective 空次键 `b939df0f5`)。已坐实的部分:人物切换事务按 §6.2 四步语义实现并由 XrCharacterTxTest 17 例锁定状态机转移(校验四臂/认领先行/voice 后置持久/各失败臂统一);书应用链「总开关→卡绑定>全局」口径由 XrPanelLoreCmdTest 24 例锁回显正本;卡/书导入仲裁按评审定夺收进唯一分流缝;模型装卸机制三层闸+代次由 XrModelSwitcherTest 12 例锁定。评审发现 13 条(5 medium+8 low),`caed51878` 修复 4 条 medium,余 1 条 medium unconfirmed+8 条 low 登记遗留(§7)。本阶段验收判定:「施工完成、自动化门禁绿、真机冒烟补跑全过(§8)、佩戴验收待人工」。
 
 ## 2. 施工记录(分片与提交)
 
@@ -120,3 +120,47 @@ APK=xrapp-debug.apk(2026-11-15 12:17,79,343,025B,含评审修复)在位未安装
 - **状态行语义收口点名**:遗留#7(保存失败臂不还原卡绑定音色)与#8(状态行语义渗漏)建议与阶段 4 拟人感页表单落地同批收口——拟人感是「可热应用」类配置,会引入第三类写入者,快照 previous 语义与状态行归属届时一并理清。
 - **评审遗留 9 条**(§7 清单)不阻塞阶段 4 开工,但#2(同卡激活边界)在阶段 4 动作表情页若复用 activate 链须先知。
 - 分片纪律/门禁/提交节奏沿用;UiPanel 五页树、XrCommands 冒烟命令白名单(help 正本自动跟)、describeState 行族(card/tx/lore)均已就位,阶段 4 增量走同一正本体系。
+
+## 8. 真机冒烟补跑结果(2026-11-15 设备恢复,§3.2 复跑清单执行)
+
+> 设备 PA8110MGGC170339G 当日插回 USB 后按 out/xr-s0/xr-stage3-smoke-replay.md 全程重放(logcat 全程录制 out/xr-s0/stage3-live-logcat.txt)。**先修两项冒烟期真缺陷再跑通**(§8.1),修后全项通过(§8.2);Key 明文全程零命中(§8.4)。
+
+### 8.1 补跑期修复(两项,均有 commit)
+
+1. **启动即崩(高)**:`fff630d0e`——`XR_BACKGROUND_LOAD=true` 默认下首次真机启动 SIGABRT:gltfio `ResourceLoader.asyncBeginLoad` 经引擎 JobSystem 提交解码任务,Filament 1.68.3 对非引擎线程 panic「This thread has not been adopted」(FEngine getState:334,AvatarXR-Load 线程;同线程 destroyModel/createAsset 均通过——引擎 API 是命令队列,唯 JobSystem 用户不可越线程,公开 API 无线程收养入口)。修法:`loadAvatarFromAssetsAsync` 保留门控与回调契约,加载段改主线程 Handler 排队执行,`XR_BACKGROUND_LOAD` 默认回退 false(注释落取证);两处窗口合同注释随语义修正。**后台 GL 加载与「加载窗口透视保节拍」的用户价值在 1.68.3 上不可兼得,留给 Filament 升级后重估**。
+2. **导入 ST 世界书全哑火(产品 bug,双端同源)**:`b939df0f5`——`LorebookMatcher.matches` 把「selective=true 且 keysecondary 空」实现成永不命中,而 ST UI 默认导出正是该形态;ST 语义=无次键回落仅主键判定。补正反两例回归测试;修后真机注入 lore=68ch(§8.2-书3)。手机端同一 orchestrator 模块,同批受益。
+
+### 8.2 结果矩阵(修后全过)
+
+| 复跑项 | 结果 | 关键证据(logcat) |
+|---|---|---|
+| 导入 2 正卡+1 坏卡 | ✅ | 岁岁/Gloria 入库(共 2 张);坏卡「不是可解析的角色卡或世界书(卡/书解析均失败)(文件留置收件箱)」 |
+| 激活卡A+开场白 | ✅ | 事务 gen=2 重建,回显「卡人设+世界书+清当前历史」,TTS 开口「客官,里边请~」(单开场白自动播) |
+| send_chat 人设应答 | ✅ | LLM(Qwen3-VL-32B,卡音色绑定生效切 SILICONFLOW)以岁岁人设第一人称应答,多句 TTS |
+| 切卡B/切回A+清历史 | ✅ | 切后 ctx view「暂无历史消息」;回切后再清;多开场白卡走「开场白待选:char greeting [n]」chooser |
+| 缺失模型回退 | ✅ | 绑 Nonexistent_Model_Smoke.vrm 激活→「不在可用清单;候选:1.… 2.…;char model <n> 选替代(仅本次生效,不回写绑定)或 char cancel」,不静默换人 |
+| 替代模型换装 | ✅ | `char model 2`→loadAvatar OK k=1.1037+「模型已切换:…(人物回到面前,透视节拍无中断)」,事务带模型完成 |
+| 内存峰值 | ✅ | Native Heap:基线 62516KB→同模型双卡切换 64952KB(+2.4MB)→换装 Doubao 70532KB(+5.6MB,单模型常驻,无泄漏迹象) |
+| 书导入即生效(caed51878 修复的真机实证) | ✅ | 「已导入世界书…已绑定激活卡(岁岁…)」+「LORE: 已热应用会话(lorebook=true enabled=true)」 |
+| 书优先级(卡绑定>全局) | ✅ | key 聊天→REQUEST lore=68ch,仅含 CARD-BOOK-CONTENT-B2,全局内容缺席 |
+| 总开关 off/on | ✅ | off→lore=0ch 零注入;on→B2 再注入 |
+| 删除绑定书+引用清理 | ✅ | 删绑定书→后续请求回落全局书(GLOBAL-BOOK-CONTENT-A1,lore=71ch),B2 消失;lore 行卡绑定=无 |
+| 双上下文+历史隔离 | ✅ | ctx new×2;B 上下文 REQUEST history=2 仅 B 轮;ctx view 按上下文分别 1 条/3 条 |
+| 重启全量恢复 | ✅ | contextId=56f63340/activeCard=岁岁/cards=2/lore(1 本全局,卡绑定=无)/memory=on 全部持久 |
+| Key 遮罩 | ✅ | `form get key`→「已配置(长度 51,尾 2 位:…ac)」 |
+
+观测注记(非缺陷):双上下文互问名字时答案受**长期记忆全局共享**干扰(两轮 remember 的身份行都进提示词)——CompanionStores 记忆跨上下文为阶段 2 已声明设计,历史隔离本身以 ctx view/REQUEST history 计数取证,不受影响。复跑清单 §3 的「lore enable off 2」预期有误:冒烟命令 `lore enable` 只有总开关无索引参数,per-book 开关走页 UI(实测用法错误回显同时验证了 `echoSafe` 脱敏在真实路径生效)。
+
+### 8.3 补跑期设备态坑(阶段 4 冒烟前必读)
+
+1. **pm clear 会吊销运行时权限→PICO VR 权限框(VrGrantPermissionsActivity)成为隐形幽灵任务**:无人佩戴无法点授权,对话框压在任务顶,后续所有 `am start` 被「投递给已存在的 top-most 实例」吞掉,进程永不孵化且无任何崩溃日志(`am start -W` 仍报 Status: ok/TotalTime: 0)。判别=`am stack list` 看 taskId 的 topActivity 是否 permissioncontroller;解法=`pm grant` + `am stack remove <taskId>`。**冒烟前 pm clear 后必须先 `pm grant android.permission.RECORD_AUDIO`**。
+2. **Asleep 窗口内 `am start` 被静默吞**(系统受理但不孵化进程);keep-awake.sh 唤醒后会 `am start` 拉起目标组件——**看门狗可能把崩溃中的应用反复拉起**(13:50 的第三次 native crash 即重装前的旧包被它唤醒拉起)。改 APK 后建议 force-stop 看门狗或确认其目标为新包。
+3. adb 多词引号坑两次复发:`--es cmd "panel char list"` 在经 adb shell 转发时引号被剥(intent 落成 `pkg=char`),必须内外双引号/嵌套引号;`run-as sh -c 'cat > path'` 同理,重定向须留在远端引号层内。
+
+### 8.4 Key 明文终扫
+
+六把 Key(secret.properties 全量)对全程 logcat 录制文件逐一检索:0 命中;`sk-…|ark-…` 形态兜底扫描:0 命中。caed51878 的 echoSafe 在真实用法错误回显路径现场验证(余段不回显)。
+
+### 8.5 阶段判定更新
+
+阶段 3 出口五项真机判据全过(§8.2),验收判定更新为「施工完成+门禁绿+真机冒烟全过+佩戴验收待人工」。佩戴清单(§5)不变,待用户佩戴窗口执行;阶段 4(拟人感/动作表情)按 §7 衔接开工,§7「真机债先行」一条已由本节清偿。
