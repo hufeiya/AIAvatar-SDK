@@ -64,6 +64,7 @@ class UiPanelSettingsPage(
     private var providerEcho: TextView? = null
     private var modelEcho: TextView? = null
     private var voiceEcho: TextView? = null
+    private var voiceHintView: TextView? = null
     private var modelCycleRow: View? = null
     private var customModelRow: View? = null
     private var baseUrlRow: View? = null
@@ -166,7 +167,7 @@ class UiPanelSettingsPage(
         keyEchoView = keyEcho
         list.addView(keyEcho)
 
-        // ── 音色(‹ › 循环;留空=默认)───────────────────────────────────────
+        // ── 音色(‹ › 循环;留空=默认;清单按解析后 TTS 服务商出,与手机正本同口径)──
         list.addView(sectionTitle("音色"))
         val voiceRow = LinearLayout(themed).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -178,7 +179,10 @@ class UiPanelSettingsPage(
         voiceRow.addView(cycleButton("‹") { mutate { state?.cycleVoice(-1) } })
         voiceRow.addView(cycleButton("›") { mutate { state?.cycleVoice(1) } })
         list.addView(voiceRow, rowParams())
-        list.addView(hint("‹ › 循环音色清单(存储值带服务商前缀);留空=默认音色"))
+        // 提示行内容随草稿的 TTS 服务商/引擎变(refresh 统一刷;建树期占位)
+        val voiceHintRow = hint("")
+        voiceHintView = voiceHintRow
+        list.addView(voiceHintRow)
 
         // ── 保存并生效(分片4 接线):整份提交草稿 → [onSave] → XrCompanionHost
         //    .apply(next, previous);busy(SAVED/APPLYING)期间禁用([onApplyStatus])──
@@ -270,6 +274,7 @@ class UiPanelSettingsPage(
         providerEcho?.text = s.providerDisplay
         modelEcho?.text = s.llmModelDisplay
         voiceEcho?.text = s.voiceDisplay
+        voiceHintView?.text = s.voiceHint
         modelCycleRow?.visibility = if (s.llmModelKeyboardInput) View.GONE else View.VISIBLE
         customModelRow?.visibility = if (s.llmModelKeyboardInput) View.VISIBLE else View.GONE
         baseUrlRow?.visibility = if (s.customBaseUrlVisible) View.VISIBLE else View.GONE

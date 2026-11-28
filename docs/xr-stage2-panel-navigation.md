@@ -79,7 +79,7 @@ APK=xrapp-debug.apk(0.1.0-s0,versionCode 1,构建于 11-15 02:11,与评审修复
 
 **评审未修低危四条**(`ee0736391` 修六条;余四条评审核实属实、未改):
 
-1. 音色循环清单按表单的 LLM 服务商拼引用(SettingsFormState.kt:121),手机正本按解析后 TTS 服务商出清单;ttsSameProvider=false(仅手机端可设)时 XR 循环出的音色在 TTS 解析处全部落回默认,数据格式(composeVoiceRef 完整引用)不破坏——阶段 3+ 若 XR 侧开放 ttsSameProvider 须先收敛清单来源。
+1. ~~音色循环清单按表单的 LLM 服务商拼引用~~ **已修(2026-11-28,随火山音色全量放开)**:SettingsFormState 清单来源收敛为解析后 TTS 服务商(EDGE 引擎回落 EdgeTtsCatalog),与手机正本同口径;LLM=DeepSeek+TTS=火山组合可循环官方 2.0 全量 91 音色,SettingsFormStateTest 两例锁定。
 2. XrAiPrefs.kt:13 类 KDoc「AI 配置键 XR 侧只读不写(头显无设置页)」已被本阶段证伪(XR 设置页经 apply→saveAiPrefs 全量写 AI 配置键),契约注释失真未更新,易误导后续按「XR 永不写」做的迁移/对拍判断。
 3. rebuildSession 在 beginApply 认领(APPLYING)之后、try 之前的段(prefs 重取/recorder.cancel/fsm.abort/撤 Job)无异常兜底——try 仅包 handOver(XrBrainHost.kt:829),前段抛出会让状态机永久卡在 APPLYING(busy 拒绝一切后续保存直到重启);当前无 CoroutineExceptionHandler,实际表现为未捕获协程异常直接崩。
 4. APPLYING 期间编辑框未禁用(UiPanelSettingsPage 仅禁保存按钮,:229-230):窗口内输入写旧草稿对象,APPLIED 到达时 reloadDraft+refresh 把编辑框内容吸附到已存配置,窗口内按键静默丢失。

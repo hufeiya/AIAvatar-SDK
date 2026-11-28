@@ -330,8 +330,9 @@ talkshow_topic_pool              // 兜底话题 json（可空,用 assets 默认
 - `persona` = 人设 system prompt；`context` = 开场语境（直播间主题、今天聊什么、开场白
   素材），OPENING 阶段作为首轮 LEAD 的 user 上下文注入。
 - 模型/音色下拉沿用现有组件：`SettingsModelDropdownRow`（实时拉 `/models`）+
-  火山音色目录（`ChatProviders.kt:71-101`，9 音色；豆包默认女声 `zh_female_vv_uranus_bigtts`、
-  大肥鱼默认男声 `zh_male_m191_uranus_bigtts`；**目录外音色会被静默换默认**，下拉限制可选集）。
+  火山音色目录（`ChatProviders.kt`，2026-11-28 起官方 2.0 全量 91 音色，原辩论厅
+  9 音色手工子集已放开；豆包默认女声 `zh_female_vv_uranus_bigtts`、
+  大肥鱼默认男声 `zh_male_m191_uranus_bigtts` 仍可解析；**目录外音色会被静默换默认**，下拉限制可选集）。
 
 ### 10.2 UI 形态
 

@@ -3,7 +3,10 @@ package com.neethu.aiavatar_xr
 import com.neethu.avatarcompanion.ai.AiChatPrefs
 import com.neethu.avatarcompanion.ai.AiProvider
 import com.neethu.avatarcompanion.ai.resolveLlmModel
+import com.neethu.orchestrator.facade.EdgeTtsCatalog
+import com.neethu.orchestrator.facade.TtsEngine
 import com.neethu.orchestrator.facade.composeVoiceRef
+import com.neethu.orchestrator.facade.voiceDisplayName
 
 /**
  * XR 设置页 AI 表单的草稿状态(阶段2 分片3;docs/xr-app-feature-port-plan.md
@@ -19,7 +22,12 @@ import com.neethu.orchestrator.facade.composeVoiceRef
  *   [AiProvider.llmKeyHint]),编辑前值来自 loadAiPrefs 快照([base]);切
  *   服务商即按新商重载既有 Key,旧商未保存的输入不跟随(显式语义,见
  *   [cycleProvider]);
- * - voice:[AiProvider.voices] 循环(composeVoiceRef 拼存储引用)+「留空=默认」项。
+ * - voice:按**解析后 TTS 服务商**出清单循环(与手机正本同口径:EDGE 引擎=
+ *   EdgeTtsCatalog,其余=[AiProvider.voices] 经 composeVoiceRef 拼存储引用)
+ *   +「留空=默认」项;火山清单=官方 2.0 全量 91 音色,显示名走官方名称表
+ *   (voiceDisplayName)。历史坑(阶段2 报告 §遗留):原按表单 LLM 服务商出
+ *   清单,ttsSameProvider=false 时循环出的音色在 TTS 解析处全部落回默认——
+ *   本版收敛清单来源,LLM=DeepSeek+TTS=火山这类组合不再「无可选音色」。
  *
  * 提交契约:[mergeInto] 把五字段覆盖到 base 产出整份 AiChatPrefs 交
  * UpdateAiSettings 全量落盘(其余 ~20 个工具开关等字段逐位保留 base);
@@ -118,7 +126,7 @@ class SettingsFormState private constructor(
 
     /** 音色循环选项(首项空串=留空默认;存储引用经 composeVoiceRef 拼前缀)。 */
     val voiceOptions: List<String>
-        get() = listOf("") + provider.voices.map { composeVoiceRef(provider.sdk, it) }
+        get() = listOf("") + ttsVoiceCatalog.map { composeVoiceRef(ttsCatalogProvider.sdk, it) }
 
     /** 音色循环(越界回绕;现值不在清单时按方向落首/尾,不卡死)。 */
     fun cycleVoice(step: Int) {
@@ -153,9 +161,45 @@ class SettingsFormState private constructor(
             else -> if (llmModel.isBlank()) "留空=默认" else resolveLlmModel(provider, llmModel)
         }
 
-    /** 音色回显(剥前缀短名;存储原值,清单外残留也如实显示,首按 ‹ › 归位)。 */
+    /** 音色回显(剥前缀短名/火山出官方名称;存储原值,清单外残留也如实显示)。 */
     val voiceDisplay: String
-        get() = if (voice.isBlank()) "留空=默认" else provider.voiceLabel(voice)
+        get() = if (voice.isBlank()) "留空=默认" else ttsVoiceDisplay(voice)
+
+    // ── 音色清单来源(构造期按 [base] 快照钉死;与手机正本 ttsProviderResolved 同口径)──
+
+    /**
+     * 音色清单来源服务商 = base 的解析后 TTS 服务商(不是表单大模型服务商):
+     * 实际合成走的就是这个商(XrBrainHost buildTtsConfig 同源),清单照它出才能
+     * 选一个「真能生效」的音色;火山 2.0 官方 91 音色即在此口径下循环可选。
+     */
+    private val ttsCatalogProvider: AiProvider = base.ttsProviderResolved
+
+    /**
+     * 音色清单本体:EDGE 引擎=Edge 免费目录(手机端同款),OpenAI 兼容=解析后
+     * TTS 服务商的静态清单(火山=官方 2.0 全量 91 音色)。跨商残留的存储值
+     * 不入清单但如实回显(见 [voiceDisplay]),合成处 resolveSessionVoice/
+     * resolveEdgeVoice 会落回默认——与手机端存储单值跨引擎共享的语义一致。
+     */
+    private val ttsVoiceCatalog: List<String> =
+        if (base.ttsEngineResolved == TtsEngine.EDGE) EdgeTtsCatalog.voices.map { it.first }
+        else ttsCatalogProvider.voices
+
+    /** 音色显示名:EDGE=Edge 目录名,其余=服务商口径(火山出官方名称)。 */
+    private fun ttsVoiceDisplay(ref: String): String =
+        if (base.ttsEngineResolved == TtsEngine.EDGE) {
+            val id = ref.substringAfterLast(':')
+            EdgeTtsCatalog.voices.firstOrNull { it.first == id }?.second ?: id
+        } else {
+            voiceDisplayName(ttsCatalogProvider.sdk, ref)
+        }
+
+    /** 音色行提示文案(清单来源随 base 快照;UI 页签 refresh 时上屏)。 */
+    val voiceHint: String
+        get() = if (base.ttsEngineResolved == TtsEngine.EDGE) {
+            "‹ › 循环 Edge-TTS 免费音色;留空=默认音色"
+        } else {
+            "‹ › 循环${ttsCatalogProvider.label}TTS 音色清单;留空=默认音色"
+        }
 
     /** Key 行字段标签(随服务商:火山双 Key 场景显式标注「大模型用」那把)。 */
     val keyLabel: String get() = provider.llmKeyLabel

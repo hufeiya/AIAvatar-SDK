@@ -101,6 +101,7 @@ import com.neethu.aiavatar_sdk.resolveEdgeVoice
 import com.neethu.aiavatar_sdk.resolveLlmModel
 import com.neethu.aiavatar_sdk.resolveTtsModel
 import com.neethu.aiavatar_sdk.resolveVoice
+import com.neethu.aiavatar_sdk.voiceDisplayName
 import com.neethu.aiavatar_sdk.multiavatar.VfxCatalog
 import com.neethu.corelib.AmbientOcclusionQuality
 import com.neethu.corelib.AntiAliasingMode
@@ -168,6 +169,7 @@ private fun withTtsApiKey(prefs: AiChatPrefs, provider: AiProvider, key: String)
 /**
  * 音色下拉选项：接口拉到的音色在前、静态兜底在后（按 value 去重）；
  * 当前生效值不在清单里（如手填过自定义音色）时追加保底，避免下拉框显示成裸值。
+ * 静态音色显示名走 [voiceDisplayName]（火山 2.0 官方名称，其余 id 本身可读）。
  */
 internal fun voiceOptionsWithFetched(
     provider: AiProvider,
@@ -177,12 +179,12 @@ internal fun voiceOptionsWithFetched(
     val options = mutableListOf<DropdownOption>()
     val seen = mutableSetOf<String>()
     for (voice in fetched.asSequence().map { DropdownOption(composeVoiceRef(provider, it.value), it.label) } +
-        provider.voices.map { DropdownOption(composeVoiceRef(provider, it), it) }
+        provider.voices.map { DropdownOption(composeVoiceRef(provider, it), voiceDisplayName(provider, it)) }
     ) {
         if (seen.add(voice.value)) options += voice
     }
     if (selectedValue.isNotBlank() && seen.add(selectedValue)) {
-        options += DropdownOption(selectedValue, provider.voiceLabel(selectedValue))
+        options += DropdownOption(selectedValue, voiceDisplayName(provider, selectedValue))
     }
     return options
 }

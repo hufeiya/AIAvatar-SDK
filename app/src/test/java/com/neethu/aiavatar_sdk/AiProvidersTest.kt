@@ -37,7 +37,10 @@ class AiProvidersTest {
         assertEquals(6, volc.llmModels.size)
         assertEquals(listOf("seed-tts-2.0"), volc.ttsModels)
         assertEquals("zh_female_vv_uranus_bigtts", volc.defaultVoice)
-        assertEquals(9, volc.voices.size)
+        // 2026-11-28 放开官方 2.0 全量中文音色(原辩论厅 9 音色手工子集)
+        assertEquals(91, volc.voices.size)
+        assertEquals("无重复", volc.voices.size, volc.voices.toSet().size)
+        assertEquals("默认 Vivi 2.0 钉首", "zh_female_vv_uranus_bigtts", volc.voices.first())
         assertTrue(volc.voicePrefix == null)
     }
 

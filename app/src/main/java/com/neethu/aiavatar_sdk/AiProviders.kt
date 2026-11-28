@@ -62,6 +62,10 @@ fun resolveTtsModel(provider: AiProvider, configured: String): String =
 fun resolveVoice(provider: AiProvider, configured: String): String =
     com.neethu.orchestrator.facade.resolveVoice(provider.sdk, configured)
 
+/** 音色显示名（火山 2.0 官方名称，其余服务商 id 本身可读；见 SDK 目录 KDoc）。 */
+fun voiceDisplayName(provider: AiProvider, voiceRef: String): String =
+    com.neethu.orchestrator.facade.voiceDisplayName(provider.sdk, voiceRef)
+
 /** LLM 请求体的服务商专属参数（各家「关思考」方言，见 SDK 目录 KDoc）。 */
 fun llmExtraBody(provider: AiProvider, model: String) =
     com.neethu.orchestrator.facade.llmExtraBody(provider.sdk, model)

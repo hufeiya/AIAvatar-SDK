@@ -39,6 +39,13 @@ class ChatProvidersTest {
         assertEquals(listOf("seed-tts-2.0"), volc.ttsModels)
         assertEquals("zh_female_vv_uranus_bigtts", volc.defaultVoice)
         assertNull(volc.voicePrefix)
+        // 2026-11-28 放开官方 2.0 全量中文音色（原辩论厅 9 音色手工子集；
+        // 91 个逐个真 key 调 seed-tts-2.0 服务验证非空 PCM）
+        assertEquals(91, volc.voices.size)
+        assertEquals("无重复", volc.voices.size, volc.voices.toSet().size)
+        assertEquals("默认 Vivi 2.0 钉首", "zh_female_vv_uranus_bigtts", volc.voices.first())
+        assertEquals("显示名表与清单逐条对齐", volc.voices.toSet(), VolcanoVoiceLabels.keys)
+        assertEquals("显示名官方名称", "Vivi 2.0", VolcanoVoiceLabels[volc.defaultVoice])
 
         val or = ChatProvider.OPENROUTER
         assertEquals("https://openrouter.ai/api/v1", or.baseUrl)
@@ -164,6 +171,21 @@ class ChatProvidersTest {
         )
         assertEquals("", composeVoiceRef(ChatProvider.SILICONFLOW, " "))
         assertEquals("zh_female_vv_uranus_bigtts", composeVoiceRef(ChatProvider.VOLCANO, "zh_female_vv_uranus_bigtts"))
+    }
+
+    @Test
+    fun `voice display name uses official volcano labels and strips refs elsewhere`() {
+        // 火山 2.0：id 不可读，显示名落官方名称表
+        assertEquals("Vivi 2.0", voiceDisplayName(ChatProvider.VOLCANO, "zh_female_vv_uranus_bigtts"))
+        assertEquals("小何 2.0", voiceDisplayName(ChatProvider.VOLCANO, "zh_female_xiaohe_uranus_bigtts"))
+        // 跨商残留的带前缀引用剥前缀后查表（不在表内回落短名）
+        assertEquals("alex", voiceDisplayName(ChatProvider.VOLCANO, "FunAudioLLM/CosyVoice2-0.5B:alex"))
+        // 清单外音色（克隆 URI/新音色）剥前缀回落 id 本身（沿用 voiceLabel 口径）
+        assertEquals(
+            "custom-clone",
+            voiceDisplayName(ChatProvider.VOLCANO, "speech:custom-clone"),
+        )
+        assertEquals("alex", voiceDisplayName(ChatProvider.SILICONFLOW, "FunAudioLLM/CosyVoice2-0.5B:alex"))
     }
 
     @Test

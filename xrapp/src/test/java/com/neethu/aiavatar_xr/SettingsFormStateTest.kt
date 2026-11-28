@@ -177,14 +177,46 @@ class SettingsFormStateTest {
     }
 
     @Test
-    fun `voice cycle stays in bounds for providers without voices`() {
-        // DEEPSEEK/CUSTOM 目录音色为空:只剩「留空」一项,循环是安全 no-op
-        for (p in listOf(AiProvider.DEEPSEEK, AiProvider.CUSTOM)) {
-            val state = SettingsFormState.from(keyedBase(provider = p))
-            assertEquals(listOf(""), state.voiceOptions)
-            state.cycleVoice(1)
-            assertEquals("", state.voice)
-        }
+    fun `voice list follows resolved TTS provider not form LLM provider`() {
+        // 用户场景锁定(2026-11-28):LLM=DeepSeek(目录音色为空)+TTS=火山
+        // (ttsSameProvider=false)——旧实现按 LLM 服务商出清单,只剩「留空」
+        // 一项;现按解析后 TTS 服务商出清单,火山官方 2.0 全量音色可循环
+        val base = keyedBase(provider = AiProvider.DEEPSEEK).copy(
+            ttsSameProvider = false,
+            ttsProvider = AiProvider.VOLCANO,
+        )
+        val state = SettingsFormState.from(base)
+        val options = state.voiceOptions
+        assertEquals("留空 + 火山 2.0 全量 91 音色", 92, options.size)
+        assertEquals("火山无引用前缀,存储值=短 id", "zh_female_vv_uranus_bigtts", options[1])
+        state.cycleVoice(1)
+        assertEquals("zh_female_vv_uranus_bigtts", state.voice)
+        assertEquals("显示名出官方名称表", "Vivi 2.0", state.voiceDisplay)
+        assertTrue("提示行标注清单来源", state.voiceHint.contains("火山引擎"))
+        // 一整圈回绕回「留空」(现处 idx 1,再走 91 步回 idx 0)
+        repeat(91) { state.cycleVoice(1) }
+        assertEquals("", state.voice)
+    }
+
+    @Test
+    fun `voice list falls back to Edge catalog when engine resolves to Edge`() {
+        // LLM=DeepSeek 同商跟随:resolveTtsEngineResolved 整体回落 Edge
+        // (免 Key),音色清单照 Edge 免费目录出——与手机端同款分支
+        val base = keyedBase(provider = AiProvider.DEEPSEEK)
+        val state = SettingsFormState.from(base)
+        val options = state.voiceOptions
+        assertEquals(
+            listOf("") + com.neethu.orchestrator.facade.EdgeTtsCatalog.voices.map { it.first },
+            options,
+        )
+        state.cycleVoice(1)
+        assertEquals(com.neethu.orchestrator.facade.EdgeTtsCatalog.DEFAULT_VOICE, state.voice)
+        assertEquals(
+            "Edge 音色回显目录显示名",
+            com.neethu.orchestrator.facade.EdgeTtsCatalog.voices.first { it.first == state.voice }.second,
+            state.voiceDisplay,
+        )
+        assertTrue(state.voiceHint.contains("Edge-TTS"))
     }
 
     // ── mergeInto:五字段覆盖,其余全字段逐位等于 base ───────────────────────────
