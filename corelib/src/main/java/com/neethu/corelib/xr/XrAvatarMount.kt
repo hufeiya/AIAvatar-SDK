@@ -68,6 +68,8 @@ class XrAvatarMount private constructor(
     /** 头像配置;内部强制 enableTouch=false（XR 无触摸，且主构造 ModelViewer
      *  的 gestureDetector 未初始化）。 */
     private val config: AvatarConfig,
+    animationFrameStride: Long,
+    mtoonOutlinesEnabled: Boolean,
 ) : AvatarActor {
 
     /**
@@ -92,12 +94,11 @@ class XrAvatarMount private constructor(
         // 详见 xr_swapchain.cpp 注释)。当时对它的「弹簧爆轨」指控出自叠影时代,
         // 已被清屏修复洗清。仅 XR 桥生效;手机端默认 1=每帧,行为不变。
         soulLink.springStride = 2L
-        // 保留原有隔帧动画节拍以限制 CPU 开销；动画频率最多为渲染频率的一半。
-        // 恢复逐帧更新需要在真实 GPU 同步条件下重新测量。
-        soulLink.tickStride = 2L
+        soulLink.tickStride = animationFrameStride
+        soulLink.xrMtoonOutlinesEnabled = mtoonOutlinesEnabled
         Log.i("AvatarXR",
-            "springStride=2 + tickStride=2 substepHz=${config.springSubstepTargetHz} " +
-                "colliders=${config.springCollidersEnabled}")
+            "springStride=2 tickStride=$animationFrameStride substepHz=${config.springSubstepTargetHz} " +
+                "colliders=${config.springCollidersEnabled} mtoonOutlines=$mtoonOutlinesEnabled")
         // walkToStage(turnToUserAfter)/comeToUser 的「到达后面向用户」转身钩:
         // 到达事件在 tick 主线程回调,转身（LocomotionEngine.startTurnTo）同线程
         // 直接发起;host 的 onWalkFinished 在钩后照常外流(不被本桥吞掉)。
@@ -337,7 +338,11 @@ class XrAvatarMount private constructor(
 
     /** C5:双眼 View（左→右）写入并重推全套观感（路线 A 的关后处理由
      *  XrStereoRenderer 置，本方法不改它）。 */
-    fun attachEyeViews(views: List<View>) = soulLink.attachXrEyeViews(views)
+    fun attachEyeViews(views: List<View>) = soulLink.attachXrEyeViews(views, null)
+
+    /** Overrides anti-aliasing for the eye views. One sample disables MSAA. */
+    fun attachEyeViews(views: List<View>, msaaSamples: Int) =
+        soulLink.attachXrEyeViews(views, msaaSamples)
 
     /** §3.3 透明背景:skybox (0,0,0,0)（View OPAQUE 清屏，层标志由宿主配置）。 */
     fun applyTransparentSkybox() = soulLink.applyXrTransparentSkybox()
@@ -889,6 +894,14 @@ class XrAvatarMount private constructor(
 
         /** 拉起 XR 模式 SoulLinkRenderer（C1 注入 + 主构造 ModelViewer 不绑视图）。 */
         fun create(context: Context, engine: Engine, config: AvatarConfig = AvatarConfig()): XrAvatarMount =
-            XrAvatarMount(context, engine, config)
+            create(context, engine, config, animationFrameStride = 2L, mtoonOutlinesEnabled = true)
+
+        fun create(
+            context: Context,
+            engine: Engine,
+            config: AvatarConfig,
+            animationFrameStride: Long,
+            mtoonOutlinesEnabled: Boolean,
+        ): XrAvatarMount = XrAvatarMount(context, engine, config, animationFrameStride, mtoonOutlinesEnabled)
     }
 }

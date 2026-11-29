@@ -155,12 +155,17 @@ internal object GlbMToon {
 
     /**
      * Build layouts for MToon primitives on meshes referenced by a **named**
-     * node, and duplicate only those with a visible outline. Layouts must also
-     * include meshes with no outlines, so [MToonApplier] can replace their
-     * surface materials. The BIN chunk is left byte-identical; when no
-     * primitives need duplication the original buffer is returned.
+     * node, and duplicate primitives with a visible outline when enabled.
+     * Layouts include meshes without outlines so [MToonApplier] can replace
+     * their surface materials. The original buffer is returned when no
+     * primitives need duplication.
      */
-    fun patchGlb(glb: ByteBuffer, json: JsonObject, materials: Map<Int, MToonParams>): Pair<ByteBuffer, Map<Int, MeshLayout>> {
+    fun patchGlb(
+        glb: ByteBuffer,
+        json: JsonObject,
+        materials: Map<Int, MToonParams>,
+        outlinesEnabled: Boolean = true,
+    ): Pair<ByteBuffer, Map<Int, MeshLayout>> {
         val nodes = json.getAsJsonArray("nodes")
         val meshes = json.getAsJsonArray("meshes")
             ?: return glb.also { it.rewind() } to emptyMap()
@@ -192,7 +197,9 @@ internal object GlbMToon {
                 newPrims.add(prim)
                 val matIdx = prim.get("material")?.takeIf { it.isJsonPrimitive }?.asInt ?: -1
                 val params = materials[matIdx]
-                if (params != null && params.outlineWidthMode != "none" && params.outlineWidthFactor > 0f) {
+                if (outlinesEnabled && params != null && params.outlineWidthMode != "none" &&
+                    params.outlineWidthFactor > 0f
+                ) {
                     newPrims.add(prim.deepCopy())
                     layout.add(PrimLayout(matIdx, surfaceIndex, surfaceIndex + 1))
                 } else {

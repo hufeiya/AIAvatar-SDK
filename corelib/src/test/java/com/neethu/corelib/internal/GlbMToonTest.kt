@@ -334,6 +334,22 @@ class GlbMToonTest {
     }
 
     @Test
+    fun `disabling outlines retains original mtoon and pbr surface slots`() {
+        val gltfJson = json(
+            """{"nodes": [{"name": "Hair", "mesh": 0}],
+                "meshes": [{"primitives": [{"material": 0}, {"material": 1}]}]}""",
+        )
+        val glb = ByteBuffer.wrap(buildGlb(gltfJson.toString()))
+        val materials = mapOf(0 to mtoonParams())
+
+        val (patched, layouts) = GlbMToon.patchGlb(glb, gltfJson, materials, outlinesEnabled = false)
+
+        assertTrue(patched === glb)
+        assertEquals(listOf(GlbMToon.PrimLayout(0, 0, -1), GlbMToon.PrimLayout(1, 1, -1)),
+            layouts[0]!!.prims)
+    }
+
+    @Test
     fun `patch without mtoon materials returns input unchanged`() {
         val gltfJson = json(
             """{"nodes": [{"name": "Body", "mesh": 0}],

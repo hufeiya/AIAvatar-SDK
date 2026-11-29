@@ -16,7 +16,7 @@ extern "C" {
 JNIEXPORT jlong JNICALL
 Java_com_neethu_avatarxr_OpenXrHost_nativeCreate(JNIEnv* env, jobject /*thiz*/,
                                                  jobject appContext, jlong eglDisplay,
-                                                 jlong eglContext) {
+                                                 jlong eglContext, jfloat eyeRenderScale) {
     app().eglDisplay = reinterpret_cast<EGLDisplay>(eglDisplay);
     app().eglContext = reinterpret_cast<EGLContext>(eglContext);
     xrInitLoader(env, appContext);
@@ -30,7 +30,7 @@ Java_com_neethu_avatarxr_OpenXrHost_nativeCreate(JNIEnv* env, jobject /*thiz*/,
     // 会话此时未 RUNNING,runtime 可能暂不生效;首帧可见时 xrRequestPreferredRefreshRate 补刀
     xrRequestPreferredRefreshRate(env);
     env->ExceptionClear();
-    xrCreateEyeSwapchains(env);
+    xrCreateEyeSwapchains(env, eyeRenderScale);
     if (env->ExceptionCheck()) return 0;
     xrSetupPassthrough(env);
     env->ExceptionClear();

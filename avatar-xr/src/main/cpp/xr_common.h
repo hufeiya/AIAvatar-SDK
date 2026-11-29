@@ -185,6 +185,7 @@ struct XrAppState {
     bool extDebugUtils{false};
     bool extFbPassthrough{false};
     bool extFbRefreshRate{false};
+    bool projectionSharpening{false};  // XR_FB_composition_layer_settings, until rejected
     bool refreshRequestedOnce{false};
     /** 诊断旋钮(2026-11-09):true=投影层置 0 层标志(不透明,盖住透视层)。
      *  验证「Pico ATW 是否跳过 alpha 混合层」——不透明模式下转头不抖即实锤。 */
@@ -263,7 +264,7 @@ bool xrSessionRunning();
 bool xrExitRequested();
 XrSessionState xrSessionState();
 // xr_swapchain.cpp
-void xrCreateEyeSwapchains(JNIEnv* env);
+void xrCreateEyeSwapchains(JNIEnv* env, float renderScale);
 void xrDestroyEyeSwapchains(JNIEnv* env);
 // xr_passthrough.cpp
 void xrSetupPassthrough(JNIEnv* env);

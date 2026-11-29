@@ -21,7 +21,9 @@ import com.neethu.avatarcompanion.ai.AiChatPrefs
 import com.neethu.avatarcompanion.liveness.MotionSettings
 import com.neethu.avatarxr.OpenXrHost
 import com.neethu.avatarxr.XrDepthLayerConfig
+import com.neethu.corelib.AmbientOcclusionQuality
 import com.neethu.corelib.AvatarConfig
+import com.neethu.corelib.AvatarRenderSettings
 import com.neethu.corelib.xr.XrAvatarMount
 import com.neethu.corelib.xr.XrStereoRenderer
 import com.neethu.corelib.xr.XrWorldMapping
@@ -269,6 +271,8 @@ class MainActivity : Activity() {
         commands = cmds
         cmds.describeInteraction = { inter.describeState() }
 
+        val eyeRenderScale = intent.getFloatExtra("render_scale", DEFAULT_EYE_RENDER_SCALE)
+            .takeIf { it in 0.5f..1.5f } ?: DEFAULT_EYE_RENDER_SCALE
         host = OpenXrHost(this, object : OpenXrHost.Listener {
             override fun onLog(line: String) {
                 Log.i(TAG, "host: $line")
@@ -298,7 +302,7 @@ class MainActivity : Activity() {
         val depthEnabled = intent.getIntExtra("depth", 0) == 1
         host?.setDepthLayerEnabled(XrDepthLayerConfig(enabled = depthEnabled))
         Log.i(TAG, "KNOBS: depthLayer=$depthEnabled (placeholder far depth)")
-        host?.start()
+        host?.start(eyeRenderScale)
         // 任务 2/3 输入源(契约 B):事件在 XR 线程回调,XrInteraction 内部切主线程
         host?.inputListener = inter
 
@@ -343,15 +347,26 @@ class MainActivity : Activity() {
         val idleOn = intent.getIntExtra("idle", 1) == 1
         val collidersOn = intent.getIntExtra("colliders", 1) == 1
         val subHz = intent.getFloatExtra("subhz", 45f)
+        val ambientOcclusion = if (intent.getIntExtra("ao", 0) == 1) {
+            AmbientOcclusionQuality.HIGH
+        } else {
+            AmbientOcclusionQuality.OFF
+        }
         Log.i(TAG, ("KNOBS: spring=" + springOn + " idle=" + idleOn + " breath=" + idleOn +
             " colliders=" + collidersOn + " subhz=" + subHz + " sharedEngine=" + sharedEngine +
-            " backgroundLoad=" + XRFeatureFlags.XR_BACKGROUND_LOAD))
+            " backgroundLoad=" + XRFeatureFlags.XR_BACKGROUND_LOAD + " ambientOcclusion=" + ambientOcclusion))
         val avatarMount = XrAvatarMount.create(
             applicationContext, eng, AvatarConfig(
                 enableSpringBone = springOn,
                 springSubstepTargetHz = subHz,
                 springCollidersEnabled = collidersOn,
-            ))
+                // Filament still schedules the AO pass with post-processing disabled.
+                renderSettings = AvatarRenderSettings(ambientOcclusion = ambientOcclusion),
+            ),
+            animationFrameStride = intent.getIntExtra("tick_stride", 1).coerceIn(1, 2).toLong(),
+            // The current outline shader draws a second hull without expanding it.
+            mtoonOutlinesEnabled = intent.getIntExtra("mtoon_outlines", 0) == 1,
+        )
         mount = avatarMount
         // AvatarActor 晚绑定接线(大脑会话在 onCreate 已建,mount 此刻才存在;
         // FaceDriver 口型/对视、LocomotionDriver、WalkFinished 事件流随之激活)
@@ -470,7 +485,7 @@ class MainActivity : Activity() {
 
         // 探针只观察正常 acquire/wait 后的真实帧，不能在装配期直接写 image 0。
         frameProbeFrames = intent.getIntExtra("frames", 0).coerceAtLeast(0)
-        avatarMount.onFpsUpdated = { fps -> Log.i(TAG, "AVATAR-FPS: $fps") }
+        avatarMount.onFpsUpdated = { fps -> Log.i(TAG, "AVATAR-ANIMATION-FPS: $fps") }
 
         // §3.4 等身映射:s=1/k;出生点=用户前方 1.5 m、面向用户(首帧按头部实测
         // 位姿重锚,见 XrFrameSink);STAGE 地面 y=0 → worldFloorY=0
@@ -511,8 +526,11 @@ class MainActivity : Activity() {
         renderer.attachEyeTargets(0, info.leftEye.width, info.leftEye.height, info.leftEye.textureIds)
         renderer.attachEyeTargets(1, info.rightEye.width, info.rightEye.height, info.rightEye.textureIds)
 
-        // C5:双眼 View 挂进 SoulLinkRenderer(观感设置对两眼同步应用)
-        avatarMount.attachEyeViews(renderer.eyeViews)
+        // Apply the same MSAA level to both eyes, including after hot model switches.
+        val msaaSamples = intent.getIntExtra("msaa", DEFAULT_EYE_MSAA)
+            .takeIf { it == 1 || it == 2 || it == 4 } ?: DEFAULT_EYE_MSAA
+        avatarMount.attachEyeViews(renderer.eyeViews, msaaSamples)
+        Log.i(TAG, "KNOBS: msaa=$msaaSamples")
         // C2:tick 槽 = XrAvatarMount.tick(= SoulLinkRenderer.tick,含动画/idle/
         // 弹簧骨/表情;XR 模式无 Choreographer 自投递,一帧只算一遍)
         renderer.tickHandler = { t -> avatarMount.tick(t) }
@@ -1422,6 +1440,8 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private const val DEFAULT_EYE_RENDER_SCALE = 0.9f
+        private const val DEFAULT_EYE_MSAA = 2
         private const val TAG = "AvatarXR"
 
         /** XR_CMD 广播 action。 */

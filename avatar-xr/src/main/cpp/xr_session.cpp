@@ -4,6 +4,7 @@
 // xrGetOpenGLESGraphicsRequirementsKHR"。
 #include "xr_common.h"
 
+#include <algorithm>
 #include <cmath>
 #include <unistd.h>
 
@@ -106,6 +107,31 @@ const char* sessionStateName(XrSessionState s) {
         default: return "OTHER";
     }
 }
+
+void xrHintFocusedGpuPerformance() {
+    const auto& extensions = app().enabledExtensions;
+    if (std::find(extensions.begin(), extensions.end(),
+                  XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) == extensions.end()) return;
+
+    PFN_xrVoidFunction proc = nullptr;
+    XrResult r = xrGetInstanceProcAddr(app().instance,
+                                      "xrPerfSettingsSetPerformanceLevelEXT", &proc);
+    if (XR_FAILED(r) || !proc) {
+        LOGW("[XR-PERF] GPU 性能提示函数不可用:%s", xrResultName(r));
+        return;
+    }
+
+    // Sustained high is already OpenXR's default hint. Make it explicit for
+    // runtimes that only apply the GPU hint after the app gains focus.
+    auto setLevel = reinterpret_cast<PFN_xrPerfSettingsSetPerformanceLevelEXT>(proc);
+    r = setLevel(app().session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT,
+                 XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+    if (r == XR_SUCCESS) {
+        LOGI("[XR-PERF] runtime 接受 GPU SUSTAINED_HIGH 提示");
+    } else {
+        LOGW("[XR-PERF] GPU SUSTAINED_HIGH 提示返回:%s", xrResultName(r));
+    }
+}
 }  // namespace
 
 void xrPollEvents(JNIEnv* env) {
@@ -119,6 +145,7 @@ void xrPollEvents(JNIEnv* env) {
         switch (ev.type) {
             case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: {
                 auto* e = reinterpret_cast<XrEventDataSessionStateChanged*>(&ev);
+                const XrSessionState previousState = app().sessionState;
                 app().sessionState = e->state;
                 LOGI("session state -> %s (session=%p time=%lld)",
                      sessionStateName(e->state), (void*)e->session,
@@ -134,9 +161,10 @@ void xrPollEvents(JNIEnv* env) {
                             LOGI("xrBeginSession OK(PRIMARY_STEREO)");
                         }
                         break;
-                    case XR_SESSION_STATE_SYNCHRONIZED:
-                    case XR_SESSION_STATE_VISIBLE:
                     case XR_SESSION_STATE_FOCUSED:
+                        if (previousState != XR_SESSION_STATE_FOCUSED) {
+                            xrHintFocusedGpuPerformance();
+                        }
                         break;
                     case XR_SESSION_STATE_STOPPING:
                         if (app().sessionRunning) {

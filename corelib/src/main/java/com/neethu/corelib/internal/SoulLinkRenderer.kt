@@ -606,6 +606,8 @@ internal class SoulLinkRenderer(
     // destroyed before the next model load / on engine teardown.
     private var mtoonFactory: MToonMaterialFactory? = null
     private var mtoonApplier: MToonApplier? = null
+    /** Controls outline primitive creation on the next model load in XR mode. */
+    internal var xrMtoonOutlinesEnabled = true
     /** True when the current model actually got MToon materials (drives the LinearToneMapper override). */
     private var mtoonActive = false
 
@@ -832,8 +834,8 @@ internal class SoulLinkRenderer(
      * 动机:Pico xrWaitFrame 不吸收渲染溢出(waitFrame 立即返回),帧相位对
      * vsync 网格滑移=迟/准帧交替=ATW 基准横跳=转头剧烈抖动;主渲染须压进
      * 「槽距 13.9ms − 相位余量 3ms」。skip 帧不更新 lastFrameTimeNanos,执行帧
-     * dt=两帧间隔(<0.05s 钳制上限)→ 动画速度正确、仅采样率 36Hz(待机动画
-     * 缓慢,不可感知)。XR 桥(XrAvatarMount)设 2。
+     * dt=两帧间隔(<0.05s 钳制上限)，动画采样率减半。XR 宿主可通过
+     * XrAvatarMount 选择该诊断档，默认每帧更新姿态。
      */
     @Volatile var tickStride: Long = 1L
     private var tickFrameSeq = 0L
@@ -1325,6 +1327,7 @@ internal class SoulLinkRenderer(
      * （applyViewSettings 所在的调用路径）。
      */
     internal var xrTargetViews: List<View>? = null
+    private var xrMsaaSamples: Int? = null
 
     private fun targetViews(): List<View> = xrTargetViews ?: listOf(modelViewer.view)
 
@@ -1489,6 +1492,7 @@ internal class SoulLinkRenderer(
 
     private fun applyViewSettings() {
         val settings = renderSettings
+        val samples = xrMsaaSamples
 
         // 手机端 1 个 View；XR 两眼各 1 个（同一套设置逐眼应用，C5）。
         for (view in targetViews()) {
@@ -1522,7 +1526,7 @@ internal class SoulLinkRenderer(
             // Anti-aliasing (the three strategies are mutually exclusive)
             val msaa = View.MultiSampleAntiAliasingOptions()
             val taa = View.TemporalAntiAliasingOptions()
-            when (settings.antiAliasing) {
+            when (if (samples == null) settings.antiAliasing else AntiAliasingMode.NONE) {
                 AntiAliasingMode.NONE -> view.antiAliasing = View.AntiAliasing.NONE
                 AntiAliasingMode.FXAA -> view.antiAliasing = View.AntiAliasing.FXAA
                 AntiAliasingMode.MSAA_4X -> {
@@ -1535,6 +1539,11 @@ internal class SoulLinkRenderer(
                     taa.enabled = true
                     taa.sharpness = 0.25f
                 }
+            }
+            if (samples != null) {
+                // Geometric MSAA runs without post-processing on the XR views.
+                msaa.enabled = samples > 1
+                msaa.sampleCount = samples
             }
             view.setMultiSampleAntiAliasingOptions(msaa)
             view.setTemporalAntiAliasingOptions(taa)
@@ -1637,7 +1646,9 @@ internal class SoulLinkRenderer(
     /** C5:写入双眼 View（左→右）并重推全套观感（applyRenderSettings 内部对
      *  xrTargetViews 列表逐 View 应用）。路线 A 的 View.isPostProcessingEnabled
      *  =false 由 XrStereoRenderer 置好，本类观感设置不改它。 */
-    internal fun attachXrEyeViews(views: List<View>) {
+    internal fun attachXrEyeViews(views: List<View>, msaaSamples: Int?) {
+        require(msaaSamples == null || msaaSamples == 1 || msaaSamples == 2 || msaaSamples == 4)
+        xrMsaaSamples = msaaSamples
         xrTargetViews = views
         applyRenderSettings(renderSettings)
     }
@@ -1970,7 +1981,10 @@ internal class SoulLinkRenderer(
             val materials = gltfJson?.let { GlbMToon.parseMaterials(it) }
             if (renderSettings.renderMode == RenderMode.MTOON && !materials.isNullOrEmpty()) {
                 val json = gltfJson ?: error("GLB json unreadable for MToon patch")
-                val (patched, layouts) = GlbMToon.patchGlb(loadBuffer, json, materials)
+                val (patched, layouts) = GlbMToon.patchGlb(
+                    loadBuffer, json, materials,
+                    outlinesEnabled = !xrMode || xrMtoonOutlinesEnabled,
+                )
                 if (layouts.isNotEmpty()) {
                     finalBuffer = patched
                     mtoonParse = GlbMToon.ParseResult(

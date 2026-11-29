@@ -29,7 +29,7 @@ const char* glFormatName(int64_t f) {
 
 }  // namespace
 
-void xrCreateEyeSwapchains(JNIEnv* env) {
+void xrCreateEyeSwapchains(JNIEnv* env, float renderScale) {
     // ── 格式枚举 + 选择 ─────────────────────────────────────────────────────
     uint32_t fmtCount = 0;
     CHECK_XR(env, xrEnumerateSwapchainFormats(app().session, 0, &fmtCount, nullptr));
@@ -85,14 +85,11 @@ void xrCreateEyeSwapchains(JNIEnv* env) {
     }
 
     // ── 每眼建 swapchain + 图像 + FBO ────────────────────────────────────────
-    // 维持原有画质；0.55 真机测试仍未稳定达标且人物明显模糊。
-    // CPU Fence 耗时不代表 GPU 用时，应以 GPU 完成时间判断后续优化效果。
-    constexpr float kRenderScale = 0.8f;
     for (uint32_t eye = 0; eye < 2; ++eye) {
         EyeSwapchain& es = app().eyes[eye];
         const XrViewConfigurationView& v = views[eye];
-        uint32_t w = (uint32_t)(v.recommendedImageRectWidth * kRenderScale + 0.5f);
-        uint32_t h = (uint32_t)(v.recommendedImageRectHeight * kRenderScale + 0.5f);
+        uint32_t w = (uint32_t)(v.recommendedImageRectWidth * renderScale + 0.5f);
+        uint32_t h = (uint32_t)(v.recommendedImageRectHeight * renderScale + 0.5f);
         if (v.maxImageRectWidth && w > v.maxImageRectWidth) w = v.maxImageRectWidth;
         if (v.maxImageRectHeight && h > v.maxImageRectHeight) h = v.maxImageRectHeight;
         XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
@@ -101,7 +98,7 @@ void xrCreateEyeSwapchains(JNIEnv* env) {
         sci.width = w;
         sci.height = h;
         LOGI("  eye[%u] renderScale=%.2f: recommended %ux%u -> swapchain %ux%u"
-             " (max %ux%u)", eye, kRenderScale, v.recommendedImageRectWidth,
+             " (max %ux%u)", eye, renderScale, v.recommendedImageRectWidth,
              v.recommendedImageRectHeight, w, h, v.maxImageRectWidth,
              v.maxImageRectHeight);
         sci.mipCount = 1;

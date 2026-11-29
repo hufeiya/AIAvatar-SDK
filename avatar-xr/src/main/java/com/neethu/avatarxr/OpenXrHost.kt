@@ -174,10 +174,14 @@ class OpenXrHost(
      */
     @Volatile private var subtitleActive = false
 
-    fun start() {
+    fun start() = start(0.8f)
+
+    /** Uses the given fraction of the runtime's recommended eye dimensions. */
+    fun start(eyeRenderScale: Float) {
+        require(eyeRenderScale in 0.5f..1.5f) { "Eye render scale must be between 0.5 and 1.5" }
         check(!running) { "OpenXrHost 已在运行" }
         running = true
-        thread = Thread({ runLoop() }, "AvatarXR-XR").apply {
+        thread = Thread({ runLoop(eyeRenderScale) }, "AvatarXR-XR").apply {
             priority = Thread.MAX_PRIORITY
             start()
         }
@@ -256,7 +260,7 @@ class OpenXrHost(
         Log.i(LOG_TAG, "OpenXrHost: 已结束")
     }
 
-    private fun runLoop() {
+    private fun runLoop(eyeRenderScale: Float) {
         val egl = EglCore()
         if (!egl.create()) {
             listener?.onFatal("EGL GLES3 上下文创建失败(EGL14.eglCreateContext/chooseConfig)")
@@ -265,7 +269,7 @@ class OpenXrHost(
         val handle: Long = try {
             // EGL 句柄同一份给 C++(XrGraphicsBindingOpenGLESAndroidKHR)与
             // Filament sharedContext
-            nativeCreate(appContext, egl.displayHandle(), egl.contextHandle())
+            nativeCreate(appContext, egl.displayHandle(), egl.contextHandle(), eyeRenderScale)
         } catch (t: Throwable) {
             egl.release()
             listener?.onFatal("OpenXR 初始化失败: ${t.message}")
@@ -628,7 +632,8 @@ class OpenXrHost(
             SessionInfo.EyeInfo(it.width, it.height, it.textureIds, formatCode = it.formatCode)
         }
 
-    private external fun nativeCreate(appContext: Context, eglDisplay: Long, eglContext: Long): Long
+    private external fun nativeCreate(
+        appContext: Context, eglDisplay: Long, eglContext: Long, eyeRenderScale: Float): Long
     private external fun nativeBeginXRFrame(
         handle: Long, outPoseFov: FloatArray, outImgIdx: IntArray, outTimes: LongArray): Int
     private external fun nativeEndXRFrame(handle: Long, rendered: Boolean): Int

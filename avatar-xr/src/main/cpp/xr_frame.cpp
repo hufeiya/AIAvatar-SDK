@@ -261,6 +261,14 @@ int xrEndXRFrame(JNIEnv* env, bool rendered) {
         proj.layerFlags = (app().coreAlphaBlend && !app().opaqueLayer)
                                   ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT
                                   : 0;
+        // This flag is a compositor hint on the projection layer's next chain.
+        // Layer alpha and the other composition layers are controlled independently.
+        const XrCompositionLayerSettingsFB layerSettings{
+                XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB, nullptr,
+                XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB};
+        if (rendered && app().projectionSharpening) {
+            proj.next = &layerSettings;
+        }
 
         // P2 深度层:本帧 acquire+filled 成功才把 XrCompositionLayerDepthInfoKHR
         // 挂进两眼 view next 链(nearZ/farZ 与渲染投影一致,见 xr_depth.cpp)
@@ -304,6 +312,15 @@ int xrEndXRFrame(JNIEnv* env, bool rendered) {
             app().handshake.active = false;
             if (re == XR_ERROR_SESSION_NOT_RUNNING) {
                 LOGW("xrEndFrame: 会话已不在运行(竞态,丢弃本帧)");
+                return 3;
+            }
+            if (proj.next == &layerSettings &&
+                (re == XR_ERROR_LAYER_INVALID || re == XR_ERROR_VALIDATION_FAILURE ||
+                 re == XR_ERROR_FEATURE_UNSUPPORTED)) {
+                app().projectionSharpening = false;
+                app().framesSkipped++;
+                LOGW("[XR-SHARPEN] xrEndFrame returned %s with sharpening requested; "
+                     "retrying without it on the next frame", xrResultName(re));
                 return 3;
             }
             // 深度层一击停用:runtime 拒绝带深度层的提交时,丢当帧并停用深度,

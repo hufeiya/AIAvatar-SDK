@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <string_view>
+#include <sys/system_properties.h>
 
 // ── XrResult 名字表(实例函数 xrResultToString 之外的可读化)────────────────
 const char* xrResultName(XrResult res) {
@@ -136,6 +138,11 @@ bool hasExtension(const char* name) {
 // ── 实例创建 + 能力探测 ──────────────────────────────────────────────────────
 void xrCreateInstanceAndProbe(JNIEnv* env) {
     dumpExtensions(env);
+    // Read once per instance so the same APK can be used for compositor A/B.
+    char sharpenProp[PROP_VALUE_MAX]{};
+    __system_property_get("debug.aiavatar.xr_sharpen", sharpenProp);
+    const bool sharpeningRequested = std::string_view(sharpenProp) != "0";
+    app().projectionSharpening = false;
 
     // 请求清单:两个 KHR 是 Android+GLES 渲染的硬前提;其余按可用性选。
     // PICO 厂商扩展:凡可用的全部启用(不调用,只为让 blend mode/能力枚举
@@ -150,30 +157,34 @@ void xrCreateInstanceAndProbe(JNIEnv* env) {
     //   是在 multi-suggest 替换 bug(绑定只剩 4 条 value)的坏状态下测的,被
     //   污染不可信。绑定改为单次全量合并后重测互斥假设;若真机确认互斥,再
     //   摘除并以 FeatureFlags 定去留(挥手手势依赖本扩展)。
-    const std::array<const char*, 11> wanted = {
-            XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,   // 必需
-            XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME,          // 必需
-            XR_EXT_DEBUG_UTILS_EXTENSION_NAME,
-            XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME,
-            XR_FB_PASSTHROUGH_EXTENSION_NAME,                // §3.5 候选 2
-            XR_FB_FOVEATION_EXTENSION_NAME,                  // P2 固定注视点
-            XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME,    // P2 固定注视点(等级参数)
-            XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME,     // P2 注视点 profile 应用路径
-            XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME,   // P2 深度层位置重投影
-            XR_EXT_HAND_TRACKING_EXTENSION_NAME,             // P2 挥手回应(手部关节)
-            XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME, // P2 字幕/聊天面板 quad 层
+    struct WantedExtension {
+        const char* name;
+        bool required;
     };
-    std::vector<bool> required = {true, true, false, false, false, false, false, false,
-                                  false, false, false};
-    for (size_t i = 0; i < wanted.size(); ++i) {
-        if (hasExtension(wanted[i])) {
-            enabled.push_back(wanted[i]);
-        } else if (required[i]) {
+    const WantedExtension wanted[] = {
+            {XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME, true},
+            {XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, true},
+            {XR_EXT_DEBUG_UTILS_EXTENSION_NAME, false},
+            {XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME, false},
+            {XR_FB_PASSTHROUGH_EXTENSION_NAME, false},
+            {XR_FB_FOVEATION_EXTENSION_NAME, false},
+            {XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME, false},
+            {XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME, false},
+            {XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME, false},
+            {XR_EXT_HAND_TRACKING_EXTENSION_NAME, false},
+            {XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME, false},
+            {XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME, false},
+            {XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME, false},
+    };
+    for (const auto& extension : wanted) {
+        if (hasExtension(extension.name)) {
+            enabled.push_back(extension.name);
+        } else if (extension.required) {
             xrThrow(env, __FILE__, __LINE__, XR_ERROR_EXTENSION_NOT_PRESENT,
-                    std::string("runtime 不提供必需扩展 ") + wanted[i]);
+                    std::string("runtime 不提供必需扩展 ") + extension.name);
             return;
         } else {
-            LOGW("  ext 请求跳过(不可用):%s", wanted[i]);
+            LOGW("  ext 请求跳过(不可用):%s", extension.name);
         }
     }
     for (const auto& e : app().availableExtensions) {
@@ -221,6 +232,12 @@ void xrCreateInstanceAndProbe(JNIEnv* env) {
             hasExtension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) &&
             std::find(enabled.begin(), enabled.end(),
                       XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) != enabled.end();
+    const auto& enabledExtensions = app().enabledExtensions;
+    const bool layerSettingsEnabled = std::find(enabledExtensions.begin(), enabledExtensions.end(),
+            XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME) != enabledExtensions.end();
+    app().projectionSharpening = sharpeningRequested && layerSettingsEnabled;
+    LOGI("[XR-SHARPEN] projection quality sharpening requested=%d extension=%d active=%d",
+         sharpeningRequested, layerSettingsEnabled, app().projectionSharpening);
 
     // P2 批次二:注视点/深度层扩展启用状态落日志(可用≠已启用,以 enabled 为准)
     {
