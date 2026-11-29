@@ -1448,7 +1448,7 @@ class MainActivity : Activity() {
         const val ACTION_XR_CMD = "com.neethu.aiavatar_xr.XR_CMD"
 
         /** 从手机 demo 的同名资源打包，避免在仓库维护两份 VRM。 */
-        const val VRM_ASSET = "vrms/HatsuneMikuNT.vrm"
+        const val VRM_ASSET = "vrms/Doubao_SideSweptBob_BlackHair_ARKit52_v4.vrm"
 
         /** VRMA idle 库选曲:animations/01_待机与站姿/Neutral Idle.vrma(原地中立待机)。 */
         const val IDLE_ASSET = "animations/Neutral Idle.vrma"
