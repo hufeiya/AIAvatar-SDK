@@ -52,6 +52,11 @@ enum class PanelFormField(val key: String) {
  *                                        人物冒烟族(分片3;首词委托 XrPanelCharCmd)
  * panel lore <list|global|bind|enable|delete|import|active>
  *                                        世界书冒烟族(阶段3 分片5;首词委托 XrPanelLoreCmd)
+ * panel liveness <get <字段>|set <字段> <值>>
+ *                                        拟人感冒烟族(阶段4 分片2;首词委托 XrPanelPersonaCmd)
+ * panel motion <list|play|loop|stop|idle|state>
+ *                                        动作冒烟族(阶段4 分片2;首词委托 XrPanelPersonaCmd)
+ * panel expr <list|set|clear>            表情冒烟族(阶段4 分片2;首词委托 XrPanelPersonaCmd)
  * ```
  */
 sealed class PanelSmokeCmd {
@@ -100,13 +105,39 @@ sealed class PanelSmokeCmd {
      */
     data class Lore(val op: XrPanelLoreCmd) : PanelSmokeCmd()
 
+    /**
+     * liveness 拟人感冒烟族(阶段4 分片2):[PanelSmokeCmd.parse] 首词 liveness
+     * 委托 [XrPanelPersonaCmd.parse] 的产物(get/set;Usage 已先映射成 [Usage],
+     * 不进本壳)。字段白名单与值解析正本在 XrLivenessLine(分片1);执行侧走
+     * XrCompanionHost 拟人感缝,写 = 持久化 + applyLivenessSettings 热应用
+     * (§6.1 ①热应用类,不重建会话、不设 busy 闸,与 lore 操作同款)。
+     */
+    data class Liveness(val op: XrPanelPersonaCmd.Liveness) : PanelSmokeCmd()
+
+    /**
+     * motion 动作冒烟族(阶段4 分片2):首词 motion 委托 [XrPanelPersonaCmd]
+     * 的产物(list/play/loop/stop/idle/state;Usage 已先映射)。执行侧 S5 接线:
+     * 动作页手指路径与冒烟同一条执行面,统一前置闸 modelSwitchBusy,一次动作
+     * 引擎接管宿主不手动补恢复;旧 play_anim 保持挂 idle 旧语义,新语义一律走
+     * 本族(双入口防漂移,见 XrPanelPersonaCmd KDoc)。
+     */
+    data class Motion(val op: XrPanelPersonaCmd.Motion) : PanelSmokeCmd()
+
+    /**
+     * expr 表情冒烟族(阶段4 分片2):首词 expr 委托 [XrPanelPersonaCmd] 的产物
+     * (list/set/clear;Usage 已先映射)。执行侧 = session.faceDriver
+     * .applyManualExpression/clearManualExpression 唯一入口(手动表情仲裁,
+     * 禁直写 controller.setExpression 绕过);加载窗口内拒收并如实回显。
+     */
+    data class Expr(val op: XrPanelPersonaCmd.Expr) : PanelSmokeCmd()
+
     /** 白名单外/参数缺失:拒绝(message=具体原因,回显经 [Companion.usageEcho])。 */
     data class Usage(val message: String) : PanelSmokeCmd()
 
     companion object {
 
         /** 冒烟子命令白名单正本(XrCommands 路由与测试对拍;不含阶段0 五个子命令)。 */
-        val SUBS = setOf("page", "form", "save", "status", "probe", "ctx", "char", "lore")
+        val SUBS = setOf("page", "form", "save", "status", "probe", "ctx", "char", "lore", "liveness", "motion", "expr")
 
         /** 词切分([echoSafe] 数词用;连续空白合一)。 */
         private val whitespace = Regex("\\s+")
@@ -116,7 +147,8 @@ sealed class PanelSmokeCmd {
          * XrCommands.printHelp/PanelSmokeCmdTest 三方同口径,防止两处漂移)。
          */
         const val PANEL_SUBS_TEXT =
-            "open/close/toggle/place/state/page/form/save/status/probe/ctx/char/lore"
+            "open/close/toggle/place/state/page/form/save/status/probe/ctx/char/lore/" +
+                "liveness/motion/expr"
 
         /** 冒烟子命令用法文案正本(白名单外拒绝回显的正文;测试锁定)。 */
         const val USAGE =
@@ -124,7 +156,7 @@ sealed class PanelSmokeCmd {
                 "form get <provider|model|baseUrl|key|voice> | " +
                 "form set <字段> <值> | save | status | probe | " +
                 XrPanelCtxCmd.USAGE + " | " + XrPanelCharCmd.USAGE + " | " +
-                XrPanelLoreCmd.USAGE
+                XrPanelLoreCmd.USAGE + " | " + XrPanelPersonaCmd.USAGE
 
         /**
          * 用法错误回显的 token 遮罩阈值:首个词 ≥ 此长度视为形似密钥(Key/粘贴
@@ -187,8 +219,21 @@ sealed class PanelSmokeCmd {
                     is XrPanelLoreCmd.Usage -> Usage(c.message)
                     else -> Lore(c)
                 }
+                // liveness/motion/expr 三族(阶段4 分片2):整段余行连同族名委托
+                // XrPanelPersonaCmd.parse,Usage 先映射(ctx/char/lore 同款)
+                "liveness" -> mapPersona(XrPanelPersonaCmd.parse("liveness", rest))
+                "motion" -> mapPersona(XrPanelPersonaCmd.parse("motion", rest))
+                "expr" -> mapPersona(XrPanelPersonaCmd.parse("expr", rest))
                 else -> Usage("未知子命令 '${echoSafe(arg)}'")
             }
+        }
+
+        /** persona 三族产物映射(Usage 先映射成 [Usage];族壳按嵌套族分派)。 */
+        private fun mapPersona(cmd: XrPanelPersonaCmd): PanelSmokeCmd = when (cmd) {
+            is XrPanelPersonaCmd.Usage -> Usage(cmd.message)
+            is XrPanelPersonaCmd.Liveness -> Liveness(cmd)
+            is XrPanelPersonaCmd.Motion -> Motion(cmd)
+            is XrPanelPersonaCmd.Expr -> Expr(cmd)
         }
 
         /** page 解析:数字(任意整数,越界 clamp 归一)或中文标签(精确/唯一前缀)。 */

@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray
  * | 右手 握把按住+扳机按下沿 | 射线指地 → walkToStage(x,z,true) | 任务 3;右手=指地走 |
  * | 左手 握把按住+扳机按下沿 | 重新放置 reanchorToHead() | 任务 3;契约 B 无摇杆按下事件,按 ask「或自定组合」落成对称组合,已写进 state 说明 |
  * | 摇杆/位姿 | 记录(位姿供射线,摇杆暂未消费) | 位姿=STAGE 米制 |
- * | 手势:抬手+掌心摆动(P2 挥手) | 挥手回应:打招呼动画挂 play_anim 链路 | 见 [onWaveGreet];识别(抬手+掌心摆动+防抖)在 avatar-xr 的 XrHandWaveDetector 状态机,本类只消费事件 |
+ * | 手势:抬手+掌心摆动(P2 挥手) | 挥手回应:打招呼动画以 one-shot 播放(播完自然回待机) | 见 [onWaveGreet];识别(抬手+掌心摆动+防抖)在 avatar-xr 的 XrHandWaveDetector 状态机,本类只消费事件 |
  * | 握把单独长按 600ms(阶段0 POC) | 面板开/关([panelHook]) | 扳机按下沿即取消,走路/重锚组合不受影响;不新增 OpenXR 动作 |
  * | 扳机命中面板时 | UI 点击/拖动捕获,组合键让路 | 挂点见 [PanelHook]/[panelHook];未装配时行为逐位不变 |
  *
@@ -37,9 +37,10 @@ class XrInteraction(
     /** 主线程回调:非失败性提示(地面未开/暂不可走等,进 state lastNotice)。 */
     private val onNotice: (String) -> Unit,
     /**
-     * 挥手回应主线程触发点(P2「挥手回应」):既有 play_anim 链路的落点——
-     * `mount.setIdleAnimationFromAssets(WAVE_ANIM_ASSET)`(与 XR_CMD play_anim
-     * 同一条挂 idle 链)。null=触发点未接线(装配侧未传),手势只识别+打点+
+     * 挥手回应主线程触发点(P2「挥手回应」):one-shot 动作链路的落点——
+     * `XrMotionControl.playOneShotByAsset(WAVE_ANIM_ASSET)`(播完自然回待机,
+     * 不再永久顶掉待机;阶段4 起与 XR_CMD play_anim 的旧挂 idle 语义分流)。
+     * null=触发点未接线(装配侧未传),手势只识别+打点+
      * 计数并如实记「未接线」,不假装成功。有默认值,装配侧可增量接线。
      */
     private val onWaveGreet: (() -> Unit)? = null,
@@ -192,7 +193,7 @@ class XrInteraction(
                 + "忽略(不假装成功;接线方式见 WAVE_ANIM_ASSET 注释)")
             return
         }
-        log("GESTURE: hand=$hand 挥手 → 挥手回应($WAVE_ANIM_ASSET 经 play_anim 链路)")
+        log("GESTURE: hand=$hand 挥手 → 挥手回应(one-shot,播完回待机)")
         main.post { hook() }
     }
 
@@ -298,9 +299,9 @@ class XrInteraction(
 
         /**
          * 挥手回应动画(app/src/main/assets/animations 正本里的打招呼类 VRMA,
-         * 经既有 play_anim 链路挂载)。已随 xrapp/build.gradle.kts copyXrAvatar
-         * 打进 APK(include 一行);未打包(如裁剪 assets)时 onWaveGreet 内
-         * play_anim 会如实报「assets 里没有」。
+         * 经 one-shot 链路播放,播完自然回待机)。已随 xrapp/build.gradle.kts
+         * copyXrAvatar 打进 APK(include 一行);未打包(如裁剪 assets)时
+         * onWaveGreet 内 one-shot 播放会如实报「assets 里没有」。
          */
         const val WAVE_ANIM_ASSET = "animations/Greeting While Standing.vrma"
     }

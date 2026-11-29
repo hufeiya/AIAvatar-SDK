@@ -84,6 +84,41 @@ class PanelSmokeCmdTest {
         assertEquals(PanelSmokeCmd.Char(XrPanelCharCmd.List), PanelSmokeCmd.parse("CHAR list"))
     }
 
+    // ── persona 三族委托路由(阶段4 分片2):首词 liveness/motion/expr 委托 XrPanelPersonaCmd ──
+
+    @Test
+    fun `parse delegates persona families to XrPanelPersonaCmd`() {
+        assertEquals(
+            "liveness get 委托产物(字段=XrLivenessLine 七字段正本)",
+            PanelSmokeCmd.Liveness(XrPanelPersonaCmd.Liveness.Get(XrLivenessLine.Field.BREATH)),
+            PanelSmokeCmd.parse("liveness get breath"))
+        assertEquals(
+            "motion play 委托产物(id 原样进命令对象)",
+            PanelSmokeCmd.Motion(XrPanelPersonaCmd.Motion.Play("x")),
+            PanelSmokeCmd.parse("motion play x"))
+        assertEquals(
+            "expr clear 委托产物",
+            PanelSmokeCmd.Expr(XrPanelPersonaCmd.Expr.Clear),
+            PanelSmokeCmd.parse("expr clear"))
+        assertEquals(
+            PanelSmokeCmd.Motion(XrPanelPersonaCmd.Motion.List),
+            PanelSmokeCmd.parse("motion list"))
+        assertEquals(
+            "idle null 清待机写法原样进命令对象(解析正本 XrPanelPersonaCmd)",
+            PanelSmokeCmd.Motion(XrPanelPersonaCmd.Motion.SetIdle(null)),
+            PanelSmokeCmd.parse("motion idle null"))
+        assertEquals(
+            "expr set 缺省权重 1.0(解析层 clamp 正本 XrPanelPersonaCmd)",
+            PanelSmokeCmd.Expr(XrPanelPersonaCmd.Expr.Set("happy", 0.5f)),
+            PanelSmokeCmd.parse("expr set happy 0.5"))
+        // persona 段内的用法错误映射成本类 Usage(回显统一走 usageEcho)
+        assertIsUsage("liveness 段内缺参映射 Usage", PanelSmokeCmd.parse("liveness get"))
+        assertIsUsage("motion 段内白名单外映射 Usage", PanelSmokeCmd.parse("motion bogus"))
+        assertIsUsage("expr 段内缺参映射 Usage", PanelSmokeCmd.parse("expr set"))
+        // 子命令大小写不敏感
+        assertEquals(PanelSmokeCmd.Expr(XrPanelPersonaCmd.Expr.List), PanelSmokeCmd.parse("EXPR list"))
+    }
+
     // ── lore 委托路由(阶段3 分片5):首词 lore 整段余行委托 XrPanelLoreCmd ───────
 
     @Test
@@ -374,11 +409,42 @@ class PanelSmokeCmdTest {
         val helpSubs = PanelSmokeCmd.PANEL_SUBS_TEXT.split("/")
         assertEquals("help 一段文案与白名单一一对应(任一正本漂移即红)",
             stage0 + PanelSmokeCmd.SUBS, helpSubs.toSet())
-        assertEquals("十三个子命令不重不漏(阶段2 十个 + 分片1 ctx + 分片3 char + 阶段3 分片5 lore)",
-            13, helpSubs.size)
+        assertEquals("十六个子命令不重不漏(阶段2 十个 + 分片1 ctx + 分片3 char + 阶段3 分片5 lore + 阶段4 三族 liveness/motion/expr)",
+            16, helpSubs.size)
         for (sub in PanelSmokeCmd.SUBS) {
             assertTrue("用法文案覆盖冒烟子命令 $sub", PanelSmokeCmd.USAGE.contains(sub))
         }
+    }
+
+    @Test
+    fun `persona family subs are listed and usage covers their ops`() {
+        assertTrue(
+            "SUBS 三成员在列(liveness/motion/expr)",
+            PanelSmokeCmd.SUBS.containsAll(setOf("liveness", "motion", "expr")))
+        assertTrue("help 一段文案含三族成员", PanelSmokeCmd.PANEL_SUBS_TEXT.contains("liveness/motion/expr"))
+        for (frag in listOf("liveness get", "liveness set", "motion play", "motion loop",
+                "motion stop", "motion idle", "motion state", "expr set", "expr clear")) {
+            assertTrue("USAGE 覆盖三族子命令 $frag", PanelSmokeCmd.USAGE.contains(frag))
+        }
+        assertTrue(
+            "三族 USAGE 总拼同源(PanelSmokeCmd.USAGE 末段=XrPanelPersonaCmd.USAGE)",
+            PanelSmokeCmd.USAGE.endsWith(XrPanelPersonaCmd.USAGE))
+    }
+
+    @Test
+    fun `echoSafe keeps head word for long motion file name arguments`() {
+        assertEquals(
+            "长文件名只在余段,回显只留首词",
+            "motion …(共3词,余段不回显)",
+            PanelSmokeCmd.echoSafe("motion play a_very_long_animation_file_name_xyz"))
+        // 白名单外 motion 子命令路径(usage errors never echo raw value tails 同口径)
+        val cmd = PanelSmokeCmd.parse("motion bogusx a_very_long_animation_file_name_xyz")
+        assertIsUsage("未知 motion 子命令", cmd)
+        val message = (cmd as PanelSmokeCmd.Usage).message
+        assertTrue("保留首词结构词", message.contains("bogusx"))
+        assertFalse(
+            "长文件名参数不得落回显,实得: $message",
+            message.contains("a_very_long_animation_file_name_xyz"))
     }
 
     private fun assertIsUsage(cmd: PanelSmokeCmd) = assertTrue("期望 Usage,实得 $cmd", cmd is PanelSmokeCmd.Usage)

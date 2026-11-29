@@ -18,6 +18,7 @@ import android.widget.TextView
 import com.google.android.filament.Engine
 import com.google.android.filament.utils.Utils
 import com.neethu.avatarcompanion.ai.AiChatPrefs
+import com.neethu.avatarcompanion.liveness.MotionSettings
 import com.neethu.avatarxr.OpenXrHost
 import com.neethu.avatarxr.XrDepthLayerConfig
 import com.neethu.corelib.AvatarConfig
@@ -56,6 +57,12 @@ class MainActivity : Activity() {
 
     // ── 模型切换执行体(分片2;assembleScene 末尾装配,load_model 切换链)────────
     private var modelPipeline: XrAvatarPipeline? = null
+
+    // ── 阶段4 S5:动作/表情控制面(S3 XrMotionControl 的缝消费方)──────────────
+    // onCreate 装配、先于 brain.start()(actionCatalogProvider 在 buildSession
+    // 主线程同步取值注入 session.actionCatalog,晚装配会让首个会话拿空目录);
+    // panel motion/expr 冒烟分派、UiPanel 动作表情页缝、挥手 one-shot 都消费本对象。
+    private var motionControl: XrMotionControl? = null
 
     /**
      * 初始装配加载窗口旗(评审修复:XR_BACKGROUND_LOAD=true 时模型加载走
@@ -153,6 +160,72 @@ class MainActivity : Activity() {
         companionHost = XrCompanionHost(applicationContext, brain, mainScope) { line ->
             Log.i(TAG, line)
         }
+        // ── 阶段4 S5:动作/表情控制面装配(XrMotionControl)────────────────────
+        // 装配点先于 brain.start():actionCatalogProvider 在 buildSession(主线程
+        // 同步段)取值注入 session.actionCatalog,晚装配 = 首个会话拿空目录(LLM
+        // 动作整段失效);面板面缝(motionLoadRows/exprList/personaLoad/…)在
+        // setupUiPanel 同期传入本对象。全部闭包主线程被调(引擎调用收口主线程,
+        // Filament 1.68.3 线程契约);mount 在装配期尚为 null 属预期(λ 现读)。
+        val motion = XrMotionControl(
+            exists = ::vrmaAssetExists,
+            listAnimations = ::listVrmaAssets,
+            mount = { mount },
+            // 手动表情仲裁唯一入口(FaceDriver.applyManualExpression/clear;
+            // EmotionBlender HOLD_NO_RESET):AI 情绪谁后到谁覆盖,仲裁核心零改动。
+            // 返回 Boolean=会话就绪事实(评审修复:expr 族就绪拒绝臂):faceDriver
+            // 空(会话未装配/重建双失败)或应用在途(applyStatus busy=SAVED/APPLYING
+            // ——重建 handOver 窗口内 session 字段仍指已 close 的旧会话,写入随旧
+            // 会话销毁)一律 false,执行侧如实拒绝,不落「接受但不生效」假象
+            faceApply = { name, w ->
+                val fd = brainHost?.session?.faceDriver
+                if (fd == null || brainHost?.applyStatus?.value?.busy == true) {
+                    false
+                } else {
+                    fd.applyManualExpression(name, w)
+                    true
+                }
+            },
+            faceClear = {
+                val fd = brainHost?.session?.faceDriver
+                if (fd == null || brainHost?.applyStatus?.value?.busy == true) {
+                    false
+                } else {
+                    fd.clearManualExpression()
+                    true
+                }
+            },
+            // 词表缝分位:faceList=模型 morph 词表(faceList 徽标判定基准),
+            // faceEmotions=已知情绪词表(徽标分来源+独有名垫后),并集由
+            // XrMotionControl.expressionNames 合并(接 FaceDriver.kt:77/80)
+            faceList = {
+                brainHost?.session?.faceDriver?.availableExpressions?.toList() ?: emptyList()
+            },
+            faceEmotions = {
+                brainHost?.session?.faceDriver?.knownEmotionNames ?: emptySet()
+            },
+            busyGate = ::modelSwitchBusy,
+            defaultIdleAsset = IDLE_ASSET,
+            loadIdle = ::loadIdleAsset,
+            saveIdle = ::saveIdleAsset,
+            log = { line -> Log.i(TAG, line) },
+        )
+        motionControl = motion
+        // 会话重建/失效通知缝(评审修复:手动表情簿记跨会话清理):手动 hold 是
+        // FaceDriver 会话态,随旧会话销毁而新会话回中性——重建成功/重建双失败/
+        // 关闭时清 XrMotionControl 簿记并刷动作表情页(在页时),防「表情:」行
+        // 与 XR-STATE face 行复显过期簿记(仍宣称「保持至替换/清除」中)
+        brain.onSessionReplaced = {
+            motion.onSessionReplaced()
+            uiPanel?.onMotionOpCompleted()
+        }
+        // LLM <act:> 动作目录缝(S4 留缝,buildSession 注入 session.actionCatalog,
+        // setter 即接 GestureDriver):XR 打包 animations 全集生成目录,tag 转换
+        // 正本在 XrMotionControl.buildCatalog(与手机 sanitizeActionTag 同规则)
+        brain.actionCatalogProvider = { motion.buildCatalog(listVrmaAssets()) }
+        // XR-STATE motion 行描述缝(S4 留缝):describe 正本自带「motion: 」前缀
+        // (echo/日志双面正本),宿主缝内剥前缀——describeState 行首已带同款前缀
+        // (跨片拼合注:XrBrainHost.kt describeState 段 appendLine("motion: " + …))
+        brain.describeMotionFace = { motion.describe().removePrefix("motion: ") }
         brain.start()
         requestMicPermissionIfNeeded()
 
@@ -173,19 +246,12 @@ class MainActivity : Activity() {
             },
             onPointGround = { x, z -> walkViaContract(x, z) },
             onNotice = { msg -> brain.notice(msg) },
-            // P2 挥手回应:既有 play_anim 链路的落点(识别在 avatar-xr 的
-            // XrHandWaveDetector;动画文件经 copyXrAvatar 打进 xrapp assets)
+            // P2 挥手回应:阶段4 S5 起 one-shot 链路(此前 setIdleAnimationFromAssets
+            // 挂成 idle 循环会永久顶掉待机=既有缺陷)——播完引擎自行淡入待机,宿主
+            // 不补恢复。闸在缝内(XrMotionControl.busyGate=modelSwitchBusy 同源缝,
+            // S3 API ⑧):加载窗口/未佩戴/资产缺失由缝内如实回显 + MOTION: 观测行
             onWaveGreet = {
-                // 分片2:模型加载窗口内拒绝(挂 VRMA 触碰加载线程独占的动画状态)
-                val busy = modelSwitchBusy()
-                if (busy != null) {
-                    Log.w(TAG, "WAVE: $busy")
-                } else {
-                    val ok = mount?.setIdleAnimationFromAssets(XrInteraction.WAVE_ANIM_ASSET) ?: false
-                    if (!ok) {
-                        Log.w(TAG, "WAVE: 挥手回应动画挂载失败(缺 ${XrInteraction.WAVE_ANIM_ASSET}?)")
-                    }
-                }
+                Log.i(TAG, "WAVE: ${motion.playOneShotByAsset(XrInteraction.WAVE_ANIM_ASSET)}")
             },
         )
         interaction = inter
@@ -383,7 +449,23 @@ class MainActivity : Activity() {
         idleOn: Boolean,
     ) {
         avatarMount.setBreathEnabled(idleOn)
-        val idleOk = idleOn && avatarMount.setIdleAnimationFromAssets(IDLE_ASSET)
+        // 阶段4 S5:呼吸参数初挂(此前只挂开关,幅度/频率从不设置=拟人感全缺环):
+        // 幅度/频率取拟人感持久键现值(companionHost.liveness,同名 demo_settings
+        // motion_breath_* 键);companionHost 未装配 = 缺省,不动
+        companionHost?.liveness?.settings?.let { ls ->
+            avatarMount.setBreathAmplitudeScale(ls.breathAmplitude)
+            avatarMount.setBreathRateBpm(ls.breathRateBpm)
+        }
+        // 阶段4 S5:初始待机改持久键优先(persisted ?: IDLE_ASSET;用户「设待机」
+        // 的选择经 ai_idle_animation 持久键跨重启,无持久值回落默认)。挂载失败
+        // (持久值资产缺失)回落默认,不留「idle 不播」现场
+        val persistedIdle = if (idleOn) loadIdleAsset() else null
+        val idleOk = idleOn && avatarMount.setIdleAnimationFromAssets(persistedIdle ?: IDLE_ASSET)
+        if (idleOn && !idleOk && persistedIdle != null) {
+            Log.w(TAG, "IDLE: 持久待机 '$persistedIdle' 挂载失败(资产缺失?),回落默认 '$IDLE_ASSET'")
+            avatarMount.setIdleAnimationFromAssets(IDLE_ASSET)
+        }
+        if (persistedIdle != null) Log.i(TAG, "IDLE: 持久待机生效 '$persistedIdle'")
         avatarMount.applyTransparentSkybox()
 
         // 探针只观察正常 acquire/wait 后的真实帧，不能在装配期直接写 image 0。
@@ -496,6 +578,21 @@ class MainActivity : Activity() {
     private fun armModelPipeline(renderer: XrStereoRenderer, avatarMount: XrAvatarMount, idleOn: Boolean) {
         val h = host ?: return
         val brain = brainHost ?: return
+        // 阶段4 S5(S2 新缝):模型重载后的呼吸三连挂与待机持久选择重挂——
+        // loadModelBytes 清 breathEngine/idleSource,只挂单开关会把幅度/频率
+        // 打回引擎默认、待机选择不存续;装配期现读持久键(非构造期快照)。
+        // **两个 provider 按 idleOn 收口(评审修复)**:idle=0 诊断旋钮下置 null
+        // (pipeline 回落构造参数 breathEnabled=false / idleAsset=null),否则任
+        // 一次 load_model 后 breathSettings 恒非 null 复开呼吸、持久
+        // ai_idle_animation 有值复挂待机,无声推翻初始装配的 if (idleOn) 收口
+        // (assembleScene 同款口径;idle=0 = 切换链也保持呼吸关/待机不挂)
+        val breathSettingsSeam: (() -> MotionSettings?)? =
+            if (idleOn) {
+                { companionHost?.liveness?.settings }
+            } else {
+                null
+            }
+        val idleAssetSeam: (() -> String?)? = if (idleOn) ::loadIdleAsset else null
         val pipeline = XrAvatarPipeline(
             host = h,
             stereo = renderer,
@@ -512,6 +609,10 @@ class MainActivity : Activity() {
                 XrFrameSink(renderer, avatarMount, newMapping, frameProbeFrames, mPerWu)
             },
             tickRestore = { t -> avatarMount.tick(t) },
+            // provider 非 null = 装配收尾现读并三连挂/重挂;null = 回落构造参数
+            // (breathEnabled / idleAsset),idle=0 时两者均按上面的收口为 null
+            breathSettings = breathSettingsSeam,
+            idleAssetProvider = idleAssetSeam,
         )
         modelPipeline = pipeline
         commands?.modelSwitch = { arg -> pipeline.switchTo(arg) }
@@ -570,6 +671,50 @@ class MainActivity : Activity() {
         interaction?.floorYStageSnapshot = mount?.virtualFloorYStage()
     }
 
+    // ── 阶段4 S5:待机持久键与 XR 动作资产缝(XrMotionControl 构造参数消费)────
+
+    /**
+     * 持久待机 assets 路径读(demo_settings 的 `ai_idle_animation`;null = 从未
+     * 选过)。**值口径与手机端不同,如实声明**:手机 assets 模式存**不带**
+     * `animations/` 前缀的 relativePath(app LlmActionCatalog.idlePrefValueFor
+     * 正本),XR 侧存**带** `animations/` 前缀的 assets 相对路径(与 XR 装配
+     * 挂载/[vrmaAssetExists] 探针/[listVrmaAssets] 直通;XR 无 ext: 外置模式)。
+     * 两端 sandbox 独立且阶段4 无导入导出,不构成行为冲突;阶段5 导入导出若涉
+     * 该键须按端内口径转换,防踩。键名复用手机同名键(正本 app LlmActionCatalog
+     * .KEY_IDLE_ANIMATION:7),XR 侧键常量本地声明,不 import :app。
+     */
+    private fun loadIdleAsset(): String? =
+        applicationContext.getSharedPreferences(XrAiPrefs.PREFS_NAME, MODE_PRIVATE)
+            .getString(IDLE_ANIMATION_PREF_KEY, null)?.takeIf { it.isNotBlank() }
+
+    /** 持久待机 assets 路径写(null = 清持久键,装配回落默认 [IDLE_ASSET])。 */
+    private fun saveIdleAsset(value: String?) {
+        val sp = applicationContext.getSharedPreferences(XrAiPrefs.PREFS_NAME, MODE_PRIVATE)
+        if (value == null) sp.edit().remove(IDLE_ANIMATION_PREF_KEY).apply()
+        else sp.edit().putString(IDLE_ANIMATION_PREF_KEY, value).apply()
+    }
+
+    /** assets 存在性探针(assets.open(path).use;XrCommands.play_anim 同款口径)。 */
+    private fun vrmaAssetExists(path: String): Boolean = try {
+        applicationContext.assets.open(path).use { true }
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * XR 打包 animations 全集(assets.list("animations") 过滤 .vrma 后**补带
+     * animations/ 前缀**——XrMotionControl 的统一 assets 相对路径口径:exists
+     * 探针/挂载/持久键值/buildCatalog 分类都按带前缀路径直通;= build.gradle
+     * .kts copyXrAvatar 的打包清单 + xrapp 自有 assets/animations 正本,共 7 件)。
+     * LLM `<act:>` 目录与 panel motion list 的白名单同源。
+     */
+    private fun listVrmaAssets(): List<String> = try {
+        applicationContext.assets.list("animations")?.filter { it.endsWith(".vrma") }
+            ?.map { "animations/$it" } ?: emptyList()
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
     // ── 阶段0 UI 面板 POC 装配(§5.1)──────────────────────────────────────────
 
     /** 面板装配:View 宿主 + 射线→触摸桥 + 握把长按开关 + XR_CMD panel 通道。 */
@@ -586,6 +731,15 @@ class MainActivity : Activity() {
             ::charLoadInboxSeam, ::charImportInboxSeam, ::pickDocumentSeam,
             // 分片5:世界书子页缝(列表/操作/生效书快照同步读,SAF 发起共用导入器)
             ::lorePageRowsSeam, ::loreRunActionSeam, ::loreActiveInfoSeam, ::pickDocumentSeam,
+            // ── 阶段4 S5:动作表情页 + 拟人感子页缝(S4 UiPanelMotionPage/
+            // UiPanelPersonaPage 新缝;动作/表情与 panel motion/expr 冒烟同一条
+            // 执行面,拟人感与 panel liveness 冒烟同一条 companion 缝)──────────
+            motionLoadRows = ::motionLoadRowsSeam,
+            motionRunAction = ::motionRunActionSeam,
+            exprList = ::exprListSeam,
+            exprRunAction = ::exprRunActionSeam,
+            personaLoad = ::personaLoadSeam,
+            personaApply = ::personaApplySeam,
         ) { line -> Log.i(TAG, line) }
         uiPanel = panel
         OpenXrHost.uiPanelListener = panel
@@ -612,7 +766,11 @@ class MainActivity : Activity() {
         Log.i(TAG, "UI-PANEL: 装配完成(握把单独长按开/关;XR_CMD panel ${PanelSmokeCmd.PANEL_SUBS_TEXT};" +
             "设置页「保存并生效」→ companion.apply 保存生效链已接;" +
             "人物页卡列表/事务/导入已接,SAF 双码 4002/4003;" +
-            "世界书子页总开关/生效书/书列表/导入已接)")
+            "世界书子页总开关/生效书/书列表/导入已接;" +
+            "动作表情页行列表/播一次/循环/设待机/停止+表情 Set/清除已接;" +
+            "拟人感子页七值读写热应用已接;" +
+            "三族入口=panel liveness get|set <字段> <值> / panel motion list|play|loop|" +
+            "stop|idle <id|null>|state / panel expr list|set <名> [权重]|clear;help 自动跟随)")
     }
 
     /**
@@ -703,7 +861,114 @@ class MainActivity : Activity() {
                 }
                 XrPanelLoreCmd.acceptedEcho(cmd.op.op)
             }
+            // ── liveness/motion/expr 三族(阶段4 S5;全部同步快速,无 ctx 异步两段
+            // 式):liveness 走 companion 拟人感缝(§6.1 ①热应用,不重建会话不设
+            // 闸),motion/expr 走 [XrMotionControl] 同步回显——两族闸(模型加载
+            // 窗口)在缝内,与动作表情页手指路径同一条执行面;完成即刷对应页
+            // (onPersonaOpCompleted/onMotionOpCompleted,ctx/char/lore 同款形态)
+            is PanelSmokeCmd.Liveness -> {
+                val echo = personaLiveness(cmd.op)
+                uiPanel?.onPersonaOpCompleted()
+                echo
+            }
+            is PanelSmokeCmd.Motion -> {
+                val echo = personaMotion(cmd.op)
+                uiPanel?.onMotionOpCompleted()
+                echo
+            }
+            is PanelSmokeCmd.Expr -> {
+                val echo = personaExpr(cmd.op)
+                uiPanel?.onMotionOpCompleted()
+                echo
+            }
             is PanelSmokeCmd.Usage -> PanelSmokeCmd.usageEcho(cmd.message)
+        }
+    }
+
+    // ── 拟人感/动作/表情三族执行缝(阶段4 S5;S2 XrPanelPersonaCmd 解析正本的
+    // 执行侧;与动作表情页/拟人感子页手指路径同一条执行面)────────────────────────
+
+    /**
+     * liveness 族执行(get/set 七字段;§6.1 ①热应用类):get = 当前设置单字段
+     * 读回(格式与 [XrLivenessLine.valuesLine] 逐字段同款);set =
+     * [XrLivenessLine.parseValue] 解析+clamp(取值域正本,非有限值拒绝)→
+     * [XrCompanionHost.applyLiveness](持久+活会话热应用一体,不重建会话不设
+     * busy 闸)。companion 未装配 = 如实拒绝。
+     */
+    private fun personaLiveness(cmd: XrPanelPersonaCmd.Liveness): String {
+        val companion = companionHost
+            ?: return "liveness: companion 未接线(用例装配未完成)"
+        return when (cmd) {
+            is XrPanelPersonaCmd.Liveness.Get ->
+                XrPanelPersonaCmd.livenessGetEcho(
+                    cmd.field, livenessFieldValue(companion.liveness.settings, cmd.field))
+            is XrPanelPersonaCmd.Liveness.Set ->
+                when (val parsed =
+                    XrLivenessLine.parseValue(companion.liveness.settings, cmd.field, cmd.value)) {
+                    is XrLivenessLine.ValueParse.Ok ->
+                        "liveness set ${cmd.field.key}: " +
+                            companion.applyLiveness(parsed.updated) +
+                            " ${XrLivenessLine.valuesLine(parsed.updated)}" +
+                            (if (parsed.clamped) "(原值越界已钳进取值域)" else "")
+                    is XrLivenessLine.ValueParse.Fail -> "liveness set: ${parsed.reason}"
+                }
+        }
+    }
+
+    /** liveness get 单字段读回格式(与 [XrLivenessLine.valuesLine] 逐字段同款)。 */
+    private fun livenessFieldValue(m: MotionSettings, field: XrLivenessLine.Field): String =
+        when (field) {
+            XrLivenessLine.Field.BREATH -> if (m.breathEnabled) "on" else "off"
+            XrLivenessLine.Field.BREATH_AMP -> "%.2f".format(m.breathAmplitude)
+            XrLivenessLine.Field.BREATH_RATE -> "%.1f".format(m.breathRateBpm)
+            XrLivenessLine.Field.SACCADE -> if (m.saccadeEnabled) "on" else "off"
+            XrLivenessLine.Field.JITTER -> "%.3f".format(m.saccadeJitter)
+            XrLivenessLine.Field.BLINK -> if (m.blinkEnabled) "on" else "off"
+            XrLivenessLine.Field.BLINK_IVL -> "%.1f".format(m.blinkIntervalS)
+        }
+
+    /**
+     * motion 族执行(list/play/loop/stop/idle/state):执行正本 [XrMotionControl]
+     * (统一前置闸/id 前缀解析/引擎三缝全在缝内,同步回显;一次动作宿主不手动补
+     * 恢复——引擎 handleOneShotCompletion 自行淡入待机)。List 行文本正本
+     * [XrPanelPersonaCmd.motionListRow](looping 标记恒 false:引擎无循环查询缝)。
+     */
+    private fun personaMotion(cmd: XrPanelPersonaCmd.Motion): String {
+        val control = motionControl
+            ?: return "motion: 控制面未装配(装配未完成)"
+        return when (cmd) {
+            XrPanelPersonaCmd.Motion.List -> XrPanelPersonaCmd.motionListEcho(
+                control.animationIds().mapIndexed { i, id ->
+                    XrPanelPersonaCmd.motionListRow(
+                        i + 1, id,
+                        looping = false,
+                        idle = id == control.currentIdleAsset(),
+                    )
+                },
+            )
+            is XrPanelPersonaCmd.Motion.Play -> control.playOneShot(cmd.id)
+            is XrPanelPersonaCmd.Motion.Loop -> control.playLoop(cmd.id)
+            XrPanelPersonaCmd.Motion.Stop -> control.stop()
+            is XrPanelPersonaCmd.Motion.SetIdle -> control.setIdle(cmd.id)
+            XrPanelPersonaCmd.Motion.State -> control.describe()
+        }
+    }
+
+    /**
+     * expr 族执行(list/set/clear):执行正本 [XrMotionControl]——手动表情仲裁
+     * 唯一入口(faceDriver.applyManualExpression/clear),两族闸同样前置(加载
+     * 窗口内拒收=如实回显,不落「接受但不生效」假象);List 行文本 =
+     * [exprListSeam] 同源(动作表情页与冒烟共用 [XrPanelPersonaCmd.exprListRow]
+     * 正本,词表=模型词表+已知情绪并集)。
+     */
+    private fun personaExpr(cmd: XrPanelPersonaCmd.Expr): String {
+        val control = motionControl
+            ?: return "expr: 控制面未装配(装配未完成)"
+        return when (cmd) {
+            XrPanelPersonaCmd.Expr.List ->
+                XrPanelPersonaCmd.exprListEcho(exprListSeam().map { it.text })
+            is XrPanelPersonaCmd.Expr.Set -> control.setExpression(cmd.name, cmd.weight)
+            XrPanelPersonaCmd.Expr.Clear -> control.clear()
         }
     }
 
@@ -941,6 +1206,87 @@ class MainActivity : Activity() {
         companionHost?.loreActiveInfo()
             ?: XrPanelLoreCmd.ActiveInfo(false, null, null, null, null, 0)
 
+    // ── 动作表情页/拟人感子页缝(阶段4 S5;S4 新缝,手指路径与冒烟同一条执行面)──
+
+    /**
+     * 动作页整页快照缝(UiPanel.motionLoadRows):行清单 = [XrMotionControl
+     * .animationIds] 全集按 [XrPanelPersonaCmd.motionListRow] 正本构造——looping
+     * 标记恒 false(引擎无循环查询缝,簿记不提供,describe 已如实声明),idle 标记
+     * = 当前生效待机([XrMotionControl.currentIdleAsset]);状态行 = describe 正本
+     * (与 `panel motion state` 同源);当前手动表情 = currentManualExpression。
+     * 控制面未装配 = 空列表+占位(S4 默认空实现同语义)。
+     */
+    private fun motionLoadRowsSeam(): UiPanelMotionPage.MotionSnapshot {
+        val control = motionControl
+            ?: return UiPanelMotionPage.MotionSnapshot(emptyList(), "", null)
+        val idleAsset = control.currentIdleAsset()
+        return UiPanelMotionPage.MotionSnapshot(
+            rows = control.animationIds().mapIndexed { i, id ->
+                UiPanelMotionPage.MotionRow(
+                    index1 = i + 1,
+                    id = id,
+                    text = XrPanelPersonaCmd.motionListRow(
+                        i + 1, id, looping = false, idle = id == idleAsset),
+                    idle = id == idleAsset,
+                )
+            },
+            stateLine = control.describe(),
+            currentExpression = control.currentManualExpression(),
+        )
+    }
+
+    /**
+     * 动作族操作执行缝(UiPanel.motionRunAction):与 `panel motion` 冒烟**同一
+     * 执行函数** [personaMotion](XrMotionControl 执行正本;闸/id 解析/引擎链全在
+     * 缝内,同步回显,主线程)。
+     */
+    private fun motionRunActionSeam(cmd: XrPanelPersonaCmd.Motion, onDone: (String) -> Unit) {
+        onDone(personaMotion(cmd))
+    }
+
+    /**
+     * 表情词表读缝(UiPanel.exprList):行数据 = [XrMotionControl.expressionNames]
+     * 词表(模型词表+已知情绪并集)按 [XrPanelPersonaCmd.exprListRow] 正本构造,
+     * 来源徽标按 FaceDriver 双词表归属(availableExpressions → 模型词表,否则
+     * 已知情绪;与 faceList/faceEmotions 构造缝同源,FaceDriver.kt:77/80)。
+     * 控制面未装配 = 空词表(未接线语义)。
+     */
+    private fun exprListSeam(): List<UiPanelMotionPage.ExprRow> {
+        val control = motionControl ?: return emptyList()
+        val model = brainHost?.session?.faceDriver?.availableExpressions ?: emptySet()
+        return control.expressionNames().map { name ->
+            UiPanelMotionPage.ExprRow(
+                name = name,
+                text = XrPanelPersonaCmd.exprListRow(
+                    name,
+                    if (name in model) XrPanelPersonaCmd.ExprSource.MODEL
+                    else XrPanelPersonaCmd.ExprSource.KNOWN,
+                ),
+            )
+        }
+    }
+
+    /**
+     * 表情族操作执行缝(UiPanel.exprRunAction):与 `panel expr` 冒烟**同一执行
+     * 函数** [personaExpr](手动表情仲裁唯一入口在缝内,同步回显)。
+     */
+    private fun exprRunActionSeam(cmd: XrPanelPersonaCmd.Expr, onDone: (String) -> Unit) {
+        onDone(personaExpr(cmd))
+    }
+
+    /** 拟人感七值快照缝(UiPanel.personaLoad;= companionHost.liveness.settings 现读)。 */
+    private fun personaLoadSeam(): MotionSettings =
+        companionHost?.liveness?.settings ?: MotionSettings()
+
+    /**
+     * 拟人感七值提交缝(UiPanel.personaApply):整份设置 → [XrCompanionHost
+     * .applyLiveness](持久+热应用一体,§6.1 ①热应用类;键名/取值域正本不动,
+     * 不发明新键)。companion 未装配 = 无效果(与 S4 默认空实现同语义)。
+     */
+    private fun personaApplySeam(settings: MotionSettings) {
+        companionHost?.applyLiveness(settings)
+    }
+
     /** SAF 回传 → host 导入缝(kind 直入;echo 上 logcat+lastNotice,人物页与世界书子页随刷新钩子刷)。 */
     private fun importSafDocument(kind: XrImportKind, uri: Uri) {
         mainScope.launch {
@@ -1044,6 +1390,8 @@ class MainActivity : Activity() {
         brainHost?.close()
         brainHost = null
         companionHost = null  // 无 close 面(init 装配/apply 入口;scope=mainScope 一并取消)
+        // 阶段4 S5:动作/表情控制面收口(仅闭包持有 assets/prefs,无引擎资源)
+        motionControl = null
         mainScope.cancel()
         // stop() 内部先主线程 sink.destroy(Filament 渲染半场)→ XR 线程退出 → nativeStop
         host?.stop()
@@ -1084,6 +1432,14 @@ class MainActivity : Activity() {
 
         /** VRMA idle 库选曲:animations/01_待机与站姿/Neutral Idle.vrma(原地中立待机)。 */
         const val IDLE_ASSET = "animations/Neutral Idle.vrma"
+
+        /**
+         * 待机动作持久化键(demo_settings;手机端正本 app LlmActionCatalog
+         * .KEY_IDLE_ANIMATION:7 同名键,XR 侧常量本地声明,不 import :app)。
+         * 值 = 带 animations/ 前缀的 assets 相对路径(XR 侧口径,与手机端不带
+         * 前缀的 relativePath 不同;口径注见 [loadIdleAsset] KDoc)。
+         */
+        private const val IDLE_ANIMATION_PREF_KEY = "ai_idle_animation"
 
         /**
          * 走动步态(手机端默认走步正本 app SceneMetaParser.DEFAULT_WALK_CLIP:124,

@@ -1,6 +1,7 @@
 package com.neethu.aiavatar_xr
 
 import android.util.Log
+import com.neethu.avatarcompanion.liveness.MotionSettings
 import com.neethu.avatarxr.OpenXrHost
 import com.neethu.corelib.xr.XrAvatarMount
 import com.neethu.corelib.xr.XrStereoRenderer
@@ -41,7 +42,9 @@ import com.neethu.corelib.xr.XrWorldMapping
  * 还原旧 sink,无重锚,人物位零扰动)。
  *
  * 线程:全部方法与回调都在主线程(广播 onReceive / mount 的 mainHandler 回调);
- * [shutdown] 后全部回调静默丢弃(onDestroy 竞态防御)。
+ * [shutdown] 后全部回调静默丢弃(onDestroy 竞态防御)。两个 provider 闭包
+ * ([breathSettings]/[idleAssetProvider],阶段4 分片1 呼吸/idle 重挂参数化)
+ * 同为主线程闭包(装配回调主线程调用),不得触碰 XR/加载线程。
  */
 class XrAvatarPipeline(
     private val host: OpenXrHost,
@@ -67,6 +70,23 @@ class XrAvatarPipeline(
     private val makeSink: (mapping: XrWorldMapping, metersPerWorldUnit: Float) -> XrFrameSink,
     /** tickHandler 恢复值(与初始装配同一条 lambda:mount::tick)。 */
     private val tickRestore: (Long) -> Unit,
+    /**
+     * 呼吸重挂 provider(阶段4 分片1;默认 null = 逐位旧行为,MainActivity 未改
+     * 前编译不受影响):非空时装配收尾按 [MotionSettings] 三连挂
+     * setBreathEnabled/setBreathAmplitudeScale/setBreathRateBpm——loadModelBytes
+     * 清 breathEngine,只挂单开关会把幅度/频率打回引擎默认(模型重载后呼吸参数
+     * 不存续);provider 回 null 时回落旧行为(构造参数 [breathEnabled] 单开关)。
+     * **主线程闭包**(装配回调主线程),不得触碰 XR/加载线程。
+     */
+    private val breathSettings: (() -> MotionSettings?)? = null,
+    /**
+     * idle 重挂 provider(阶段4 分片1;默认 null = 逐位旧行为,MainActivity 未改
+     * 前编译不受影响):非空时装配收尾取 `provider?.invoke() ?: [idleAsset]`——
+     * 待机选择跨模型切换保留(S5 接持久化读取);provider 回 null = 回落构造参
+     * 数 [idleAsset](默认 IDLE_ASSET)。**主线程闭包**(装配回调主线程),不得
+     * 触碰 XR/加载线程。
+     */
+    private val idleAssetProvider: (() -> String?)? = null,
 ) {
 
     /** 尝试内加载程(回调闭包携带,装配路径按程分流)。 */
@@ -309,11 +329,24 @@ class XrAvatarPipeline(
         val gaitOk = mount.setWalkGait(gaitAsset, gaitBaseSpeed)
         if (!gaitOk) Log.w(TAG, "MODEL-SWITCH: 步态重挂失败(walkToStage 将 NO_GAIT 拒绝)")
         remountVirtualFloor()
-        if (idleAsset != null) {
-            val idleOk = mount.setIdleAnimationFromAssets(idleAsset)
-            if (!idleOk) Log.w(TAG, "MODEL-SWITCH: idle 重挂失败($idleAsset)")
+        // idle 重挂(阶段4 分片1):provider 优先(S5 接持久化读取,待机选择跨
+        // 模型切换保留),provider 回 null 或未装配 = 构造参数 idleAsset(旧行为)
+        val idlePath = idleAssetProvider?.invoke() ?: idleAsset
+        if (idlePath != null) {
+            val idleOk = mount.setIdleAnimationFromAssets(idlePath)
+            if (!idleOk) Log.w(TAG, "MODEL-SWITCH: idle 重挂失败($idlePath)")
         }
-        mount.setBreathEnabled(breathEnabled)
+        // 呼吸重挂(阶段4 分片1):provider 非空 = 按 MotionSettings 三连挂
+        // (开关+幅度+频率,loadModelBytes 清 breathEngine 后不回引擎默认);
+        // null = 逐位旧行为(固定 breathEnabled 单开关)
+        val breath = breathSettings?.invoke()
+        if (breath != null) {
+            mount.setBreathEnabled(breath.breathEnabled)
+            mount.setBreathAmplitudeScale(breath.breathAmplitude)
+            mount.setBreathRateBpm(breath.breathRateBpm)
+        } else {
+            mount.setBreathEnabled(breathEnabled)
+        }
         // 新 sink 先建后换(瘦对象,按新 s 重建;关闸时原子换引用)
         val newSink = makeSink(newMapping, info.metersPerWorldUnit)
         closeLoadWindow(restoreSavedSink = false, pendingSink = newSink)

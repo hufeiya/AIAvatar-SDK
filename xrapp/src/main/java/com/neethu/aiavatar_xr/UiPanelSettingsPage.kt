@@ -31,9 +31,11 @@ import com.neethu.avatarcompanion.ai.AiChatPrefs
  *
  * 保存按钮(分片4 接线):整份提交草稿(五字段 mergeInto base)→ [onSave]
  * → XrCompanionHost.apply(next, previous) → rebuildSession;状态行随
- * [onApplyStatus] 直显四态(已保存/正在应用…/已生效/失败:<原因>,文案正本
- * XrApplyStatus.statusLine),busy(SAVED/APPLYING)期间按钮禁用。显式决策
- * (评审意见9)见 [SettingsFormState] 类 KDoc:本阶段表单不做前置校验。
+ * [onApplyStatus] 直显四态(已保存/正在应用…/已生效/失败:<原因>;渲染经
+ * [XrStatusOwner.settingsStatusLine] 正本——阶段3 遗留 #8 收口:人物事务认领
+ * 共享状态机期间 AI 四态行隐藏,见该方法 KDoc 与残留声明),busy(SAVED/
+ * APPLYING)期间按钮禁用。显式决策(评审意见9)见 [SettingsFormState] 类 KDoc:
+ * 本阶段表单不做前置校验。
  */
 class UiPanelSettingsPage(
     private val themed: Context,
@@ -221,14 +223,26 @@ class UiPanelSettingsPage(
     // ── 应用状态回推 / 保存提交(分片4;UiPanel.onApplyStatus 主线程转发)──────
 
     /**
-     * 应用状态回推(UiPanel.onApplyStatus 转发,主线程):状态行四态直显 +
-     * busy(SAVED/APPLYING)期间保存按钮禁用;APPLIED 后草稿重载一次(与落盘
+     * 应用状态回推(UiPanel.onApplyStatus 转发,主线程):状态行渲染经
+     * [XrStatusOwner.settingsStatusLine] 正本(阶段3 遗留 #8 收口)+ busy
+     * (SAVED/APPLYING)期间保存按钮禁用;APPLIED 后草稿重载一次(与落盘
      * 配置对齐,后续编辑的 base 不落旧值)。重画由调用方 markDirty 统一触发。
+     *
+     * @param charTxInFlight 人物事务在途旗(UiPanel 读 charTxState 缝现判,带默认
+     *   false 保既有调用点编译):true = 人物事务正认领共享状态机,本页状态行
+     *   隐藏(机器上的 SAVED/APPLYING/APPLIED/FAILED 描述的是人物事务推进,
+     *   AI 四态文案不渗到设置页——「已生效」不属于没保存过 AI 配置的用户)。
+     *   false = [XrApplyStatus.statusLine] 原文直显(IDLE 隐藏该行)。
+     *
+     * 已知残留(如实声明,不扩):**ctx 操作(上下文切换/新建/删除)认领共享
+     * 状态机期间的四态渗漏仍在**——状态机无 owner 字段,UiPanel 无法判别
+     * 「机器上的在途态属于谁」,扩 owner 字段 = 状态机 API 面变更,归后续分片;
+     * 本收口只解决人物事务一族的张冠李戴,缺陷范围与收口前相同,不劣化。
      */
-    fun onApplyStatus(status: XrApplyStatus) {
-        statusView?.text = status.statusLine()
-        statusView?.visibility =
-            if (status.phase == ApplyPhase.IDLE) View.GONE else View.VISIBLE
+    fun onApplyStatus(status: XrApplyStatus, charTxInFlight: Boolean = false) {
+        val line = XrStatusOwner.settingsStatusLine(status, charTxInFlight)
+        statusView?.text = line.orEmpty()
+        statusView?.visibility = if (line == null) View.GONE else View.VISIBLE
         saveButton?.let { b ->
             val enabled = !status.busy && state != null
             b.isEnabled = enabled

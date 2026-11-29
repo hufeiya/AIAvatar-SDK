@@ -38,6 +38,7 @@ import com.neethu.orchestrator.facade.asrProviderFor
 import com.neethu.orchestrator.facade.resolveAsrModel
 import com.neethu.orchestrator.facade.resolveEdgeVoice
 import com.neethu.orchestrator.facade.resolveTtsModel
+import com.neethu.orchestrator.gesture.ActionEntry
 import com.neethu.orchestrator.session.AvatarEvent
 import com.neethu.orchestrator.session.AvatarSession
 import com.neethu.orchestrator.session.ConversationPhase
@@ -168,6 +169,32 @@ class XrBrainHost(
     fun attachCompanion(host: XrCompanionHost) {
         companionHost = host
     }
+
+    /**
+     * LLM `<act:>` 动作目录注入缝(阶段4 S5 接线;分片1 只留缝):null = 默认
+     * 空目录 = 现行为——空目录下动作 tag 在 TagCapabilityRegistry 层即被拒
+     * (AvatarSession.kt:1333-1340/1355,UNKNOWN_NAME 可观测)。非空时
+     * [buildSession] 装配完成后取值注入 `session.actionCatalog`(该 setter 即接
+     * GestureDriver,AvatarSession.kt:334-339)。闭包在主线程被调
+     * ([buildSession] 主线程装配),不得触碰 XR/加载线程。
+     */
+    var actionCatalogProvider: (() -> List<ActionEntry>)? = null
+
+    /**
+     * 动作/表情面板描述缝(阶段4 S5 接 XrMotionControl.describe;分片1 只留缝):
+     * [describeState] 的 motion 行取值,null 返回值或缝未装配时显示「(未装配)」。
+     * 闭包主线程被调(state 构造在主线程)。
+     */
+    var describeMotionFace: (() -> String?)? = null
+
+    /**
+     * 会话替换/失效通知缝(阶段4 S5 评审修复:手动表情簿记跨会话清理):宿主
+     * (MainActivity)用它清 XrMotionControl 手动表情簿记并刷动作表情页。触发点
+     * = [adoptRebuiltSession](重建成功)/重建双失败 session=null/[close](全生命
+     * 周期关闭)——手动 hold 是 FaceDriver 会话态,随旧会话销毁即回中性,簿记
+     * 不清则面板/state 行复显过期口径。未接线 = no-op;主线程被调。
+     */
+    var onSessionReplaced: (() -> Unit)? = null
 
     /** 当前上下文 id(活值:companion 接线后取 contexts.contextId,轮换即见新 id)。 */
     private fun currentContextId(): String =
@@ -362,6 +389,9 @@ class XrBrainHost(
             // pendingGreeting 延迟激活时补播(greeted 闸 + onSessionAvailable 语义
             // 双保险,计划 §6.2「重建 session 不重复触发」)
             companionHost?.selectCharacter?.onSessionAvailable(s)
+            // 拟人感重放(阶段4 分片1;MotionSettings KDoc 明文要求:会话(重)建
+            // 后由调用方 applyTo 重放,呼吸/视线/眨眼跨会话存续;未装配 = no-op)
+            companionHost?.liveness?.applyTo(s)
         }
         log("BRAIN: 会话装配 ${if (brainReady) "完成" else "失败"} " +
             "llm=${prefs.llmConfigured} ttsReady=${prefs.ttsReady} " +
@@ -761,8 +791,13 @@ class XrBrainHost(
         if (llmAssembly != null) {
             s.llmConfig = llmAssembly.config
         }
+        // LLM <act:> 目录注入点(阶段4 分片1 缝,S5 接线;默认 null = 空目录 =
+        // 现行为,动作 tag 在 TagCapabilityRegistry 层即被拒)。setter 即接
+        // GestureDriver(AvatarSession.kt:334-339),主线程装配段直调
+        s.actionCatalog = actionCatalogProvider?.invoke().orEmpty()
         log("BRAIN: 会话存储已注入 Room 历史(session=${currentContextId()})+长期记忆+关系库" +
-            "(:avatar-companion CompanionStores;XR 独立 sandbox)")
+            "(:avatar-companion CompanionStores;XR 独立 sandbox)" +
+            if (s.actionCatalog.isNotEmpty()) ";动作目录 ${s.actionCatalog.size} 条" else "")
         return s
     }
 
@@ -929,6 +964,10 @@ class XrBrainHost(
             } catch (t2: Throwable) {
                 val secondReason = t2.message ?: t2::class.java.simpleName
                 session = null
+                // 手动表情簿记随会话失效清零(阶段4 评审修复,通知缝见
+                // [onSessionReplaced];session=null 空档内 expr 族由就绪拒绝臂
+                // 如实拒绝,不再落「接受但不生效」假象)
+                onSessionReplaced?.invoke()
                 // 恢复构建也抛出的孤儿 Job(构造期可能已启动协程)一并撤,不留
                 // 无主协程到下次保存/关闭
                 sessionJob?.cancel()
@@ -954,7 +993,10 @@ class XrBrainHost(
     /** 重建成功收尾:换引用 → 面部驱动重启(FaceDriver 随会话实例重建,必须在
      *  新会话上再 start;开场白不重播——greeted 闸已挡,计划 §6.2「重建 session
      *  不重复触发」)→ 重挂事件 collector → 会话重放(companion 已装配时重放卡
-     *  人设+世界书,分片1;开场白只在 pendingGreeting 延迟激活时补播,同上)。 */
+     *  人设+世界书,分片1;开场白只在 pendingGreeting 延迟激活时补播,同上)+
+     *  拟人感重放(阶段4 分片1:onSessionAvailable 同位 [UpdateLiveness.applyTo],
+     *  视线/眨眼属 FaceDriver 会话态、呼吸经 pipeline.breathSettings 重挂,此处
+     *  补 FaceDriver 侧存续;未装配 = no-op)。 */
     private fun adoptRebuiltSession(s: AvatarSession) {
         session = s
         s.startFaceDriving()
@@ -962,6 +1004,10 @@ class XrBrainHost(
             s.events.collect { event -> onEvent(event) }
         }
         companionHost?.selectCharacter?.onSessionAvailable(s)
+        companionHost?.liveness?.applyTo(s)
+        // 手动表情簿记随会话替换清零(阶段4 评审修复:旧会话 FaceDriver 已销毁,
+        // 新会话回中性;通知缝见 [onSessionReplaced])
+        onSessionReplaced?.invoke()
     }
 
     /** buildSession 的抛错版([ContextHandover.handOver] 的 buildNew 要求非 null;
@@ -1299,6 +1345,9 @@ class XrBrainHost(
             Log.e("AvatarXR", "BRAIN: session.close 异常", t)
         }
         session = null
+        // 手动表情簿记随会话关闭清零(阶段4 评审修复,通知缝见 [onSessionReplaced];
+        // 全生命周期关闭,面板随 Activity 拆除,刷新缝 no-op 安全)
+        onSessionReplaced?.invoke()
         // 会话级协程随生命周期 Job 撤(与 rebuildSession 步②同款;onDestroy 撤
         // mainScope 亦级联到此,这里显式收口)
         sessionJob?.cancel()
@@ -1332,6 +1381,27 @@ class XrBrainHost(
             is AvatarEvent.TurnCompleted ->
                 log("TTS 链路: 回合完成 interrupted=${event.interrupted}")
             is AvatarEvent.PlaybackInterrupted -> log("TTS 链路: 播放被打断")
+            // AI 情绪观测(阶段4 分片1;观测标记正本形态):EmotionChanged 实际在
+            // 句子开播时刻由 AvatarSession onPlaybackStarted→applyEmotionCues 发射
+            // (AvatarSession.kt:584-592),与手动表情(XrMotionControl 补位日志,
+            // 引擎手动链不 emit 事件)仲裁不互相覆盖——本行只观测,不写会话态
+            is AvatarEvent.EmotionChanged -> log(
+                "EMOTION: ai cue=${event.cue.name} " +
+                    "w=${"%.2f".format(event.cue.intensity)}(句子开播时刻应用)")
+            // LLM 动作观测(<act:> 目录注入后随目录起播;S5 接 actionCatalogProvider)
+            is AvatarEvent.ActionStarted ->
+                log("MOTION-ACT: tag=${event.tag} label=${event.label}")
+            // 词表外可见(阶段4 分片1;词表外/校验拒绝此前落 else Unit 不可见):
+            // UnknownTag = 模型自造名字(常态,AvatarSession.kt:1322 注释),
+            // TagRejected = 校验/执行拒绝(冒烟等价判定只认 RESOURCE_LOAD_FAILED,
+            // 不认 UNKNOWN_NAME)
+            is AvatarEvent.TagRejected -> Log.w(
+                "AvatarXR",
+                "TAG-REJECT: kind=${event.kind} raw=${event.raw} " +
+                    "reason=${event.reason}(校验拒绝,未进语音)")
+            is AvatarEvent.UnknownTag -> Log.w(
+                "AvatarXR",
+                "TAG-UNKNOWN: kind=${event.kind} raw=${event.raw}(词表外,未进语音)")
             else -> Unit
         }
         pushEvent(
@@ -1339,6 +1409,10 @@ class XrBrainHost(
                 is AvatarEvent.TurnFailed -> "TurnFailed: ${event.error.message}"
                 is AvatarEvent.SentenceStarted -> "#${event.sequence} \"${event.text.take(20)}\""
                 is AvatarEvent.TurnCompleted -> "TurnCompleted(interrupted=${event.interrupted})"
+                is AvatarEvent.EmotionChanged -> "EMOTION(ai) ${event.cue.name}"
+                is AvatarEvent.ActionStarted -> "MOTION-ACT ${event.tag}"
+                is AvatarEvent.TagRejected -> "TAG-REJECT ${event.kind}:${event.raw.take(16)}"
+                is AvatarEvent.UnknownTag -> "TAG-UNKNOWN ${event.kind}:${event.raw.take(16)}"
                 else -> event::class.simpleName ?: "Event"
             }
         )
@@ -1388,6 +1462,12 @@ class XrBrainHost(
         // 库册数;书操作热应用与会话重建重放(SelectCharacter.onSessionAvailable)
         // 都以库 prefs+filesDir 为正本,本行观察库态与生效态
         appendLine("lore: " + (companionHost?.describeLore() ?: "companion 未接线"))
+        // 拟人感行(阶段4 分片1):motion_* 七键当前取值(热应用+会话(重)建重放
+        // 的正本态;companionHost.describeLiveness → XrLivenessLine 文案正本)
+        appendLine(companionHost?.describeLiveness() ?: "liveness: companion 未接线")
+        // 动作/表情行(阶段4 分片1 留缝,S5 接 XrMotionControl.describe;
+        // 缝未装配或无内容 = 占位「(未装配)」)
+        appendLine("motion: " + (describeMotionFace?.invoke() ?: "(未装配)"))
         val applySt = applyStatusMachine.state.value
         appendLine("apply: phase=${applySt.phase} gen=${applySt.generation}" +
             (applySt.contextId?.let { " contextId=$it" } ?: "") +

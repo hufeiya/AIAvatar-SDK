@@ -27,6 +27,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.neethu.avatarcompanion.ai.AiChatPrefs
 import com.neethu.avatarcompanion.ai.loadAiPrefs
+import com.neethu.avatarcompanion.liveness.MotionSettings
 import com.neethu.avatarxr.OpenXrHost
 import com.neethu.avatarxr.XrSubtitleQuadPose
 
@@ -69,13 +70,18 @@ object XrHeadPoseCache {
  * [PanelTab](对话/人物/动作表情/设置)。页内容:对话 = 会话状态摘要
  * ([chatSummaryLines] 回调取行文本,聊天展示仍由 SubtitlePanel 独立 quad 承担,
  * 不做聊天列表);人物 = [UiPanelCharacterPage](分片4:卡列表/开场白选择/
- * 人物切换事务/导入区,与 char 冒烟同一条执行面);动作表情 = 占位(阶段4
- * 接入);设置 = 子导航容器([SettingsSubTab] 四子页,分片1:AI 表单
+ * 人物切换事务/导入区,与 char 冒烟同一条执行面);动作表情 = [UiPanelMotionPage]
+ * (阶段4:listAnimations 行列表 播一次|循环|设待机 / 顶部停止 / 表情词表
+ * Set w=1.0 / 清除,与 motion/expr 冒烟同一条执行面,行文本正本 motionListRow);
+ * 设置 = 子导航容器([SettingsSubTab] 四子页,分片1:AI 表单
  * [UiPanelSettingsPage] 逐位保留 + 上下文子页 [UiPanelContextPage] + 世界书子页
  * [UiPanelLorebookPage](分片5:总开关/生效书行/书列表/SAF 导入,与 lore 冒烟
- * 同一条执行面);拟人感占位归阶段4;AI 表单的分片3 五字段草稿 + 分片4「保存并生效」
- * 接线不变:按钮经 [onSaveSettings] → XrCompanionHost.apply,状态行随
- * [onApplyStatus] 直显四态,Key 明文不出现在任何回显/日志/状态行)。
+ * 同一条执行面)+ 拟人感子页 [UiPanelPersonaPage](阶段4:呼吸/视线/眨眼开关 +
+ * 四滑杆,§6.1 ①热应用类,不走共享状态机,页面轻状态物理隔离);AI 表单的分片3
+ * 五字段草稿 + 分片4「保存并生效」接线不变:按钮经 [onSaveSettings] →
+ * XrCompanionHost.apply,状态行随 [onApplyStatus] 直显四态(阶段3 遗留 #8 收口:
+ * 人物事务在途时设置页 AI 四态行经 [XrStatusOwner] 隐藏,见 [onApplyStatus]),
+ * Key 明文不出现在任何回显/日志/状态行)。
  * XR_CMD 冒烟入口(分片5:page/form/save/status/probe;
  * 分片1 增 ctx 族、分片3 增 char 族、阶段3 分片5 增 lore 族,解析与回显正本在
  * [PanelSmokeCmd]/[XrPanelCtxCmd]/[XrPanelCharCmd]/[XrPanelLoreCmd],form/save
@@ -153,6 +159,31 @@ class UiPanel(
     private val loreActiveInfo: () -> XrPanelLoreCmd.ActiveInfo,
     /** 世界书页 SAF 世界书导入发起缝(MainActivity 注入 → XrDocumentImporter,kind=BOOK)。 */
     private val lorePickDocument: (kind: XrImportKind) -> Unit,
+    /**
+     * 动作页整页快照读缝(阶段4 分片「s4-panel-pages」;S5 接线 = listAnimations 行
+     * 文本按 XrPanelPersonaCmd.motionListRow 正本构造 + 引擎动作状态行(describe
+     * 正本)+ 当前手动表情)。默认空实现 = 未接线语义(空列表 + 隐藏状态行)。
+     */
+    private val motionLoadRows: () -> UiPanelMotionPage.MotionSnapshot =
+        { UiPanelMotionPage.MotionSnapshot(emptyList(), "", null) },
+    /** 动作族操作执行缝(S5 接线;命令对象=XrPanelPersonaCmd.Motion 直通。默认空实现 = 点击无效果)。 */
+    private val motionRunAction: (XrPanelPersonaCmd.Motion, onDone: (String) -> Unit) -> Unit =
+        { _, _ -> },
+    /** 表情词表读缝(S5 接线,行文本=exprListRow 正本;默认空实现 = 空词表)。 */
+    private val exprList: () -> List<UiPanelMotionPage.ExprRow> = { emptyList() },
+    /** 表情族操作执行缝(S5 接线;命令对象=XrPanelPersonaCmd.Expr 直通。默认空实现 = 点击无效果)。 */
+    private val exprRunAction: (XrPanelPersonaCmd.Expr, onDone: (String) -> Unit) -> Unit =
+        { _, _ -> },
+    /**
+     * 拟人感七值快照读缝(S5 接线 = UpdateLiveness 快照;类型=avatar-companion
+     * [MotionSettings] 正本)。默认空实现 = 正本默认值。
+     */
+    private val personaLoad: () -> MotionSettings = { MotionSettings() },
+    /**
+     * 拟人感七值提交缝(S5 接线 = saveMotionSettings 落盘 + applyLivenessSettings
+     * 热应用;§6.1 ①热应用类,不认领共享状态机)。默认空实现 = 无效果。
+     */
+    private val personaApply: (MotionSettings) -> Unit = { _ -> },
     private val log: (String) -> Unit,
 ) : OpenXrHost.UiPanelListener {
 
@@ -210,6 +241,18 @@ class UiPanel(
 
     /** 人物页(分片4;进入该页时 [UiPanelCharacterPage.onEnter] 刷列表/事务/导入)。 */
     private var characterPage: UiPanelCharacterPage? = null
+
+    /**
+     * 动作表情页(阶段4 分片「s4-panel-pages」;进入该页/冒烟操作完成时
+     * [UiPanelMotionPage.onEnter] 刷行/状态行/表情回显)。
+     */
+    private var motionPage: UiPanelMotionPage? = null
+
+    /**
+     * 拟人感子页(阶段4 分片「s4-panel-pages」;进入子页/操作完成时
+     * [UiPanelPersonaPage.onEnter] 读快照缝回显)。
+     */
+    private var personaPage: UiPanelPersonaPage? = null
 
     /** 上下文子页(分片1;进入子页/操作完成时 [UiPanelContextPage.onEnter] 刷新行)。 */
     private var contextPage: UiPanelContextPage? = null
@@ -309,6 +352,7 @@ class UiPanel(
             PanelTab.CHAT -> refreshChatSummary()          // 打开即取最新快照
             PanelTab.SETTINGS -> enterSettingsPage()       // 打开即载入草稿+对齐状态行
             PanelTab.CHARACTER -> enterCharacterPage()     // 打开即刷列表/事务/导入(分片4)
+            PanelTab.MOTION -> enterMotionPage()           // 打开即刷动作行/状态行/表情回显(阶段4)
             else -> Unit
         }
         layoutTree()
@@ -515,7 +559,7 @@ class UiPanel(
         switchTab(currentTab)  // 初次进默认页(选中态/滚动/CHAT 摘要一并就位)
     }
 
-    /** 各页内容(建树期调用一次;对话=状态摘要,人物/动作表情=占位,设置=表单)。 */
+    /** 各页内容(建树期调用一次;对话=状态摘要,人物=卡页,动作表情=动作/表情页,设置=子导航容器)。 */
     private fun pageContent(tab: PanelTab): View {
         val list = LinearLayout(themed).apply {
             orientation = LinearLayout.VERTICAL
@@ -542,14 +586,25 @@ class UiPanel(
                 characterPage = page
                 list.addView(page.build())
             }
-            PanelTab.MOTION -> list.addView(text(
-                "动作/表情目录与预览:阶段4 接入(本页为占位)。", 28f, COLOR_TEXT))
+            PanelTab.MOTION -> {
+                // 动作表情页(阶段4 分片「s4-panel-pages」;替换阶段2 占位):
+                // listAnimations 行列表(每行 播一次|循环|设待机)+ 顶部 停止 +
+                // 引擎状态行 + 表情词表行(每行 Set w=1.0)+ 清除 + 当前表情回显。
+                // 布局唯一入口仍本方法(layoutTree+drawOnce 收口),不另起重排。
+                val page = UiPanelMotionPage(
+                    themed, motionLoadRows, motionRunAction, exprList, exprRunAction,
+                    ::markDirty, log,
+                )
+                motionPage = page
+                list.addView(page.build())
+            }
             PanelTab.SETTINGS -> {
                 // 设置子导航(分片1;§5.2「设置内再分 AI、世界书、上下文、拟人感」):
                 // 子导航按钮行 + 四子页容器(FrameLayout 叠放,visibility 切换,
                 // drawOnce 统一重排)。AI 子页 = 既有表单逐位保留(分片3 草稿 +
                 // 分片4 保存接线);上下文子页 = [UiPanelContextPage](分片1);
-                // 世界书子页 = [UiPanelLorebookPage](分片5);拟人感占位归阶段4。
+                // 世界书子页 = [UiPanelLorebookPage](分片5);拟人感子页 =
+                // [UiPanelPersonaPage](阶段4 分片「s4-panel-pages」)。
                 // 布局唯一入口仍本方法(layoutTree+drawOnce 收口),不另起重排。
                 val subBar = LinearLayout(themed).apply { orientation = LinearLayout.HORIZONTAL }
                 for (sub in SettingsSubTab.ORDER) {
@@ -602,8 +657,16 @@ class UiPanel(
                             contextPage = page
                             box.addView(page.build())
                         }
-                        SettingsSubTab.PERSONA -> box.addView(text(
-                            "拟人感(呼吸/视线/眨眼/表情):阶段4 接入(本子页为占位)。", 28f, COLOR_TEXT))
+                        SettingsSubTab.PERSONA -> {
+                            // 拟人感子页(阶段4 分片「s4-panel-pages」;替换阶段2 占位):
+                            // 呼吸/视线/眨眼三开关 + 幅度/频率/抖动/间隔四滑杆 +
+                            // 七值回显行 + 「已生效(热应用)」瞬时状态行(页面轻状态,
+                            // 不走共享 XrApplyStatusMachine)。
+                            val page = UiPanelPersonaPage(
+                                themed, personaLoad, personaApply, ::markDirty, log)
+                            personaPage = page
+                            box.addView(page.build())
+                        }
                     }
                     box.visibility = View.GONE
                     subPages.addView(box, FrameLayout.LayoutParams(
@@ -633,6 +696,7 @@ class UiPanel(
             PanelTab.CHAT -> refreshChatSummary()
             PanelTab.SETTINGS -> enterSettingsPage()   // 进设置页:载入草稿+对齐状态行
             PanelTab.CHARACTER -> enterCharacterPage() // 进人物页:刷列表/事务/导入(分片4)
+            PanelTab.MOTION -> enterMotionPage()       // 进动作表情页:刷行/状态/表情(阶段4)
             else -> Unit
         }
         updateKeyboardVisibility()
@@ -642,12 +706,13 @@ class UiPanel(
     /**
      * 进设置页(打开面板落在设置页 / 切到设置页):载入或保留草稿([UiPanelSettingsPage
      * .onEnter],分片4 定稿语义:切页/关板保留未保存编辑)后,把最近一次应用
-     * 状态对齐进页面(状态行直显 + busy 期间保存按钮禁用,如保存后切页再回);
+     * 状态对齐进页面(状态行直显 + busy 期间保存按钮禁用,如保存后切页再回;
+     * 阶段3 遗留 #8 收口:charTx 在途时四态行经 [XrStatusOwner] 隐藏);
      * 子导航恒复位到 AI 子页(进设置页行为与子导航引入前逐位一致)。
      */
     private fun enterSettingsPage() {
         settingsPage?.onEnter()
-        settingsPage?.onApplyStatus(lastApplyStatus)
+        settingsPage?.onApplyStatus(lastApplyStatus, charTxInFlight())
         switchSettingsSub(SettingsSubTab.first())
     }
 
@@ -660,6 +725,37 @@ class UiPanel(
     private fun enterCharacterPage() {
         characterPage?.onEnter()
         characterPage?.onApplyStatus(lastApplyStatus)
+    }
+
+    /**
+     * 进动作表情页(打开面板落在动作页 / 切到动作页;阶段4 分片「s4-panel-pages」):
+     * 刷动作行列表/引擎状态行/表情词表/当前表情回显(同步快照缝,
+     * [UiPanelMotionPage.onEnter])。
+     */
+    private fun enterMotionPage() {
+        motionPage?.onEnter()
+    }
+
+    /**
+     * 进拟人感子页(打开面板落在该子页/切子导航;阶段4 分片「s4-panel-pages」):
+     * 读 UpdateLiveness 七值快照缝整页回显,并隐藏页面瞬时状态行
+     * ([UiPanelPersonaPage.onEnter];快照是唯一权威)。
+     */
+    private fun enterPersonaPage() {
+        personaPage?.onEnter()
+    }
+
+    /**
+     * 人物事务在途快照(阶段3 遗留 #8 收口的判别源,读既有 [charTxState] 缝):
+     * Idle/Applied/Failed 之外即在途(Validated/AwaitModelChoice/Preparing/
+     * Committing 与 [XrCharacterTx.busy] 同口径)。在途期间人物事务认领着共享
+     * [XrApplyStatusMachine],其推进不得以 AI 四态文案渗到设置页
+     * ([XrStatusOwner] 仲裁)。
+     */
+    private fun charTxInFlight(): Boolean = when (charTxState()) {
+        is XrCharacterTx.State.Idle, is XrCharacterTx.State.Applied,
+        is XrCharacterTx.State.Failed -> false
+        else -> true
     }
 
     /**
@@ -676,6 +772,7 @@ class UiPanel(
         scroller?.scrollTo(0, 0)
         if (sub == SettingsSubTab.CONTEXT) contextPage?.onEnter()
         if (sub == SettingsSubTab.LOREBOOK) enterLorebookPage()  // 分片5:刷开关/生效书/书列表
+        if (sub == SettingsSubTab.PERSONA) enterPersonaPage()    // 阶段4:读七值快照缝回显
         markDirty()
     }
 
@@ -720,14 +817,43 @@ class UiPanel(
     }
 
     /**
+     * motion/expr 冒烟操作完成后的动作表情页刷新(阶段4 分片「s4-panel-pages」,
+     * 对齐 [onLoreOpCompleted] 形态):面板开着且正落在动作表情页才刷(行列表/
+     * 引擎状态行/表情回显跟随最新引擎态);未开/不在页 = 下次 [enterMotionPage]
+     * 的 onEnter 自然刷新。主线程(MainActivity 异步缝回调)。
+     */
+    fun onMotionOpCompleted() {
+        if (currentTab == PanelTab.MOTION) motionPage?.onEnter()
+    }
+
+    /**
+     * 拟人感(liveness)冒烟操作完成后的拟人感子页刷新(阶段4 分片
+     * 「s4-panel-pages」,对齐 [onLoreOpCompleted] 形态):面板开着且正落在拟人感
+     * 子页才刷(七值回显跟随最新持久化+会话态);未开/不在子页 = 下次
+     * [enterPersonaPage] 的 onEnter 自然刷新。主线程(MainActivity 异步缝回调)。
+     */
+    fun onPersonaOpCompleted() {
+        if (currentTab == PanelTab.SETTINGS && currentSettingsSub == SettingsSubTab.PERSONA) {
+            enterPersonaPage()
+        }
+    }
+
+    /**
      * 应用状态回推(分片4;MainActivity 经 XrBrainHost.applyStatus 的 StateFlow
      * 主线程采集转发):设置页状态行四态直显 + busy 期间保存按钮禁用,APPLIED
      * 后草稿重载与落盘对齐;人物页同步对齐(busy = 人物事务认领在途,窗口期
      * 激活类按钮禁用);末尾 markDirty(变化驱动绘制)。
+     *
+     * 阶段3 遗留 #8 收口(状态行语义归属):转发设置页时**附带 charTxInFlight**
+     * (读 [charTxState] 缝现判,[charTxInFlight])——人物事务认领共享状态机期间,
+     * 机器上的四态描述的是人物事务推进,AI 四态文案不渗到设置页(仲裁正本
+     * [XrStatusOwner],页面侧渲染在 [UiPanelSettingsPage.onApplyStatus]);人物页
+     * 转发不带该旗(人物页本来就要看事务态)。已知残留如实声明:ctx 操作认领
+     * 状态机期间的渗漏仍在(状态机无 owner 字段判不了,扩 owner 字段归后续)。
      */
     fun onApplyStatus(status: XrApplyStatus) {
         lastApplyStatus = status
-        settingsPage?.onApplyStatus(status)
+        settingsPage?.onApplyStatus(status, charTxInFlight())
         characterPage?.onApplyStatus(status)
         markDirty()
     }

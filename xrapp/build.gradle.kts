@@ -34,8 +34,24 @@ val copyXrAvatar by tasks.registering(Sync::class) {
     }
     from(rootProject.file("app/src/main/assets/animations")) {
         include("Female Normal Walk.vrma")
-        // P2 挥手回应(XrInteraction.WAVE_ANIM_ASSET):识别到挥手挂 play_anim 链
+        // P2 挥手回应(XrInteraction.WAVE_ANIM_ASSET):识别到挥手经 one-shot
+        // 播放(播完自然回待机;阶段4 起 onWaveGreet 改 XrMotionControl.playOneShotByAsset)
         include("Greeting While Standing.vrma")
+        // 阶段4(S5):一次/循环动作演示集四件,LLM <act:> 目录与 panel motion
+        // list 白名单随之扩充(XR 打包 animations 全集=Neutral Idle/Female
+        // Normal Walk/Greeting While Standing+本四件,即 7 件;xrapp 自有
+        // assets/animations/Neutral Idle.vrma 不在本 copy 段,经 src/main/assets
+        // 打包,恒为待机默认正本)。
+        // 体积(源文件实测字节):Being Thankful While Standing 88,436 B、
+        // Dismissing With Back Hand 51,688 B、Celebrating After A Win 201,332 B、
+        // Afoxe Samba Reggae Dance 430,316 B,合计 771,772 B(≈0.77 MB)——远低
+        // 于 ≤25MB/模型增量预算,不新增模型。
+        // 授权:沿用 app/src/main/assets/animations 正本(已随手机 APK 出货的
+        // 既有授权口径,XR 经 gradle copy 引用同一源文件,不迁独立源目录)。
+        include("Being Thankful While Standing.vrma")
+        include("Dismissing With Back Hand.vrma")
+        include("Celebrating After A Win.vrma")
+        include("Afoxe Samba Reggae Dance.vrma")
         into("animations")
     }
     into(layout.buildDirectory.dir("generated/xrAssets"))

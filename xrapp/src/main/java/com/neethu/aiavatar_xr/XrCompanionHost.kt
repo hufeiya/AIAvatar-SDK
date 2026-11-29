@@ -7,13 +7,16 @@ import com.neethu.avatarcompanion.ai.AiChatPrefs
 import com.neethu.avatarcompanion.ai.llmIdentitySignature
 import com.neethu.avatarcompanion.ai.loadAiPrefs
 import com.neethu.avatarcompanion.ai.saveAiPrefs
+import com.neethu.avatarcompanion.card.CardBinding
 import com.neethu.avatarcompanion.card.CardBindings
 import com.neethu.avatarcompanion.card.CardLibrary
 import com.neethu.avatarcompanion.card.LibraryResult
 import com.neethu.avatarcompanion.card.LorebookLibrary
+import com.neethu.avatarcompanion.liveness.MotionSettings
 import com.neethu.avatarcompanion.usecase.SelectCharacter
 import com.neethu.avatarcompanion.usecase.SelectContext
 import com.neethu.avatarcompanion.usecase.UpdateAiSettings
+import com.neethu.avatarcompanion.usecase.UpdateLiveness
 import com.neethu.orchestrator.card.CharacterCardParser
 import com.neethu.orchestrator.card.CharacterCardStore
 import com.neethu.orchestrator.card.LorebookParser
@@ -106,6 +109,19 @@ class XrCompanionHost(
 
     /** 世界书库(secondary 构造:`demo_settings` 同文件 + filesDir/lorebooks;键名契约不变)。 */
     val lorebooks = LorebookLibrary(appContext)
+
+    /**
+     * 拟人感设置用例(阶段4 分片1 装配;共享正本 [UpdateLiveness],计划 §6.1
+     * ①热应用类):sp = 本类既有的 `demo_settings` 同一实例——七键
+     * `motion_breath_enabled/amplitude/rate_bpm/saccade_enabled/jitter/
+     * blink_enabled/blink_interval_s` 与 :avatar-companion MotionSettings.kt
+     * :32-49 同键同默认,**零改写不发明新键**。写入口 [applyLiveness](持久 +
+     * 活会话热应用,不认领共享状态机);会话(重)建后的重放在 XrBrainHost
+     * ([XrBrainHost] 的 start/adoptRebuiltSession 对 onSessionAvailable 同位
+     * 调 [UpdateLiveness.applyTo],MotionSettings KDoc 明文要求)。XR-STATE
+     * liveness 行经 [describeLiveness](文案正本 [XrLivenessLine])。
+     */
+    val liveness = UpdateLiveness(sp)
 
     /**
      * 导入收件箱文件面(分片4;目录 getExternalFilesDir(null)/import + done/
@@ -238,6 +254,11 @@ class XrCompanionHost(
             contextId = contexts.contextId,
             identitySig = contexts.identitySig,
         )
+        // 阶段3 遗留#7 收口(§7 点名「保存失败臂不还原卡绑定音色」):apply 前
+        // 捕获激活卡绑定音色——updateAiSettings.apply 在 next.voice 变化时已把
+        // 新音色写进激活卡绑定(UpdateAiSettings.kt:54-58),两个失败臂经
+        // [restoreCardVoiceOnFailure] 把该写动还原
+        val preVoice = bindings.forCard(cards.activeFile)?.voice
         val outcome = try {
             updateAiSettings.apply(next, previous)
         } catch (t: Throwable) {
@@ -246,6 +267,7 @@ class XrCompanionHost(
             brain.markApplyFailed(gen, "配置保存预步骤失败: ${t.message ?: t::class.java.simpleName}")
             saveAiPrefs(sp, previous)
             contexts.restoreIdentity(preApply.contextId, preApply.identitySig)
+            restoreCardVoiceOnFailure(next, previous, preVoice)
             brain.notice("配置保存失败已还原保存前配置: ${t.message}(再按保存可重试)")
             return
         }
@@ -262,10 +284,31 @@ class XrCompanionHost(
                     // 上下文身份已在 rebuildSession 失败臂还原;这里补 AI 配置键,
                     // 同一次保存写动的三组键全部回到保存前值
                     saveAiPrefs(sp, previous)
+                    // 阶段3 遗留#7:rebuild 失败臂同补激活卡绑定音色还原
+                    restoreCardVoiceOnFailure(next, previous, preVoice)
                     log("COMPANION: 已恢复保存前配置与上下文身份(失败臂;再按保存可重试)")
                 }
             }
         }
+    }
+
+    /**
+     * 保存失败臂的激活卡绑定音色还原(阶段3 遗留#7 收口,SAVED 臂与 rebuild
+     * 失败臂共用):条件与 [UpdateAiSettings.apply] 的写回条件镜像——
+     * `next.voice != previous.voice` 且有激活卡,才会发生「保存把新音色写进
+     * 激活卡绑定」;还原 = `bindings.update(file, CardBinding(voice = preVoice))`。
+     *
+     * 已知边界(如实登记,§7 收口范围):保存前本无绑定(preVoice=null)时,
+     * [CardBindings.update] 的字段级合并语义(null 字段=保留原值)无法表达
+     * 「清回未绑定」——此时绑定里已有音色不会被清掉,只覆盖「已有绑定音色被
+     * 静默覆盖」这一主害。与手机正本同语义(UpdateAiSettings 的写回也只有
+     * 同一条 update 入口),不扩 CardBindings API。
+     */
+    private fun restoreCardVoiceOnFailure(next: AiChatPrefs, previous: AiChatPrefs, preVoice: String?) {
+        if (next.voice == previous.voice) return // apply 未写过绑定,零写动
+        val file = cards.activeFile ?: return // 无激活卡 = 写回天然 no-op,对称无还原
+        bindings.update(file, CardBinding(voice = preVoice))
+        log("COMPANION: 失败臂已还原激活卡绑定音色 card=$file voice=${preVoice ?: "(保存前未绑定;受合并语义保留现值,见本方法 KDoc 边界)"}")
     }
 
     // ── 上下文操作(分片1:通用重建入口 + 评审#2「无会话不认领」)──────────────
@@ -655,6 +698,44 @@ class XrCompanionHost(
         val diskRemoved = lorebooks.delete(bookFile)
         return XrPanelLoreCmd.deletedEcho(bookFile, diskRemoved, hotApplyLorebook())
     }
+
+    // ── 拟人感操作(阶段4 分片1;§6.1 ①热应用类,与 lore 操作同款纪律)────────
+
+    /**
+     * 应用一份拟人感设置(阶段4 分片1;S2 `panel liveness set` 与拟人感 UI 共用
+     * 这一个入口):[UpdateLiveness.update] 持久化(demo_settings 的 motion_* 七
+     * 键)+ [UpdateLiveness.applyTo] 活会话实时热应用([AvatarSession
+     * .applyLivenessSettings] 正本口径:呼吸走 controller、视线/眨眼走 faceDriver,
+     * 全部即时生效、**不重建会话**)。
+     *
+     * 纪律(计划 §6.1 ①热应用类,与 lore 操作同款):**不认领共享状态机、不设
+     * busy 闸**——本操作只写 motion_* 键与 FaceDriver/breathEngine 会话态,不触
+     * 碰历史/重建链,与保存/上下文/人物事务无互斥面;模型重载(加载窗口)窗口内
+     * 调用也安全:applyLivenessSettings 经 actor 桥落「未接线安全空档」,窗口后由
+     * XrAvatarPipeline.breathSettings 重挂 + 会话重放链兜住。
+     *
+     * 无会话 = 仅持久(与 lore 同款:重启/下次装配由 XrBrainHost 会话重放链的
+     * [UpdateLiveness.applyTo] 恢复)。
+     *
+     * @param m 新设置(七字段整份提交;字段级修改由调用方先经 [XrLivenessLine]
+     *   .parseValue 对当前值 copy 产出——取值域 clamp 正本在那边)。
+     * @return 回显([XrLivenessLine.APPLIED_ECHO] 正本;调用方上屏)。
+     */
+    fun applyLiveness(m: MotionSettings): String {
+        liveness.update(m)
+        liveness.applyTo(brain.session)
+        log("LIVENESS: 已应用 ${XrLivenessLine.valuesLine(m)}" +
+            "(${XrLivenessLine.APPLIED_ECHO};会话(重)建后自动重放," +
+            (if (brain.session != null) "活会话已热应用" else "无会话仅持久") + ")")
+        return XrLivenessLine.APPLIED_ECHO
+    }
+
+    /**
+     * 拟人感当前取值一行(XR-STATE liveness 行 = [XrBrainHost.describeState] 消
+     * 费;文案正本 [XrLivenessLine.stateLine]):`liveness: breath=on amp=1.00
+     * rate=15.0 saccade=on jitter=0.080 blink=on ivl=3.5`。
+     */
+    fun describeLiveness(): String = XrLivenessLine.stateLine(liveness.settings)
 
     // ── 人物切换事务(分片3;评审#1 认领先行/voice 后置持久/失败臂统一)────────
 
