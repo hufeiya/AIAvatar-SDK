@@ -1946,11 +1946,7 @@ internal class SoulLinkRenderer(
     private fun loadModelBytes(bytes: ByteArray, autoRenderMode: Boolean) {
         val buffer = ByteBuffer.wrap(bytes)
 
-        // Pre-process: inject default morph weights so gltfio uploads morph target
-        // normals (gltfio skips that upload when mesh.weights_count == 0, which
-        // corrupts shading as soon as an expression drives a weight non-zero).
-        buffer.rewind()
-        val morphPatched = GlbMorphPatcher.injectMorphDefaultWeights(buffer)
+        val morphPatched = GlbMorphPatcher.prepareForFilament(buffer)
 
         // Pre-process: cull unused bones to stay within Filament's 256 bone limit
         val loadBuffer = GlbBoneCuller.cullUnusedBones(morphPatched)
