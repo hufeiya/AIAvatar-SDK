@@ -96,19 +96,25 @@ internal class MToonApplier(
                     return@forEach
                 }
 
-                var renderablePriority = 0
                 layout.prims.forEach { prim ->
                     val params = parseResult.materials[prim.materialIndex]
                     if (params == null) {
                         // non-MToon material in a patched mesh: keep the gltfio
-                        // PBR surface, hide its outline copy
+                        // surface with the default queue offset if it is blended.
+                        rm.setBlendOrderAt(
+                            instance, prim.surfaceIndex, 2 * GlbMToon.DEFAULT_TRANSPARENT_DRAW_ORDER,
+                        )
                         setOutlineHidden(instance, prim.outlineIndex)
                         return@forEach
                     }
 
+                    // Filament sorts blend order within a renderable. Keep its distance
+                    // sorting between meshes and leave a slot for each queue's outlines.
+                    val surfaceOrder = params.transparentDrawOrder?.times(2)
                     val surfaceMi = createSurfaceInstance(params)
                     rm.setMaterialInstanceAt(instance, prim.surfaceIndex, surfaceMi)
                     if (!params.doubleSided) surfaceMi.setCullingMode(com.google.android.filament.Material.CullingMode.BACK)
+                    if (surfaceOrder != null) rm.setBlendOrderAt(instance, prim.surfaceIndex, surfaceOrder)
                     swappedPrims++
 
                     val wantsOutline = params.outlineWidthMode != "none" && params.outlineWidthFactor > 0f
@@ -116,22 +122,15 @@ internal class MToonApplier(
                         if (wantsOutline) {
                             val outlineMi = createOutlineInstance(params)
                             rm.setMaterialInstanceAt(instance, prim.outlineIndex, outlineMi)
+                            if (surfaceOrder != null) {
+                                rm.setBlendOrderAt(instance, prim.outlineIndex, surfaceOrder + 1)
+                            }
                             outlinedPrims++
                         } else {
                             setOutlineHidden(instance, prim.outlineIndex)
                         }
                     }
-
-                    // three renderOrder = (transparentWithZWrite ? 0 : 19) +
-                    // renderQueueOffsetNumber, drawn lower-first; filament
-                    // priority draws lower-first too (0..7)
-                    if (params.alphaMode == GlbMToon.AlphaMode.BLEND) {
-                        val renderOrder = (if (params.transparentWithZWrite) 0 else 19) +
-                            params.renderQueueOffsetNumber
-                        renderablePriority = renderOrder.coerceIn(0, 7)
-                    }
                 }
-                if (renderablePriority > 0) rm.setPriority(instance, renderablePriority)
             }
         }
 

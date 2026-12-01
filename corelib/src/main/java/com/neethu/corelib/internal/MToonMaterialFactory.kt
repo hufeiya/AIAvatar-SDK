@@ -66,7 +66,7 @@ internal class MToonMaterialFactory private constructor(private val engine: Engi
         surfaceOpaque = compile("MToonSurface", surfaceGlsl(premultiplied = false), OPAQUE_CONFIG)
         surfaceTransparent = compile(
             "MToonSurfaceT", surfaceGlsl(premultiplied = true),
-            OPAQUE_CONFIG.copy(blending = MaterialBuilder.BlendingMode.TRANSPARENT),
+            OPAQUE_CONFIG.copy(blending = MaterialBuilder.BlendingMode.TRANSPARENT, depthWrite = false),
         )
         surfaceTransparentZWrite = compile(
             "MToonSurfaceTZW", surfaceGlsl(premultiplied = true),
@@ -75,7 +75,7 @@ internal class MToonMaterialFactory private constructor(private val engine: Engi
         outlineOpaque = compile("MToonOutline", outlineGlsl(premultiplied = false), OUTLINE_CONFIG)
         outlineTransparent = compile(
             "MToonOutlineT", outlineGlsl(premultiplied = true),
-            OUTLINE_CONFIG.copy(blending = MaterialBuilder.BlendingMode.TRANSPARENT),
+            OUTLINE_CONFIG.copy(blending = MaterialBuilder.BlendingMode.TRANSPARENT, depthWrite = false),
         )
         outlineTransparentZWrite = compile(
             "MToonOutlineTZW", outlineGlsl(premultiplied = true),

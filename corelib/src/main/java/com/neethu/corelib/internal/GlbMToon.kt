@@ -61,6 +61,8 @@ internal object GlbMToon {
 
     enum class AlphaMode { OPAQUE, MASK, BLEND }
 
+    const val DEFAULT_TRANSPARENT_DRAW_ORDER = 19
+
     data class MToonParams(
         val name: String,
         val baseColorFactor: FloatArray = floatArrayOf(1f, 1f, 1f, 1f),
@@ -97,6 +99,14 @@ internal object GlbMToon {
                 alphaMode != AlphaMode.BLEND -> 0
                 transparentWithZWrite -> 2
                 else -> 1
+            }
+
+        /** Lower orders draw first. Depth-writing blends occupy 0–9 and ordinary blends 10–19. */
+        val transparentDrawOrder: Int?
+            get() = when {
+                alphaMode != AlphaMode.BLEND -> null
+                transparentWithZWrite -> renderQueueOffsetNumber.coerceIn(0, 9)
+                else -> DEFAULT_TRANSPARENT_DRAW_ORDER + renderQueueOffsetNumber.coerceIn(-9, 0)
             }
     }
 

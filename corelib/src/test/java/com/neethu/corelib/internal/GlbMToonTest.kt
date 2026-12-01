@@ -190,6 +190,41 @@ class GlbMToonTest {
         assertTrue(materials.isEmpty())
     }
 
+    @Test
+    fun `v1 iris draws before the highlight and the eye white stays in the opaque pass`() {
+        val materials = GlbMToon.parseMaterials(
+            json(
+                """{"materials": [
+                    {"name": "EyeIris", "alphaMode": "BLEND",
+                     "extensions": {"VRMC_materials_mtoon": {"renderQueueOffsetNumber": -3}}},
+                    {"name": "EyeHighlight", "alphaMode": "BLEND",
+                     "extensions": {"VRMC_materials_mtoon": {"renderQueueOffsetNumber": -2}}},
+                    {"name": "EyeWhite", "alphaMode": "MASK",
+                     "extensions": {"VRMC_materials_mtoon": {}}}
+                ]}""",
+            )
+        )
+
+        assertEquals(16, materials.getValue(0).transparentDrawOrder)
+        assertEquals(17, materials.getValue(1).transparentDrawOrder)
+        assertNull(materials.getValue(2).transparentDrawOrder)
+    }
+
+    @Test
+    fun `transparent draw order keeps separate ranges for blend modes and clamps invalid offsets`() {
+        val opaque = GlbMToon.MToonParams(name = "Opaque")
+        val blend = opaque.copy(alphaMode = GlbMToon.AlphaMode.BLEND)
+        val zWrite = blend.copy(transparentWithZWrite = true)
+
+        assertNull(opaque.transparentDrawOrder)
+        assertEquals((0..9).toList(), (0..9).map { zWrite.copy(renderQueueOffsetNumber = it).transparentDrawOrder })
+        assertEquals((10..19).toList(), (-9..0).map { blend.copy(renderQueueOffsetNumber = it).transparentDrawOrder })
+        assertEquals(0, zWrite.copy(renderQueueOffsetNumber = Int.MIN_VALUE).transparentDrawOrder)
+        assertEquals(9, zWrite.copy(renderQueueOffsetNumber = Int.MAX_VALUE).transparentDrawOrder)
+        assertEquals(10, blend.copy(renderQueueOffsetNumber = Int.MIN_VALUE).transparentDrawOrder)
+        assertEquals(19, blend.copy(renderQueueOffsetNumber = Int.MAX_VALUE).transparentDrawOrder)
+    }
+
     // ── GLB primitive 复制 ───────────────────────────────────────────────
 
     /** 12B header + JSON chunk + BIN chunk 的最小 GLB。 */
