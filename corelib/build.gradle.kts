@@ -7,7 +7,7 @@ plugins {
 
 android {
     namespace = "com.neethu.corelib"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 29
@@ -40,9 +40,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
-    kotlinOptions {
-        jvmTarget = "11"
-    }
     buildFeatures {
         compose = true
     }
@@ -73,11 +70,11 @@ dependencies {
     implementation(libs.androidx.compose.material3)
 
     // Filament
-    implementation("com.google.android.filament:filament-android:1.68.3")
-    implementation("com.google.android.filament:gltfio-android:1.68.3")
-    implementation("com.google.android.filament:filament-utils-android:1.68.3")
+    implementation("com.google.android.filament:filament-android:1.81.0")
+    implementation("com.google.android.filament:gltfio-android:1.81.0")
+    implementation("com.google.android.filament:filament-utils-android:1.81.0")
     // MToon 材质运行时编译（filamat MaterialBuilder，与引擎同版本保证 .filamat 兼容）
-    implementation("com.google.android.filament:filamat-android:1.68.3")
+    implementation("com.google.android.filament:filamat-android:1.81.0")
     
     // JSON parsing for VRM/glTF
     implementation("com.google.code.gson:gson:2.10.1")
@@ -140,5 +137,11 @@ afterEvaluate {
                 }
             }
         }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
     }
 }

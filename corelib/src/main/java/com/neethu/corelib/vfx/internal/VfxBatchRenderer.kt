@@ -152,7 +152,7 @@ internal class VfxBatchRenderer(
                 vertexBuffer, indexBuffer, 0, 0,
             )
         }
-        scene.removeEntity(entity)
+        scene.remove(entity)
         engine.destroyEntity(entity)
         EntityManager.get().destroy(entity)
         // ③ 缓冲

@@ -9,7 +9,7 @@ plugins {
 
 android {
     namespace = "com.neethu.avatarcompanion"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 29
@@ -17,9 +17,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
-    }
-    kotlinOptions {
-        jvmTarget = "11"
     }
     testOptions {
         // 迁入的共享类(如 prefs 编解码)在主代码路径上有 android.util.Log,
@@ -51,4 +48,10 @@ dependencies {
     // 用例与会话切换单测的虚拟时间/主线程调度(AvatarSession 播放回调经
     // Dispatchers.Main.immediate;与 :avatar-orchestrator 测试同款)
     testImplementation(libs.kotlinx.coroutines.test)
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
+    }
 }

@@ -686,7 +686,8 @@ internal class Stage(
         val entity = EntityManager.get().create()
         builder.build(eng, entity)
         val tm = eng.transformManager
-        val instance = tm.create(entity)
+        tm.create(entity)
+        val instance = tm.getInstance(entity)
         val transform = FloatArray(16).apply {
             this[0] = 1f; this[5] = 1f; this[10] = 1f; this[15] = 1f
             this[12] = position[0]; this[13] = position[1]; this[14] = position[2]
@@ -735,7 +736,7 @@ internal class Stage(
 
     private fun destroyLight(entity: Int) {
         if (entity == 0) return
-        scene.removeEntity(entity)
+        scene.remove(entity)
         engine.destroyEntity(entity)
     }
 
@@ -812,11 +813,11 @@ internal class Stage(
             }
         )
         if (settings.depthOfFieldEnabled) {
-            val eye = FloatArray(3)
+            val eye = DoubleArray(3)
             modelViewer.camera.getPosition(eye)
-            val dx = eye[0] - MODEL_CENTER[0]
-            val dy = eye[1] - MODEL_CENTER[1]
-            val dz = eye[2] - MODEL_CENTER[2]
+            val dx = eye[0].toFloat() - MODEL_CENTER[0]
+            val dy = eye[1].toFloat() - MODEL_CENTER[1]
+            val dz = eye[2].toFloat() - MODEL_CENTER[2]
             modelViewer.camera.setFocusDistance(sqrt(dx * dx + dy * dy + dz * dz))
         }
 
@@ -1601,7 +1602,7 @@ internal class Stage(
         listOf(keyLightEntity, fillLightEntity, rimLightEntity)
             .filter { it != 0 }
             .forEach { entity ->
-                scene.removeEntity(entity)
+                scene.remove(entity)
                 eng.destroyEntity(entity)
             }
         keyLightEntity = 0

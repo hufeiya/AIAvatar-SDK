@@ -8,7 +8,7 @@ plugins {
 
 android {
     namespace = "com.neethu.orchestrator"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 29
@@ -16,9 +16,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
-    }
-    kotlinOptions {
-        jvmTarget = "11"
     }
     testOptions {
         // 主代码（AvatarSession/FaceDriver）在监听器常驻路径上有 android.util.Log，
@@ -97,5 +94,11 @@ afterEvaluate {
                 }
             }
         }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
     }
 }

@@ -51,12 +51,10 @@ internal class VfxStageLightRig(
         var lightEntity = 0
         var lightInstance = 0
         var beamEntity = 0
-        var beamInstance = 0
         var beamVertexBuffer: VertexBuffer? = null
         var beamIndexBuffer: IndexBuffer? = null
         var beamMaterialInstance: MaterialInstance? = null
         var glowEntity = 0
-        var glowInstance = 0
         var glowMaterialInstance: MaterialInstance? = null
         var beamLength = 1f
         var beamRadius = 0.3f
@@ -111,8 +109,8 @@ internal class VfxStageLightRig(
                 .falloff(p.rangeMeters.coerceAtLeast(0.5f))
         }
         builder.build(engine, entity)
-        val tm = engine.transformManager
-        lamp.lightInstance = tm.create(entity)
+        engine.transformManager.create(entity)
+        lamp.lightInstance = engine.lightManager.getInstance(entity)
         scene.addEntity(entity)
         lamp.lightEntity = entity
         lamp.aim = aimOf(p)
@@ -204,7 +202,6 @@ internal class VfxStageLightRig(
         engine.transformManager.create(entity)
         scene.addEntity(entity)
         lamp.beamEntity = entity
-        lamp.beamInstance = engine.transformManager.getInstance(entity)
         lamp.beamVertexBuffer = vb
         lamp.beamIndexBuffer = ib
         lamp.beamMaterialInstance = mi
@@ -259,7 +256,6 @@ internal class VfxStageLightRig(
         engine.transformManager.create(entity)
         scene.addEntity(entity)
         lamp.glowEntity = entity
-        lamp.glowInstance = engine.transformManager.getInstance(entity)
         lamp.glowMaterialInstance = mi
     }
 
@@ -310,28 +306,37 @@ internal class VfxStageLightRig(
             // 注释 AIM_CONVENTION_FLIP；光束 mesh 恒用 +Z→aim。
             // ⚠ instance 0 = TransformManager 根：对纯光束灯（无实体）的
             // lightInstance=0 setTransform 会脏整棵层级（真机 30fps 元凶）
-            if (lamp.lightInstance != 0) {
-                aimBasis(aim, mat, FLIP_Z)
-                mat[12] = lampX; mat[13] = lampY; mat[14] = lampZ
-                engine.transformManager.setTransform(lamp.lightInstance, mat)
+            if (lamp.lightEntity != 0) {
+                val lightTmInst = engine.transformManager.getInstance(lamp.lightEntity)
+                if (lightTmInst != 0) {
+                    aimBasis(aim, mat, FLIP_Z)
+                    mat[12] = lampX; mat[13] = lampY; mat[14] = lampZ
+                    engine.transformManager.setTransform(lightTmInst, mat)
+                }
             }
 
             // 光束变换：同平移同指向，+Z→aim（几何约定不翻转）
             if (lamp.beamEntity != 0) {
-                aimBasis(aim, beamMat, 1f)
-                beamMat[12] = lampX; beamMat[13] = lampY; beamMat[14] = lampZ
-                engine.transformManager.setTransform(lamp.beamInstance, beamMat)
+                val beamTmInst = engine.transformManager.getInstance(lamp.beamEntity)
+                if (beamTmInst != 0) {
+                    aimBasis(aim, beamMat, 1f)
+                    beamMat[12] = lampX; beamMat[13] = lampY; beamMat[14] = lampZ
+                    engine.transformManager.setTransform(beamTmInst, beamMat)
+                }
                 lamp.beamMaterialInstance?.setParameter("intensity", BEAM_INTENSITY * m)
             }
 
             // 地面光斑：锚点地面（rel y=0）+ 束径比例缩放——target.y 是照射
             // 高度不是地面，光斑挂 target 会浮空（真机首验 23:51）
             if (lamp.glowEntity != 0) {
-                val scale = lamp.beamRadius * 1.8f
-                for (k in 0..15) glowMat[k] = 0f
-                glowMat[0] = scale; glowMat[5] = scale; glowMat[10] = scale; glowMat[15] = 1f
-                glowMat[12] = tgtX; glowMat[13] = anchorY + 0.02f; glowMat[14] = tgtZ
-                engine.transformManager.setTransform(lamp.glowInstance, glowMat)
+                val glowTmInst = engine.transformManager.getInstance(lamp.glowEntity)
+                if (glowTmInst != 0) {
+                    val scale = lamp.beamRadius * 1.8f
+                    for (k in 0..15) glowMat[k] = 0f
+                    glowMat[0] = scale; glowMat[5] = scale; glowMat[10] = scale; glowMat[15] = 1f
+                    glowMat[12] = tgtX; glowMat[13] = anchorY + 0.02f; glowMat[14] = tgtZ
+                    engine.transformManager.setTransform(glowTmInst, glowMat)
+                }
             }
 
             // 真灯光强闪烁（LightManager 逐实例可写；纯光束灯无实体跳过）
@@ -390,19 +395,19 @@ internal class VfxStageLightRig(
         destroyed = true
         for (lamp in lamps) {
             if (lamp.lightEntity != 0) {
-                scene.removeEntity(lamp.lightEntity)
+                scene.remove(lamp.lightEntity)
                 engine.destroyEntity(lamp.lightEntity)
                 EntityManager.get().destroy(lamp.lightEntity)
                 lamp.lightEntity = 0
             }
             if (lamp.beamEntity != 0) {
-                scene.removeEntity(lamp.beamEntity)
+                scene.remove(lamp.beamEntity)
                 engine.destroyEntity(lamp.beamEntity)
                 EntityManager.get().destroy(lamp.beamEntity)
                 lamp.beamEntity = 0
             }
             if (lamp.glowEntity != 0) {
-                scene.removeEntity(lamp.glowEntity)
+                scene.remove(lamp.glowEntity)
                 engine.destroyEntity(lamp.glowEntity)
                 EntityManager.get().destroy(lamp.glowEntity)
                 lamp.glowEntity = 0

@@ -71,7 +71,6 @@ class XrShadowCatcherGround private constructor(
     private var indexBuffer: IndexBuffer? = null
     private var planeEntity: Int = 0
     private var sunEntity: Int = 0
-    private var transformInstance: Int = 0
     private var destroyed = false
 
     /** 面片实体变换矩阵（列主序，复用缓冲：每 tick 只改平移列）。 */
@@ -113,11 +112,14 @@ class XrShadowCatcherGround private constructor(
      * 平移列之外的状态在创建期已定，此处零分配。
      */
     fun updateAt(x: Float, y: Float, z: Float) {
-        if (destroyed || planeEntity == 0 || transformInstance == 0) return
+        if (destroyed || planeEntity == 0) return
+        val tm = engine.transformManager
+        val inst = tm.getInstance(planeEntity)
+        if (inst == 0) return
         planeTransform[12] = x
         planeTransform[13] = y
         planeTransform[14] = z
-        engine.transformManager.setTransform(transformInstance, planeTransform)
+        tm.setTransform(inst, planeTransform)
     }
 
     /** 影灯/面片是否都已挂进场景（诊断日志用）。 */
@@ -132,14 +134,13 @@ class XrShadowCatcherGround private constructor(
         if (destroyed) return
         destroyed = true
         if (planeEntity != 0) {
-            scene.removeEntity(planeEntity)
+            scene.remove(planeEntity)
             engine.destroyEntity(planeEntity)
             EntityManager.get().destroy(planeEntity)
             planeEntity = 0
-            transformInstance = 0
         }
         if (sunEntity != 0) {
-            scene.removeEntity(sunEntity)
+            scene.remove(sunEntity)
             engine.destroyEntity(sunEntity)
             EntityManager.get().destroy(sunEntity)
             sunEntity = 0
@@ -232,7 +233,6 @@ class XrShadowCatcherGround private constructor(
         engine.transformManager.create(entity)
         scene.addEntity(entity)
         planeEntity = entity
-        transformInstance = engine.transformManager.getInstance(entity)
         vertexBuffer = vb
         indexBuffer = ib
     }

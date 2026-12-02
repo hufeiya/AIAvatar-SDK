@@ -151,7 +151,7 @@ class EmotionBlender(
     )
 
     private val mainScope = CoroutineScope(scope.coroutineContext + Job()) // dispatch context preserved
-    private val main = Dispatchers.Main.immediate
+    private val main get() = Dispatchers.Main.immediate
 
     private var owned = setOf<String>()
     private var startValues = mapOf<String, Float>()

@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.neethu.avatarxr"
-    compileSdk = 36
+    compileSdk = 37
     ndkVersion = "27.0.12077973"  // 本机已装,任务指定
 
     defaultConfig {
@@ -37,9 +37,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
-    kotlinOptions {
-        jvmTarget = "11"
-    }
 }
 
 dependencies {
@@ -48,4 +45,10 @@ dependencies {
     // 版本与 runtime 解耦:请求 API 版本用 XR_API_VERSION_1_0 匹配 Pico runtime。
     // 若 Pico 上拿不到 runtime(S0.1 实测),退路是 PICO OpenXR SDK 自带 loader。
     implementation("org.khronos.openxr:openxr_loader_for_android:1.1.65")
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
+    }
 }

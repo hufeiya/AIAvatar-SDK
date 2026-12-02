@@ -213,8 +213,9 @@ internal class SoulLinkRenderer(
      *  与收口前逐位一致:modelViewer.camera 视图/投影矩阵每帧现取）。 */
     private fun projectToScreenViaCamera(x: Float, y: Float, z: Float): FloatArray? {
         if (modelViewer.asset == null) return null
-        val view = FloatArray(16)
-        modelViewer.camera.getViewMatrix(view)
+        val viewD = DoubleArray(16)
+        modelViewer.camera.getViewMatrix(viewD)
+        val view = FloatArray(16) { viewD[it].toFloat() }
         val proj = DoubleArray(16)
         modelViewer.camera.getProjectionMatrix(proj)
         val projF = FloatArray(16) { proj[it].toFloat() }
@@ -224,11 +225,11 @@ internal class SoulLinkRenderer(
     /** 手机默认景深对焦的原实现体（[phoneCameraPoseSource] 委托目标;调用方
      *  保留 settings.depthOfFieldEnabled 外层闸）。 */
     private fun applyDepthOfFieldFocusViaCamera() {
-        val eye = FloatArray(3)
+        val eye = DoubleArray(3)
         modelViewer.camera.getPosition(eye)
-        val dx = eye[0] - MODEL_CENTER[0]
-        val dy = eye[1] - MODEL_CENTER[1]
-        val dz = eye[2] - MODEL_CENTER[2]
+        val dx = eye[0].toFloat() - MODEL_CENTER[0]
+        val dy = eye[1].toFloat() - MODEL_CENTER[1]
+        val dz = eye[2].toFloat() - MODEL_CENTER[2]
         modelViewer.camera.setFocusDistance(sqrt(dx * dx + dy * dy + dz * dz))
     }
 
@@ -1240,7 +1241,8 @@ internal class SoulLinkRenderer(
         val entity = EntityManager.get().create()
         builder.build(engine, entity)
         val tm = engine.transformManager
-        val instance = tm.create(entity)
+        tm.create(entity)
+        val instance = tm.getInstance(entity)
         val transform = FloatArray(16).apply {
             this[0] = 1f; this[5] = 1f; this[10] = 1f; this[15] = 1f
             this[12] = position[0]; this[13] = position[1]; this[14] = position[2]
@@ -1291,7 +1293,7 @@ internal class SoulLinkRenderer(
     private fun destroyLight(entity: Int) {
         if (entity == 0) return
         val engine = modelViewer.engine
-        modelViewer.scene.removeEntity(entity)
+        modelViewer.scene.remove(entity)
         engine.destroyEntity(entity)
     }
 
@@ -1946,7 +1948,11 @@ internal class SoulLinkRenderer(
     private fun loadModelBytes(bytes: ByteArray, autoRenderMode: Boolean) {
         val buffer = ByteBuffer.wrap(bytes)
 
-        val morphPatched = GlbMorphPatcher.prepareForFilament(buffer)
+        // Pre-process: inject default morph weights so gltfio uploads morph target
+        // normals (gltfio skips that upload when mesh.weights_count == 0, which
+        // corrupts shading as soon as an expression drives a weight non-zero).
+        buffer.rewind()
+        val morphPatched = GlbMorphPatcher.injectMorphDefaultWeights(buffer)
 
         // Pre-process: cull unused bones to stay within Filament's 256 bone limit
         val loadBuffer = GlbBoneCuller.cullUnusedBones(morphPatched)
@@ -2921,7 +2927,7 @@ internal class SoulLinkRenderer(
         listOf(keyLightEntity, fillLightEntity, rimLightEntity)
             .filter { it != 0 }
             .forEach { entity ->
-                modelViewer.scene.removeEntity(entity)
+                modelViewer.scene.remove(entity)
                 engine.destroyEntity(entity)
             }
         keyLightEntity = 0

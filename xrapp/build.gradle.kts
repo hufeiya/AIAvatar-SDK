@@ -55,7 +55,7 @@ val copyXrAvatar by tasks.registering(Sync::class) {
 
 android {
     namespace = "com.neethu.aiavatar_xr"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.neethu.aiavatar_xr"  // docs §4.4 暂定包名,S0 后定案
@@ -71,9 +71,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
-    }
-    kotlinOptions {
-        jvmTarget = "11"
     }
     sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/xrAssets"))
 }
@@ -91,9 +88,15 @@ dependencies {
     // XrAiPrefs 键位读取不动,xr_anchor_book_v1 锚点书仍在 XR 自己的存储
     implementation(project(":avatar-companion"))
     // corelib 的 Filament 依赖是 implementation 不透出;xrapp 直接建 Engine(sharedContext)
-    implementation("com.google.android.filament:filament-android:1.68.3")
+    implementation("com.google.android.filament:filament-android:1.81.0")
     // Utils.init()(原生库加载,含 gltfio)在 filament-utils
-    implementation("com.google.android.filament:filament-utils-android:1.68.3")
+    implementation("com.google.android.filament:filament-utils-android:1.81.0")
     // P2 C3 纯 JVM 单测(XrFreeDialogFsmTest/XrAnchorBookTest),与各模块同款 junit4
     testImplementation(libs.junit)
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
+    }
 }

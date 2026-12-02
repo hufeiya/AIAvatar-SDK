@@ -45,7 +45,6 @@ internal class VfxDecalRig(
         val p = b.params
         val texture = b.texture
         var entity = 0
-        var instance = 0
         var vertexBuffer: VertexBuffer? = null
         var indexBuffer: IndexBuffer? = null
         var materialInstance: MaterialInstance? = null
@@ -116,7 +115,6 @@ internal class VfxDecalRig(
         engine.transformManager.create(entity)
         scene.addEntity(entity)
         d.entity = entity
-        d.instance = engine.transformManager.getInstance(entity)
         d.vertexBuffer = vb
         d.indexBuffer = ib
         d.materialInstance = mi
@@ -145,7 +143,8 @@ internal class VfxDecalRig(
             mat[8] = s; mat[10] = c
             mat[5] = 1f; mat[15] = 1f
             mat[12] = anchorX; mat[13] = anchorY + p.heightOffsetMeters; mat[14] = anchorZ
-            tm.setTransform(d.instance, mat)
+            val inst = tm.getInstance(d.entity)
+            if (inst != 0) tm.setTransform(inst, mat)
 
             // 呼吸脉动（强度热改；灯架 flicker 同款路径）
             var intensity = p.intensity
@@ -178,7 +177,7 @@ internal class VfxDecalRig(
         destroyed = true
         for (d in decals) {
             if (d.entity != 0) {
-                scene.removeEntity(d.entity)
+                scene.remove(d.entity)
                 engine.destroyEntity(d.entity)
                 EntityManager.get().destroy(d.entity)
                 d.entity = 0

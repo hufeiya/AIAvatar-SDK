@@ -12,7 +12,7 @@ import java.nio.ByteBuffer
  * 与 Filament 零接触 → 可在后台线程跑，加载异步化的本体）。
  *
  * 步骤与单虚拟人逐字节一致（顺序不能动）：
- * 1. 补齐 gltfio 上传 morph 所需的默认权重和稀疏 accessor 基础缓冲区；
+ * 1. morph 默认权重注入（gltfio 对 weights_count==0 不上传 morph 法线）；
  * 2. 未用骨骼裁剪（Filament 256 骨上限）；
  * 3. MToon 扩展解析（检测 fresh 加载的渲染模式；effective MTOON 时复制
  *    描边 pass 的 primitives）——必须在裁剪之后（共享 accessor 只处理一次）。
@@ -33,7 +33,9 @@ internal object ModelPreprocessor {
     fun process(rawBytes: ByteArray, requestedMode: RenderMode, autoRenderMode: Boolean): PreparedModel {
         val buffer = ByteBuffer.wrap(rawBytes)
 
-        val morphPatched = GlbMorphPatcher.prepareForFilament(buffer)
+        // morph 权重注入
+        buffer.rewind()
+        val morphPatched = GlbMorphPatcher.injectMorphDefaultWeights(buffer)
 
         // 未用骨骼裁剪
         val loadBuffer = GlbBoneCuller.cullUnusedBones(morphPatched)
