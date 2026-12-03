@@ -67,6 +67,11 @@ class AvatarController : AvatarActor {
      */
     val fps: StateFlow<Int> = _fps.asStateFlow()
 
+    /** Observe mobile renderer ticks with a valid surface. Call from the main thread. */
+    fun setFrameTimingListener(listener: ((frameTimeNanos: Long, workTimeNanos: Long) -> Unit)?) {
+        renderer?.onFrameTiming = listener
+    }
+
     private val _detectedRenderMode = MutableStateFlow<RenderMode?>(null)
 
     /** 已挂载配饰的稳定观测流（渲染器回调中继；模型重载清空）。 */
@@ -103,6 +108,13 @@ class AvatarController : AvatarActor {
 
     internal var renderer: SoulLinkRenderer? = null
         private set
+
+    private val _rendererAttached = MutableStateFlow(false)
+
+    /** Whether a native renderer is currently available for model loading. */
+    val rendererAttached: StateFlow<Boolean> = _rendererAttached.asStateFlow()
+
+    private var currentModelBytes: ByteArray? = null
 
     /** Tracks the path currently loaded (or being loaded) to avoid re-loading. */
     private var currentModelPath: String? = null
@@ -144,6 +156,7 @@ class AvatarController : AvatarActor {
             appliedRenderMode = mode
             _detectedRenderMode.value = mode
         }
+        _rendererAttached.value = true
     }
 
     /**
@@ -151,11 +164,18 @@ class AvatarController : AvatarActor {
      */
     internal fun detach() {
         renderer?.onFpsUpdated = null
+        renderer?.onFrameTiming = null
         renderer?.onWalkFinished = null
         renderer?.onWalkStarted = null
         renderer?.onAccessoriesUpdated = null
         renderer?.onEffectsUpdated = null
         this.renderer = null
+        if (currentModelBytes != null) {
+            currentModelBytes = null
+            currentModelPath = null
+            _state.value = AvatarState.Idle
+        }
+        _rendererAttached.value = false
         _fps.value = 0
         // Don't reset state — the controller can outlive the view
     }
@@ -179,8 +199,9 @@ class AvatarController : AvatarActor {
      * @param forceReload If `true`, re-load even if the same path is already loaded.
      */
     fun loadModel(assetPath: String, forceReload: Boolean = false) {
-        currentModelIsFile = false
         loadModelInternal(assetPath, forceReload) {
+            currentModelIsFile = false
+            currentModelBytes = null
             it.loadModel(assetPath, autoRenderMode = !forceReload)
         }
     }
@@ -196,10 +217,32 @@ class AvatarController : AvatarActor {
      * @param forceReload If `true`, re-load even if the same path is already loaded.
      */
     fun loadModelFromFile(filePath: String, forceReload: Boolean = false) {
-        currentModelIsFile = true
         loadModelInternal(filePath, forceReload) {
+            currentModelIsFile = true
+            currentModelBytes = null
             it.loadModelFromFile(filePath, autoRenderMode = !forceReload)
         }
+    }
+
+    /**
+     * Load a self-contained model directly from memory. Call on the main thread.
+     * Keep [bytes] valid until [clearModel] or view detachment.
+     */
+    fun loadModelBytes(modelId: String, bytes: ByteArray, forceReload: Boolean = false) {
+        loadModelInternal("memory/$modelId", forceReload) {
+            currentModelBytes = bytes
+            currentModelIsFile = false
+            it.loadModelBytes(bytes, autoRenderMode = !forceReload)
+        }
+    }
+
+    /** Release the rendered model and its in-memory source. Call on the main thread. */
+    fun clearModel() {
+        if (currentModelPath != null) renderer?.clearModel()
+        currentModelBytes = null
+        currentModelPath = null
+        _detectedRenderMode.value = null
+        _state.value = AvatarState.Idle
     }
 
     private fun loadModelInternal(
@@ -339,6 +382,14 @@ class AvatarController : AvatarActor {
     override fun loadVrmaAnimationFromFile(path: String): Boolean {
         return renderer?.loadVrmaAnimationFromFile(path) ?: false
     }
+
+    /** Load a motion clip directly from memory on the main thread. */
+    fun loadVrmaAnimationBytes(animationId: String, bytes: ByteArray): Boolean =
+        renderer?.loadVrmaAnimationBytes(animationId, bytes) ?: false
+
+    /** Configure a looping idle clip directly from memory on the main thread. */
+    fun setVrmaIdleAnimationBytes(animationId: String, bytes: ByteArray): Boolean =
+        renderer?.setVrmaIdleAnimationBytes(animationId, bytes) ?: false
 
     /**
      * Start playing the previously loaded VRMA animation.
@@ -745,6 +796,11 @@ class AvatarController : AvatarActor {
         renderer?.clearSkybox()
     }
 
+    /** Set a solid-color backdrop on the main thread. */
+    fun setBackgroundColor(red: Float, green: Float, blue: Float) {
+        renderer?.setBackgroundColor(red, green, blue)
+    }
+
     /** Current skybox source path (assets or file), or `null` for solid color. */
     fun getSkyboxSource(): String? = renderer?.skyboxSource
 
@@ -1084,7 +1140,10 @@ class AvatarController : AvatarActor {
         appliedRenderMode = settings.renderMode
         val path = currentModelPath
         if (modeChanged && path != null) {
-            if (currentModelIsFile) {
+            val bytes = currentModelBytes
+            if (bytes != null) {
+                loadModelBytes(path.removePrefix("memory/"), bytes, forceReload = true)
+            } else if (currentModelIsFile) {
                 loadModelFromFile(path, forceReload = true)
             } else {
                 loadModel(path, forceReload = true)

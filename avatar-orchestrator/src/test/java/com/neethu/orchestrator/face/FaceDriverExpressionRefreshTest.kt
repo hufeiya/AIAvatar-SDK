@@ -1,8 +1,14 @@
 package com.neethu.orchestrator.face
 
+import com.neethu.aiadapter.api.EmotionCue
+import com.neethu.corelib.AvatarActor
 import com.neethu.corelib.AvatarController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -48,5 +54,31 @@ class FaceDriverExpressionRefreshTest {
         fd.refreshExpressions()
         assertEquals("blinkLeft", fd.resolveExpression("blinkleft")) // 大小写不敏感回配
         assertNull(fd.resolveExpression("happy")) // 旧模型独有的名字随刷新失效
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `emotion sends ARKit weights using the model's lowercase names`() {
+        val dispatcher = UnconfinedTestDispatcher()
+        Dispatchers.setMain(dispatcher)
+        try {
+            val sent = mutableMapOf<String, Float>()
+            val actor = object : AvatarActor by AvatarController() {
+                override fun setExpression(name: String, weight: Float) {
+                    sent[name] = weight
+                }
+            }
+            val driver = FaceDriver(actor, CoroutineScope(dispatcher)) { listOf("mouthsmileleft", "eyeSquintLeft") }
+            driver.refreshExpressions()
+            driver.setGazeMode(GazeMode.NONE)
+            driver.applyEmotion(EmotionCue("smug", 0.6f), EmotionBlender.HOLD_NO_RESET)
+            driver.tick(0.5f)
+
+            assertEquals(setOf("mouthsmileleft", "eyeSquintLeft"), sent.keys)
+            assertEquals(0.33f, sent.getValue("mouthsmileleft"), 0.001f)
+            assertEquals(0.21f, sent.getValue("eyeSquintLeft"), 0.001f)
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 }

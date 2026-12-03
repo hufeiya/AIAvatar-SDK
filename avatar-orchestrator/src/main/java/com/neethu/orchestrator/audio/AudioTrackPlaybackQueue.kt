@@ -55,6 +55,7 @@ class AudioTrackPlaybackQueue : PlaybackQueue {
         val track: AudioTrack,
     ) : ActivePlayback {
         private val timestamp = AudioTimestamp()
+        @Volatile var playRequestedAtNanos: Long? = null
 
         override fun positionSeconds(): Float {
             // The writer thread may release this track concurrently (natural end
@@ -81,6 +82,33 @@ class AudioTrackPlaybackQueue : PlaybackQueue {
 
     override fun active(): ActivePlayback? = activePlayback?.takeIf { it !== NoPlayback }
 
+    data class PlaybackStart(
+        val playRequestedAtNanos: Long,
+        val headObservedAtNanos: Long,
+        val presentationEstimateNanos: Long?,
+    )
+
+    /** Observe a positive playback head without extrapolating the lip-sync clock. */
+    fun observeStart(playback: ActivePlayback): PlaybackStart? {
+        val current = activePlayback as? TrackPlayback ?: return null
+        if (current !== playback) return null
+        val playRequestedAt = current.playRequestedAtNanos ?: return null
+        return try {
+            if (current.track.playbackHeadPosition <= 0) return null
+            val observedAt = System.nanoTime()
+            val timestamp = AudioTimestamp()
+            val presentationEstimate = if (current.track.getTimestamp(timestamp) &&
+                timestamp.framePosition in 1L..current.item.pcm.size.toLong()
+            ) {
+                val estimatedAt = timestamp.nanoTime - timestamp.framePosition * 1_000_000_000L / current.item.sampleRateHz
+                estimatedAt.takeIf { it >= playRequestedAt }
+            } else null
+            if (activePlayback === current) PlaybackStart(playRequestedAt, observedAt, presentationEstimate) else null
+        } catch (_: IllegalStateException) {
+            null
+        }
+    }
+
     init {
         startWriter()
     }
@@ -94,27 +122,36 @@ class AudioTrackPlaybackQueue : PlaybackQueue {
     }
 
     override fun stopAll(reason: String) {
+        stopAndFlush()
+    }
+
+    private fun stopAndFlush(expected: PlaybackItem? = null): Boolean {
         synchronized(lock) {
             waiting.clear()
             stopRequested = true
             lock.notifyAll()
         }
-        // Cut the current track from *this* thread for immediate silence.
-        activePlayback?.let { current ->
-            (current as? TrackPlayback)?.let {
-                try {
-                    it.track.pause()
-                    it.track.flush()
-                } catch (_: IllegalStateException) {
-                }
-            }
+        // Pause and discard the active track's queued audio on the calling thread.
+        val current = activePlayback as? TrackPlayback ?: return false
+        return try {
+            current.track.pause()
+            current.track.flush()
+            expected === current.item && current.track.playState == AudioTrack.PLAYSTATE_PAUSED
+        } catch (_: IllegalStateException) {
+            false
         }
     }
 
     override fun release() {
-        stopAll("release")
+        releaseWithTrackCut(null)
+    }
+
+    /** Report whether the expected track acknowledged pause and flush. */
+    fun releaseWithTrackCut(expected: PlaybackItem?): Boolean {
+        val confirmed = stopAndFlush(expected)
         released = true
         writer?.interrupt()
+        return confirmed
     }
 
     private fun startWriter() {
@@ -177,6 +214,7 @@ class AudioTrackPlaybackQueue : PlaybackQueue {
 
         var interrupted = false
         try {
+            playback.playRequestedAtNanos = System.nanoTime()
             track.play()
             val pcm = item.pcm
             var offset = 0

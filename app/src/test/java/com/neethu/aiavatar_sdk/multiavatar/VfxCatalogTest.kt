@@ -21,6 +21,9 @@ class VfxCatalogTest {
     /** 工作目录 = app/（Gradle JVM 测试惯例）：直接读 assets 树。 */
     private fun assetFile(rel: String) = File("src/main/assets/$rel")
 
+    /** 公共 VFX 贴图归属 :corelib，app 通过 AAR/项目依赖继承。 */
+    private fun corelibAssetFile(rel: String) = File("../corelib/src/main/assets/$rel")
+
     private fun sidecarText(): String =
         assetFile("vfx/presets.json").readText(Charsets.UTF_8)
 
@@ -50,7 +53,7 @@ class VfxCatalogTest {
     @Test
     fun `贴图引用全部落在 assets 树内（坑25 对照目录树，含复合层）`() {
         val presets = VfxCatalog.parse(sidecarText())
-        val onDisk = File("src/main/assets/vfx/textures").listFiles()!!.map { it.name }.toSet()
+        val onDisk = corelibAssetFile("vfx/textures").listFiles()!!.map { it.name }.toSet()
         val referenced = mutableSetOf<String>()
         for (p in presets) {
             val all = listOf(p) + p.layers.orEmpty()
@@ -58,7 +61,7 @@ class VfxCatalogTest {
                 val tex = spec.texture as? com.neethu.corelib.vfx.VfxTexture.Asset
                 assertNotNull("preset ${spec.id} 应引用 assets 贴图", tex)
                 val rel = tex!!.path.removePrefix("vfx/")
-                assertTrue("贴图存在: ${tex.path}", assetFile("vfx/$rel").isFile)
+                assertTrue("贴图存在: ${tex.path}", corelibAssetFile("vfx/$rel").isFile)
                 referenced += File(rel).name
             }
         }

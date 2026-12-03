@@ -30,6 +30,11 @@ class MicroMotionEngine(
         if (!enabled) blinkProgress = -1f
     }
 
+    internal fun restartBlinkTimer() {
+        blinkProgress = -1f
+        nextBlinkIn = nextInterval()
+    }
+
     /**
      * 眨眼平均间隔（秒）：以均值为中心的均匀分布，宽度 ±0.71×均值
      * （默认 3.5 → 1.05~5.95，与出厂 U(1,6) 同量级）。运行时可调。

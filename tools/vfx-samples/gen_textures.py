@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """VFX 粒子贴图程序化生成器（docs/vfx-feasibility.md §五，先例 icon-gen.py）。
 
-用法: python3 tools/vfx-samples/gen_textures.py [输出目录=app/src/main/assets/vfx/textures]
+用法: python3 tools/vfx-samples/gen_textures.py [输出目录=corelib/src/main/assets/vfx/textures]
 
 画质升级版（2026-10-17，docs/vfx-quality-upgrade.md §4）：
   soft_dot.png   柔边圆点（雪/烟/星云底版；高斯衰减 alpha）
@@ -26,7 +26,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-    os.path.dirname(__file__), "..", "..", "app", "src", "main", "assets", "vfx", "textures")
+    os.path.dirname(__file__), "..", "..", "corelib", "src", "main", "assets", "vfx", "textures")
 
 SIZE = 128
 

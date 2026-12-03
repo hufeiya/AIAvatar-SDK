@@ -619,6 +619,7 @@ internal class SoulLinkRenderer(
 
     // FPS measurement (reported via onFpsUpdated every FPS_WINDOW_NANOS)
     var onFpsUpdated: ((Int) -> Unit)? = null
+    var onFrameTiming: ((frameTimeNanos: Long, workTimeNanos: Long) -> Unit)? = null
 
     /**
      * Fired when a fresh model load auto-switched the render mode to match the
@@ -804,8 +805,13 @@ internal class SoulLinkRenderer(
 
     private val choreoCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
+            val observer = onFrameTiming
+            val startedAt = if (observer == null) 0L else System.nanoTime()
             tick(frameTimeNanos)
             modelViewer.render(frameTimeNanos)
+            if (observer != null && surfaceView.holder.surface.isValid) {
+                observer(frameTimeNanos, System.nanoTime() - startedAt)
+            }
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
@@ -1893,6 +1899,11 @@ internal class SoulLinkRenderer(
         skyboxManager?.setColor(config.backgroundColor)
     }
 
+    fun setBackgroundColor(red: Float, green: Float, blue: Float) {
+        skyboxSource = null
+        skyboxManager?.setColor(floatArrayOf(red, green, blue, 1f))
+    }
+
     private fun decodePanoramaBitmap(bytes: ByteArray): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -1945,7 +1956,7 @@ internal class SoulLinkRenderer(
      * engine teardown/rebuild, VRM 0.x root flip, expression/springbone/gaze/
      * breath/mimic binding. Shared by [loadModel] and [loadModelFromFile].
      */
-    private fun loadModelBytes(bytes: ByteArray, autoRenderMode: Boolean) {
+    fun loadModelBytes(bytes: ByteArray, autoRenderMode: Boolean) {
         val buffer = ByteBuffer.wrap(bytes)
 
         // Pre-process: inject default morph weights so gltfio uploads morph target
@@ -2002,43 +2013,11 @@ internal class SoulLinkRenderer(
             finalBuffer = loadBuffer
         }
 
-        // Clear old physics and animation state before loading the new model.
-        // This prevents the Choreographer from trying to access destroyed entities
-        // if the ensuing initialization crashes or throws an exception.
-        stopAnimation()
-        stopVrmaAnimation()
-        vrmaEngine = null
-        idleSource = null
-        currentVrmaPath = null
-        prevOneShotActive = false
-        expressionManager = null
-        lookAtEngine = null
-        breathEngine = null
-        mimicEngine = null
-        springBoneManager = null
-        animator = null
-        contactPose.reset()
-
-        // 配饰先于旧资产销毁：配饰 re-parent 在骨骼层级内，旧骨骼实体随
-        // destroyModel 失效（对齐 AvatarRuntime 的换装顺序）。
-        accessoryManager?.destroyAll()
-        accessoryManager = null
-        boneSemantics = emptyMap()
-        onAccessoriesUpdated?.invoke(emptyList())
-
-        // Free the outgoing model BEFORE the MToon applier: filament refuses
-        // Engine.destroyMaterialInstance while any live renderable still holds
-        // the instance (PreconditionPanic "still in use by Renderable"), and
-        // the MToon instances live on the outgoing asset's renderables.
-        // loadModelGlb destroys the old asset only inside itself — one step
-        // too late (SIGABRT on every MToon→MToon model switch, 2026-10-09).
-        modelViewer.destroyModel()
-        mtoonApplier?.destroy()
-        mtoonApplier = null
-        mtoonActive = false
+        clearModel()
 
         // Load model into Filament
         modelViewer.loadModelGlb(finalBuffer)
+        checkNotNull(modelViewer.asset) { "Model has no renderable asset" }
         modelViewer.transformToUnitCube()
 
         // Get animation controller
@@ -2051,10 +2030,6 @@ internal class SoulLinkRenderer(
 
         // Initialize VRMA engine and bind to model
         vrmaEngine = VrmaAnimationEngine(modelViewer.engine)
-        // 模型切换 = 骨架/根矩阵全部重建：走动立即停止（步态配置保留，
-        // 素材是 assets 路径与模型无关）
-        activeGait = null
-        locomotionEngine.stopWalk()
         modelViewer.asset?.let { asset ->
             vrmaEngine?.bindToModel(asset, bytes)
 
@@ -2506,6 +2481,56 @@ internal class SoulLinkRenderer(
             android.util.Log.e("SoulLinkRenderer", "Failed to load VRMA file: $path", e)
             false
         }
+    }
+
+    fun loadVrmaAnimationBytes(animationId: String, bytes: ByteArray): Boolean =
+        vrmaEngine != null && parseVrmaBytes(bytes, animationId)
+
+    fun setVrmaIdleAnimationBytes(animationId: String, bytes: ByteArray): Boolean =
+        vrmaEngine != null && (idleSource == animationId || parseVrmaIdleBytes(bytes, animationId))
+
+    fun clearModel() {
+        // Clear old physics and animation state before loading the new model.
+        // This prevents the Choreographer from trying to access destroyed entities
+        // if the ensuing initialization crashes or throws an exception.
+        stopAnimation()
+        stopVrmaAnimation()
+        vrmaEngine = null
+        idleSource = null
+        currentVrmaPath = null
+        prevOneShotActive = false
+        expressionManager = null
+        lookAtEngine = null
+        breathEngine = null
+        mimicEngine = null
+        springBoneManager = null
+        animator = null
+        activeGait = null
+        locomotionEngine.stopWalk()
+        hipsEntity = 0
+        headEntity = 0
+        neckEntity = 0
+        chestEntity = 0
+        spineEntity = 0
+        contactPose.reset()
+
+        // 配饰先于旧资产销毁：配饰 re-parent 在骨骼层级内，旧骨骼实体随
+        // destroyModel 失效（对齐 AvatarRuntime 的换装顺序）。
+        accessoryManager?.destroyAll()
+        accessoryManager = null
+        boneSemantics = emptyMap()
+        onAccessoriesUpdated?.invoke(emptyList())
+
+        // Free the outgoing model BEFORE the MToon applier: filament refuses
+        // Engine.destroyMaterialInstance while any live renderable still holds
+        // the instance (PreconditionPanic "still in use by Renderable"), and
+        // the MToon instances live on the outgoing asset's renderables.
+        // loadModelGlb destroys the old asset only inside itself — one step
+        // too late (SIGABRT on every MToon→MToon model switch, 2026-10-09).
+        modelViewer.destroyModel()
+        mtoonApplier?.destroy()
+        mtoonApplier = null
+        mtoonActive = false
     }
 
     private fun parseVrmaBytes(bytes: ByteArray, source: String): Boolean {

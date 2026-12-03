@@ -70,6 +70,7 @@ class FaceDriver(
 
     private var supportedExpressions: Set<String> = emptySet()
     private val sent = HashMap<String, Float>()
+    private var scriptedBlinkTargets: Set<String>? = null
     private var running = false
     private var lastFrameNanos = 0L
 
@@ -131,11 +132,13 @@ class FaceDriver(
      * gate entirely.
      */
     fun refreshExpressions() {
+        clearScriptedBlink()
         supportedExpressions = expressionsProvider().toSet()
         sent.clear()
     }
 
     fun stop() {
+        clearScriptedBlink()
         // 未 start 过 = 没贴过帧回调：直接跳过 Choreographer（JVM 单测没有
         // Choreographer 实例，session.close() → stop() 不该在这里炸）
         if (!running) return
@@ -185,6 +188,46 @@ class FaceDriver(
     /** 眨眼开关：关闭立即结束当前眨眼。 */
     fun setBlinkEnabled(enabled: Boolean) {
         microMotion.setBlinkEnabled(enabled)
+    }
+
+    /** Drive the avatar's own left and right eyelids with exact closure weights. */
+    fun setScriptedBlink(left: Float, right: Float): Boolean {
+        val leftName = resolveExpression("eyeBlinkLeft") ?: resolveExpression("blinkLeft") ?: resolveExpression("blink_l")
+        val rightName = resolveExpression("eyeBlinkRight") ?: resolveExpression("blinkRight") ?: resolveExpression("blink_r")
+        val bothName = resolveExpression(BLINK)
+        val targets = when {
+            leftName != null && rightName != null -> mapOf(leftName to left, rightName to right)
+            left == right && bothName != null -> mapOf(bothName to left)
+            else -> {
+                clearScriptedBlink()
+                if (Log.isLoggable(FACE_SCRIPT_TAG, Log.DEBUG)) {
+                    Log.d(FACE_SCRIPT_TAG, "left=$left right=$right unsupported")
+                }
+                return false
+            }
+        }
+        if (scriptedBlinkTargets == null) {
+            // Preset emotions can also move the eyelids, so release old weights
+            // while keeping the independently driven speech visemes intact.
+            for (name in sent.keys.filterNot { it in EmotionBlender.VISEME_SET }) {
+                writeExpression(name, 0f)
+            }
+        }
+        scriptedBlinkTargets = targets.keys
+        for ((name, weight) in targets) writeExpression(name, weight)
+        if (Log.isLoggable(FACE_SCRIPT_TAG, Log.DEBUG)) {
+            Log.d(FACE_SCRIPT_TAG, "left=$left right=$right morphs=${targets.keys.joinToString()}")
+        }
+        return true
+    }
+
+    /** Release the eyelids and let the normal face mixer resume on its next frame. */
+    fun clearScriptedBlink() {
+        val targets = scriptedBlinkTargets ?: return
+        scriptedBlinkTargets = null
+        for (name in targets) writeExpression(name, 0f)
+        microMotion.restartBlinkTimer()
+        if (Log.isLoggable(FACE_SCRIPT_TAG, Log.DEBUG)) Log.d(FACE_SCRIPT_TAG, "released")
     }
 
     /** 眨眼平均间隔（秒），实时生效。 */
@@ -276,15 +319,20 @@ class FaceDriver(
         // 2. emotion morph values
         val emotionValues = blender.tick(deltaSeconds)
 
+        updateGaze(deltaSeconds)
+        if (scriptedBlinkTargets != null) {
+            // Scripted eyelids are exclusive with blink, preset emotions and
+            // mimicry. Lip sync and gaze keep using their normal inputs.
+            for (v in 0 until VowelDriver.VOWEL_COUNT) {
+                send(VowelDriver.VOWEL_NAMES[v], viseme[v])
+            }
+            return
+        }
+
         // 3. blink (suppressed by eye-area emotions; P2 表情模仿供真实眨眼时
         // 也让位——用户的真实眨眼经 mimicFace 的 eyeBlink morph 直通)
         var blink = microMotion.tickBlink(deltaSeconds)
         if (blender.eyeAreaActive) blink = 0f
-
-        // 3.5 gaze + saccade (AIRI eye-motions): after blink, before the
-        // emotion merge — write the fixation point into corelib; head/neck/eye
-        // bone solving and its smoothing all live there.
-        updateGaze(deltaSeconds)
 
         // 4. merge + send. Mouth channel: per-morph max(viseme, emotion) —
         // visemes stay dominant for articulation while the emotion's mouth
@@ -394,7 +442,13 @@ class FaceDriver(
     }
 
     private fun send(name: String, value: Float) {
-        if (supportedExpressions.isNotEmpty() && name !in supportedExpressions) return
+        // VRM 0.x custom expressions are loaded lowercase, while ARKit emotion
+        // blends use camelCase. Send and deduplicate by the model's actual name.
+        val resolved = if (supportedExpressions.isEmpty()) name else resolveExpression(name) ?: return
+        writeExpression(resolved, value)
+    }
+
+    private fun writeExpression(name: String, value: Float) {
         val previous = sent[name]
         // Dedup guard including zeros: at rest (no playback, emotion decayed
         // to 0) the driver must go QUIET after its one final zero write.
@@ -410,6 +464,7 @@ class FaceDriver(
 
     companion object {
         private const val TAG = "FaceDriver"
+        private const val FACE_SCRIPT_TAG = "FaceScript"
         private const val BLINK = "blink"
         private const val SEND_EPSILON = 0.004f
         private val EMPTY_SCORES = FloatArray(0)

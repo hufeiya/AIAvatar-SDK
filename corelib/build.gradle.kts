@@ -62,8 +62,8 @@ dependencies {
     api(libs.androidx.lifecycle.runtime.ktx)
     api(libs.kotlinx.coroutines.core)
 
-    // Compose
-    implementation(platform(libs.androidx.compose.bom))
+    // Compose（ui 是 api，约束其版本的 BOM 必须同步用 api，保证 .module 的 java-api 变体完整）
+    api(platform(libs.androidx.compose.bom))
     api(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
