@@ -2711,8 +2711,7 @@ internal class SoulLinkRenderer(
         try {
             val assets = surfaceAssets
             assets.open(assetsPath).use { input ->
-                val bytes = input.readBytes()
-                val buffer = ByteBuffer.wrap(bytes)
+                val buffer = SceneGlb.prepare(input.readBytes())
 
                 val asset = sceneAssetLoader?.createAsset(buffer)
                 if (asset != null) {

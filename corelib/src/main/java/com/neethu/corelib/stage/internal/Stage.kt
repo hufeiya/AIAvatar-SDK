@@ -36,6 +36,7 @@ import com.neethu.corelib.internal.ColliderKind
 import com.neethu.corelib.internal.MToonMaterialFactory
 import com.neethu.corelib.internal.SceneAvatarCircles
 import com.neethu.corelib.internal.SceneCollider
+import com.neethu.corelib.internal.SceneGlb
 import com.neethu.corelib.internal.SkyboxManager
 import com.neethu.corelib.internal.SkyboxTexturePacker
 import com.neethu.corelib.vfx.internal.VfxManager
@@ -976,7 +977,7 @@ internal class Stage(
 
         try {
             surfaceView.context.assets.open(assetsPath).use { input ->
-                val buffer = java.nio.ByteBuffer.wrap(input.readBytes())
+                val buffer = SceneGlb.prepare(input.readBytes())
                 val asset = sceneAssetLoader?.createAsset(buffer)
                 if (asset != null) {
                     sceneResourceLoader?.asyncBeginLoad(asset)

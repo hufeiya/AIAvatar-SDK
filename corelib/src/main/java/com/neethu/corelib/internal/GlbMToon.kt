@@ -4,7 +4,6 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.neethu.corelib.RenderMode
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.sin
@@ -226,64 +225,11 @@ internal object GlbMToon {
         }
         if (!modified) return glb.also { it.rewind() } to layouts
 
-        return rebuildGlb(glb, json) to layouts
+        return GlbJson.replace(glb, json) to layouts
     }
-
-    // ── GLB structure (same chunk layout as GlbMorphPatcher) ─────────────
-
-    private const val GLB_MAGIC = 0x46546C67
-    private const val GLB_VERSION = 2
-    private const val CHUNK_JSON = 0x4E4F534A
-    private const val CHUNK_BIN = 0x004E4942
 
     /** First (JSON) chunk of a GLB as a parsed object; null when not a GLB. */
-    fun readJson(glb: ByteBuffer): JsonObject? {
-        glb.order(ByteOrder.LITTLE_ENDIAN); glb.rewind()
-        if (glb.remaining() < 12) return null
-        if (glb.int != GLB_MAGIC) return null
-        glb.int // version
-        glb.int // total length
-        if (glb.remaining() < 8) return null
-        val chunkLen = glb.int
-        if (glb.int != CHUNK_JSON) return null
-        val jsonBytes = ByteArray(chunkLen)
-        glb.get(jsonBytes)
-        return com.google.gson.Gson().fromJson(
-            String(jsonBytes, Charsets.UTF_8), JsonObject::class.java,
-        )
-    }
-
-    private fun rebuildGlb(src: ByteBuffer, json: JsonObject): ByteBuffer {
-        src.order(ByteOrder.LITTLE_ENDIAN); src.rewind()
-        src.int; src.int; src.int // magic, version, total length
-        var binOff = -1; var binLen = -1
-        while (src.hasRemaining()) {
-            if (src.remaining() < 8) break
-            val cLen = src.int; val cType = src.int
-            if (cType == CHUNK_BIN) { binOff = src.position(); binLen = cLen; break }
-            src.position(src.position() + cLen)
-        }
-
-        // Gson round-trip, same as GlbMorphPatcher (compact, HTML-safe)
-        val newJson = com.google.gson.GsonBuilder().disableHtmlEscaping().create()
-            .toJson(json).toByteArray(Charsets.UTF_8)
-        val jPad = (4 - newJson.size % 4) % 4
-        val hasBin = binOff >= 0
-        val total = 12 + 8 + newJson.size + jPad + if (hasBin) 8 + binLen else 0
-
-        val out = ByteBuffer.allocateDirect(total).order(ByteOrder.LITTLE_ENDIAN)
-        out.putInt(GLB_MAGIC); out.putInt(GLB_VERSION); out.putInt(total)
-        out.putInt(newJson.size + jPad); out.putInt(CHUNK_JSON)
-        out.put(newJson); repeat(jPad) { out.put(0x20.toByte()) }
-        if (hasBin) {
-            out.putInt(binLen); out.putInt(CHUNK_BIN)
-            src.position(binOff)
-            val slice = src.slice().order(ByteOrder.LITTLE_ENDIAN); slice.limit(binLen)
-            out.put(slice)
-        }
-        out.rewind()
-        return out
-    }
+    fun readJson(glb: ByteBuffer): JsonObject? = GlbJson.read(glb)
 
     // ── VRM 0.x (three-vrm VRMMaterialsV0CompatPlugin mapping) ───────────
 
