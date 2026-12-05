@@ -26,7 +26,7 @@ import kotlinx.coroutines.launch
  *
  * | 事件 | 动作 |
  * |---|---|
- * | WalkStarted | 无锁定且本回合 LLM 未发 `<cam:>` → FOLLOW（Solver 按速度档定距；同时撤销挂起的 FS 落定确认） |
+ * | WalkStarted | 无锁定且本回合 LLM 未发 `<cam:>` → FOLLOW，同时撤销挂起的 FS 落定确认。实时运镜关闭时保留基本跟拍，沿用当前视角并在终点继续对准角色。 |
  * | WalkArrived | 会话 SPEAKING → CU（minHold 4s）；否则延时 1.2s 确认后回 FS 静观（防多段腿/停走抖动） |
  * | WalkInterrupted | 会话 SPEAKING → CU；正在 FOLLOW → **保持跟拍**（等重启，防边界翻飞）；其余回 FS |
  * | SentenceStarted | 会话 SPEAKING → 面向 CU（产品底线，见下；minHold 4s 防断句抖动） |
@@ -78,7 +78,7 @@ class CameraDirector(
         // 相机监督 tick（§5：0.5s 三查 + 2-tick hysteresis）。导演生命周期
         // = 组合作用域；tick 内部自兜底（采样不可用/异常一律跳过不累积）。
         // FeatureFlags.CINEMATIC_CAMERA=false（实时运镜暂下线）：监督循环不启，
-        // 事件表入口同旗标短路——手动镜头（MANUAL 态）不受影响。
+        // 走动的基本跟拍与手动镜头仍可用。
         if (FeatureFlags.CINEMATIC_CAMERA) scope.launch {
             while (kotlinx.coroutines.currentCoroutineContext().isActive) {
                 delay(SUPERVISION_TICK_MS)
@@ -184,9 +184,8 @@ class CameraDirector(
 
     // ── AUTO 事件表 ──────────────────────────────────────────────────────
 
-    /** WalkStarted：无锁定且 LLM 本回合未发标签 → FOLLOW（Solver 速度档定距）；撤销挂起的 FS 落定确认。 */
+    /** 起步时跟拍。实时运镜关闭时，基础跟拍使用当前相机方位。 */
     fun onWalkStarted() {
-        if (!FeatureFlags.CINEMATIC_CAMERA) return // 实时运镜暂下线
         pendingSettleJob?.cancel()
         pendingSettleJob = null
         if (manualLocked() || llmTagThisTurn) return
@@ -354,10 +353,14 @@ class CameraDirector(
     private fun autoHoldActive(): Boolean = System.currentTimeMillis() < autoHoldUntilMs
 
     private fun applyAuto(shot: CameraShot, reason: String, holdMs: Long = 0L) {
-        if (shot.name == lastSignature) return
+        if (shot.name == lastSignature && controller.getActiveCameraShot() == shot) return
         lastSignature = shot.name
         if (holdMs > 0) autoHoldUntilMs = System.currentTimeMillis() + holdMs
-        controller.setCameraShotSolved(shot)
+        if (FeatureFlags.CINEMATIC_CAMERA) {
+            controller.setCameraShotSolved(shot)
+        } else {
+            controller.setCameraShot(shot)
+        }
         onShotApplied?.invoke(shot)
         Log.i(TAG, "auto → $shot ($reason)")
     }

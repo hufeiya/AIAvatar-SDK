@@ -1355,7 +1355,7 @@ private fun DemoScreen(
 
     // ── 电影级运镜导播（cinematic-camera-feasibility §5，P0）：三态优先级
     // MANUAL > LLM 标签（景别请求，Solver 落位）> AUTO（走/说/回合事件表）。
-    // 相机命令统一经 AvatarController.setCameraShotSolved（面向半球+遮挡解算）。
+    // 实时运镜关闭时仍使用基础跟拍，让镜头沿用当前方位跟随角色走动。
     val cameraDirector = remember { CameraDirector(controller, scope) }
     cameraDirector.sessionPhase = { chatPhase }
     cameraDirector.isVideoMode = { uiState.inputMode == InputMode.VIDEO }
@@ -1372,8 +1372,8 @@ private fun DemoScreen(
         // 运镜 glide 到位/中断感知（P1 onArrive/onInterrupt）
         controller.onCameraShotArrived = { cameraDirector.onShotArrived() }
         controller.onCameraShotInterrupted = { cameraDirector.onShotInterrupted() }
-        // ai_cmd/普通 walk_to 不经 <move> cue、不发 AvatarEvent.WalkStarted
-        // （该事件只在锚点 cue 路径发射）——导演跟拍规则直接吃控制器级起步流
+        // move_to 工具、ai_cmd 等入口不发锚点 cue 的 AvatarEvent.WalkStarted，
+        // 跟拍规则直接消费渲染层起步流。
         // （cue 路径的双重触发由导演签名去重吸收）。挂起收集须在最后一行。
         controller.walkStarted.collect { cameraDirector.onWalkStarted() }
     }
@@ -1482,7 +1482,7 @@ private fun DemoScreen(
                         chatLog("ToolCallStarted ${ev.name}")
                     }
                     is AvatarEvent.WalkStarted -> {
-                        // 起步即走即说（TTS 流水不断）：面板灰字 + 大景别跟拍建议由模型自发用 <cam:follow>
+                        // 起步时在聊天面板显示目的地。
                         val next = ChatTranscript.append(
                             chatLines.toList(),
                             ChatRole.SYSTEM,
@@ -1491,7 +1491,6 @@ private fun DemoScreen(
                         chatLines.clear()
                         chatLines.addAll(next)
                         chatLog("WalkStarted ${ev.anchor} target=(${ev.targetX}, ${ev.targetZ})")
-                        // 导播：无锁定且本回合 LLM 未发标签 → FOLLOW（Solver 定距）
                         cameraDirector.onWalkStarted()
                     }
                     is AvatarEvent.WalkArrived -> {
@@ -1874,7 +1873,7 @@ private fun DemoScreen(
                             delay(900)
                         }
                         exec.invoke(args)
-                    })
+                    }, timeoutMs = AgentToolCatalog.MOVE_TO_TIMEOUT_MS)
                 }
             AgentToolCatalog.stopMoving(promptTextsOf(uiState.lang)) { s.locomotionDriver }
                 .let { (spec, exec) -> s.tools.register(spec, exec) }

@@ -22,8 +22,7 @@ import kotlinx.coroutines.launch
  * 异步起步语义（坑 24 同源）：[interact] 立即返回状态文案，链路在本类
  * coroutine 里跑完——ToolRegistry 10s 超时下阻塞等待走位必炸。
  *
- * 到达判定不用 WalkArrived 事件（多段腿每段都发，事件序不定），轮询
- * 「walkState IDLE + driver 队列空」连续两拍（120ms×2）才算站定。
+ * 轮询「walkState IDLE + driver 队列空」连续两拍（120ms×2）才算站定。
  */
 internal class InteractionCoordinator(
     private val controller: AvatarController,

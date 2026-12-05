@@ -2,9 +2,15 @@ package com.neethu.orchestrator.agent
 
 import com.neethu.corelib.AvatarController
 import com.neethu.corelib.Lang
+import com.neethu.corelib.WalkFinished
 import com.neethu.orchestrator.locomotion.LocomotionDriver
 import com.neethu.orchestrator.locomotion.MoveAnchor
 import com.neethu.orchestrator.i18n.promptTextsOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,6 +22,7 @@ import org.junit.Test
  * 校验、Outcome → 双语文案的映射、异步起步语义（起步即确认不阻塞等到达）
  * 与 schema 形态锁。行走缝是 fakes（真实链路真机验收）。
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class AgentLocomotionToolsTest {
 
     private val texts = promptTextsOf(Lang.ZH)
@@ -24,6 +31,7 @@ class AgentLocomotionToolsTest {
         var walkedTo: String? = null
         var stopCalls = 0
         var nextOutcome: Outcome? = null
+        val completion = CompletableDeferred<WalkFinished>()
 
         override fun find(name: String): MoveAnchor? =
             anchors.firstOrNull { it.name == name }
@@ -31,6 +39,11 @@ class AgentLocomotionToolsTest {
         override fun walkTo(anchor: MoveAnchor): Outcome {
             walkedTo = anchor.name
             return nextOutcome ?: Outcome.STARTED
+        }
+
+        override fun walkToWithCompletion(anchor: MoveAnchor): RouteStart {
+            val outcome = walkTo(anchor)
+            return RouteStart(outcome, completion.takeIf { outcome == Outcome.STARTED })
         }
 
         override fun stopWalking() {
@@ -50,6 +63,35 @@ class AgentLocomotionToolsTest {
         assertFalse(result.isError)
         assertEquals(texts.toolMoveToStarted("「sofa」"), result.content)
         assertEquals("sofa", d.walkedTo)
+    }
+
+    @Test
+    fun `wait for arrival returns final arrival even beyond default tool timeout`() = runTest {
+        val d = driverWith("window")
+        val (spec, executor) = AgentToolCatalog.moveTo(texts) { d }
+        val registry = ToolRegistry().apply {
+            register(spec, executor, timeoutMs = AgentToolCatalog.MOVE_TO_TIMEOUT_MS)
+        }
+        val result = async { registry.invoke(spec.name, """{"anchor":"window","wait_for_arrival":true}""") }
+
+        advanceTimeBy(12_000)
+        assertEquals("window", d.walkedTo)
+        assertFalse(result.isCompleted)
+
+        d.completion.complete(WalkFinished(arrived = true, x = 1f, z = 2f))
+        assertEquals(ToolResult(texts.toolMoveToArrived("「window」")), result.await())
+    }
+
+    @Test
+    fun `interrupted route returns an error instead of confirming arrival`() = runTest {
+        val d = driverWith("window")
+        val (_, executor) = AgentToolCatalog.moveTo(texts) { d }
+        val result = async { executor.invoke("""{"anchor":"window","wait_for_arrival":true}""") }
+
+        runCurrent()
+        d.completion.complete(WalkFinished(arrived = false, x = 0f, z = 1f, blockerId = "chair"))
+
+        assertEquals(ToolResult(texts.toolMoveToInterrupted, isError = true), result.await())
     }
 
     @Test
@@ -120,6 +162,7 @@ class AgentLocomotionToolsTest {
         assertTrue(schema.contains("sofa"))
         assertTrue(schema.contains("window"))
         assertTrue(schema.contains(""""speed""""))
+        assertTrue(schema.contains(""""wait_for_arrival""""))
     }
 
     @Test

@@ -21,6 +21,7 @@ import com.neethu.orchestrator.history.ConversationStore
 import com.neethu.orchestrator.history.InMemoryConversationStore
 import com.neethu.orchestrator.skill.AvatarSkill
 import com.neethu.orchestrator.skill.SkillContext
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -135,6 +136,70 @@ class AvatarSessionAgentTest {
     }
 
     // ── 循环主干 ─────────────────────────────────────────────────────────────
+
+    @Test
+    fun `accessory bundled before a waiting move is applied after arrival`() = runTest {
+        val llm = ScriptedLlm()
+        val tts = FakeTts()
+        val session = newSession(llm, tts = tts)
+        session.llmConfig = LlmConfig("http://x", "key", "m")
+        session.ttsConfig = TtsConfig(model = "t", voice = "v")
+        val arrived = CompletableDeferred<ToolResult>()
+        val executed = mutableListOf<String>()
+        session.tools.register(toolSpec.copy(name = "move_to")) {
+            executed += "move"
+            arrived.await()
+        }
+        session.tools.register(toolSpec.copy(name = "wear_accessory")) {
+            executed += "wear"
+            ToolResult("hat on")
+        }
+        llm.scripts += listOf(llm.finish(
+            toolCall("hat", "wear_accessory", """{"id":"santaHat"}"""),
+            toolCall("walk", "move_to", """{"anchor":"window","wait_for_arrival":true}"""),
+        ))
+        llm.scripts += listOf(llm.text("到窗边了，帽子也戴好了。"), llm.finish())
+
+        session.send("走到窗边，戴上帽子，到了告诉我一声。")
+        runCurrent()
+        assertEquals(listOf("move"), executed)
+        assertEquals(1, llm.requests.size)
+        assertTrue(tts.synthesized.isEmpty())
+
+        arrived.complete(ToolResult("at the window"))
+        runCurrent()
+        assertEquals(listOf("move", "wear"), executed)
+        val toolMessages = llm.requests[1].first.filter { it.role == ChatRole.TOOL }
+        assertEquals(listOf("hat", "walk"), toolMessages.map { it.toolCallId })
+        assertEquals(listOf("hat on", "at the window"), toolMessages.map { it.content })
+        assertTrue(tts.synthesized.joinToString("").contains("到窗边了"))
+        session.close()
+    }
+
+    @Test
+    fun `accessory bundled with a failed waiting move is skipped`() = runTest {
+        val llm = ScriptedLlm()
+        val session = newSession(llm)
+        session.llmConfig = LlmConfig("http://x", "key", "m")
+        session.ttsConfig = TtsConfig(model = "t", voice = "v")
+        session.tools.register(toolSpec.copy(name = "move_to")) { ToolResult("blocked", isError = true) }
+        var worn = false
+        session.tools.register(toolSpec.copy(name = "wear_accessory")) {
+            worn = true
+            ToolResult("hat on")
+        }
+        llm.scripts += listOf(llm.finish(
+            toolCall("hat", "wear_accessory"),
+            toolCall("walk", "move_to", """{"anchor":"window","wait_for_arrival":true}"""),
+        ))
+        llm.scripts += listOf(llm.text("去窗边的路被挡住了。"), llm.finish())
+
+        session.sendAndAwait("走到窗边再戴帽子。")
+
+        assertFalse(worn)
+        assertTrue(llm.requests[1].first.any { it.toolCallId == "hat" && it.content.contains("未到达") })
+        session.close()
+    }
 
     @Test
     fun `tool continuation retains system and normalizes assistant tags without rewriting audit`() = runTest {

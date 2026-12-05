@@ -178,9 +178,12 @@ interface PromptTexts {
     // ── 智能体工具（P1 自由走动，docs/locomotion-feasibility.md §7.3）──
     val toolMoveToDescription: String
     val toolMoveToHint: String
+    val toolMoveToWaitDescription: String
 
     /** 起步成功的确认文案（[label] 是锚点本地化显示名）。 */
     fun toolMoveToStarted(label: String): String
+    fun toolMoveToArrived(label: String): String
+    val toolMoveToInterrupted: String
 
     /** 走动中收到新 move_to：被防抖忽略（正常结果，模型继续说话即可）。 */
     val toolMoveToAlreadyWalking: String
@@ -642,16 +645,26 @@ object PromptTextsZh : PromptTexts {
 
     // ── 智能体工具（P1 自由走动）──
     override val toolMoveToDescription: String =
-        "走向房间里的指定位置(锚点),可以边走边说。"
+        "走向房间里的指定位置。可以边走边说，或等待到达后再执行下一步。"
 
     override val toolMoveToHint: String =
-        "用户让你去某处(「你去窗边看看」「到沙发那边坐下聊」)、或你想换个位置表演时调用。" +
-            "调用后立刻起步,请自然地继续说话(比如「这就过去」),不要重复调用等到达;" +
-            "到达事件会自动送达,走远时可先发 <cam:follow> 让镜头跟拍。" +
-            "不调用就宣称「已到达/这就过去」是错的,身体不会真的动,用户看得出来。"
+        "用户让你去某处、或你想换个位置表演时调用。普通走动可以边走边说，只调用一次。" +
+            "用户要求「到了告诉我」或到达后有后续动作时，先单独调用 move_to，设置 wait_for_arrival=true。" +
+            "收到到达结果后，再按用户指定的顺序调用后续工具并简短口头确认一次。" +
+            "用户指定出发前穿戴时，先单独完成穿戴，再发起移动。" +
+            "例如「走到窗边，戴上帽子，到了告诉我」：先等 move_to 返回到达，再调用 wear_accessory，然后开口。"
+
+    override val toolMoveToWaitDescription: String =
+        "如果用户要求到达后告知或执行下一步，设为 true，工具会在到达或中断后返回。默认 false。"
 
     override fun toolMoveToStarted(label: String): String =
-        "已经在走向「$label」了。请继续自然对话,不要重复调用本工具。"
+        "已经在走向「$label」了，目前还在路上。请继续自然对话，不要重复调用本工具。"
+
+    override fun toolMoveToArrived(label: String): String =
+        "已到达「$label」。请先执行用户指定的后续动作，然后按要求口头确认一次。"
+
+    override val toolMoveToInterrupted: String =
+        "未到达目标。请如实告诉用户，跳过需要到达后才能执行的动作。"
 
     override val toolMoveToAlreadyWalking: String =
         "已经在走动中(上一次的移动指令还在执行),这次调用被忽略了。请继续自然对话,不要重复下移动指令。"
@@ -1192,18 +1205,27 @@ object PromptTextsEn : PromptTexts {
 
     // ── Agent tools (P1 free locomotion) ──
     override val toolMoveToDescription: String =
-        "Walk to a named spot in the room (an anchor); you can keep talking while walking."
+        "Walk to a named spot in the room. You can talk while walking or wait for arrival before the next step."
 
     override val toolMoveToHint: String =
-        "Call when the user asks you to go somewhere (\"go check the window\", \"come sit on the " +
-            "sofa\") or when you want to reposition for showmanship. The walk starts immediately — " +
-            "keep chatting naturally (e.g. \"on my way\") and do not call again waiting for arrival; " +
-            "an arrival event will reach you. For longer walks send <cam:follow> first so the camera tracks you. " +
-            "Claiming \"I'm there / on my way\" without calling is wrong — the body will not actually move, " +
-            "and the user can tell."
+        "Call when asked to go somewhere or when repositioning. For an ordinary walk, call once and keep talking. " +
+            "If the user asks to be told upon arrival or requests an action after arriving, call move_to by itself " +
+            "with wait_for_arrival=true. After it confirms arrival, call any follow-up tools in the user's order " +
+            "and give one brief spoken confirmation. If the user asks to wear something before leaving, complete " +
+            "that call in an earlier round. For \"walk to the window, put on a hat, and tell me when you get there\", " +
+            "wait for move_to to confirm arrival, then call wear_accessory, then speak."
+
+    override val toolMoveToWaitDescription: String =
+        "Set true when the user wants a notification or another action after arrival. Returns on arrival or interruption. Defaults to false."
 
     override fun toolMoveToStarted(label: String): String =
-        "Already walking toward \"$label\". Keep the conversation natural; do not call this tool again."
+        "On my way to \"$label\" and still walking. Continue the conversation naturally without repeating the call."
+
+    override fun toolMoveToArrived(label: String): String =
+        "Reached \"$label\". Complete the user's requested follow-up actions, then give one spoken confirmation if requested."
+
+    override val toolMoveToInterrupted: String =
+        "The destination was not reached. Tell the user and skip actions that depend on arrival."
 
     override val toolMoveToAlreadyWalking: String =
         "Already walking (the previous move is still in progress), so this call was ignored. " +

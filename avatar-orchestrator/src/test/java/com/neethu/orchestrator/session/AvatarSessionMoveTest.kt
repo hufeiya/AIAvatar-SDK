@@ -2,8 +2,13 @@ package com.neethu.orchestrator.session
 
 import com.neethu.aiadapter.api.LlmAdapter
 import com.neethu.aiadapter.api.TtsAdapter
+import com.neethu.corelib.AvatarActor
 import com.neethu.corelib.AvatarController
 import com.neethu.corelib.Lang
+import com.neethu.corelib.WalkFinished
+import com.neethu.corelib.WalkPhase
+import com.neethu.corelib.WalkSnapshot
+import com.neethu.corelib.WalkStartResult
 import com.neethu.aiadapter.model.ChatMessage
 import com.neethu.aiadapter.model.ChatRole
 import com.neethu.aiadapter.model.LlmConfig
@@ -38,7 +43,7 @@ import org.junit.Test
  * `<move:锚点>` 全链（自由走动 P1，docs/locomotion-feasibility.md §7.3/§7.4）：
  * 标签抽取 → 驱动器起步（异步语义，不阻塞说话）→ WalkStarted 事件 + 标签
  * 不进语音；未知名走 UnknownTag（过滤+上报）；锚点表进协议块移动段。
- * 到达事件（WalkArrived/Interrupted）来自 corelib 渲染流，真机验收。
+ * 到达事件从 corelib 渲染流汇总为整条路线的结果。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class AvatarSessionMoveTest {
@@ -137,6 +142,83 @@ class AvatarSessionMoveTest {
 
     private fun sofaDriver() = FakeLocomotionDriver().apply {
         anchors = listOf(MoveAnchor("sofa", 1.6f, -1.2f, label = "沙发", labelEn = "the sofa"))
+    }
+
+    @Test
+    fun `multi-leg route emits one arrival only after the last leg`() = runTest {
+        val steps = MutableSharedFlow<WalkFinished>(extraBufferCapacity = 1)
+        val legs = mutableListOf<Pair<Float, Float>>()
+        val turns = mutableListOf<Pair<Float, Float>>()
+        val actor = object : AvatarActor by AvatarController() {
+            var x = 0f
+            var z = 0f
+
+            override val walkFinished = steps
+            override fun getWalkState() = WalkSnapshot(
+                phase = WalkPhase.IDLE,
+                x = x,
+                z = z,
+                headingDeg = 0f,
+                targetX = x,
+                targetZ = z,
+                speed = 1f,
+            )
+            override fun startWalk(targetX: Float, targetZ: Float, speed: Float): WalkStartResult {
+                legs += targetX to targetZ
+                return WalkStartResult.STARTED
+            }
+
+            override fun turnTo(targetX: Float, targetZ: Float): Boolean {
+                turns += targetX to targetZ
+                return true
+            }
+        }
+        val session = AvatarSession(
+            scope = backgroundScope,
+            tts = FakeTts(),
+            controller = actor,
+            options = AvatarSession.Options(enableFaceDriving = false),
+            playbackQueue = RecordingQueue(),
+            lipSyncProcessor = null,
+        )
+        val window = MoveAnchor("window", 2f, 2f)
+        session.locomotionAnchors = listOf(
+            MoveAnchor("spawn", 0f, 0f, links = listOf("corner")),
+            MoveAnchor("corner", 0f, 2f, links = listOf("window")),
+            window,
+        )
+        val events = mutableListOf<AvatarEvent>()
+        collectInto(session, events)
+
+        val start = requireNotNull(session.locomotionDriver).walkToWithCompletion(window)
+        assertEquals(LocomotionDriver.Outcome.STARTED, start.outcome)
+        val completion = requireNotNull(start.completion)
+        assertEquals(listOf(0f to 2f), legs)
+
+        actor.z = 2f
+        steps.emit(WalkFinished(arrived = true, x = 0f, z = 2f))
+        testScheduler.runCurrent()
+        assertEquals(listOf(2f to 2f), turns)
+        assertFalse(completion.isCompleted)
+        assertTrue(events.isEmpty())
+
+        steps.emit(WalkFinished(arrived = true, x = 0f, z = 2f))
+        testScheduler.runCurrent()
+        assertEquals(listOf(0f to 2f, 2f to 2f), legs)
+        assertFalse(completion.isCompleted)
+        assertTrue(events.isEmpty())
+
+        actor.x = 2f
+        val arrived = WalkFinished(arrived = true, x = 2f, z = 2f)
+        steps.emit(arrived)
+        testScheduler.runCurrent()
+        assertEquals(arrived, completion.await())
+        assertEquals(listOf(AvatarEvent.WalkArrived(2f, 2f)), events)
+
+        session.close()
+        steps.emit(WalkFinished(arrived = true, x = 0f, z = 0f))
+        testScheduler.runCurrent()
+        assertEquals(listOf(AvatarEvent.WalkArrived(2f, 2f)), events)
     }
 
     @Test

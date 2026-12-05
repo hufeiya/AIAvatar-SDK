@@ -65,6 +65,7 @@ import com.neethu.orchestrator.skill.SkillRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -323,7 +324,6 @@ class AvatarSession(
         set(value) {
             field = value
             locomotionDriver?.anchors = value
-            ensureWalkLegRelay()
         }
 
     /**
@@ -517,6 +517,7 @@ class AvatarSession(
      */
     private val pendingEmotions = ArrayList<EmotionCue>()
     private val emotionsBySequence = java.util.concurrent.ConcurrentHashMap<Int, List<EmotionCue>>()
+    private val walkEventJob: Job?
 
     init {
         lipSyncProcessor?.let { lsp ->
@@ -543,20 +544,12 @@ class AvatarSession(
             emit(AvatarEvent.SentenceFailed(sequence, text, error.message ?: "TTS failed"))
         }
         }
-        // 走动完成事件（自由走动 P1，docs/locomotion-feasibility.md §7.4）：corelib
-        // 渲染层到达/停步 → AvatarEvent，UI 信息行与对话逻辑共用同一出口。
-        // P2 waypoint 的**续腿订阅**走 [ensureWalkLegRelay]（下方，惰性幂等）：
-        // 不能在 init 里一次性注册——demo 的 session 会在配置变化时重建且旧
-        // 实例 scope 不取消（共享 scope，close() 不取消 job），旧实例的僵尸
-        // collector 收走事件只会转给它自己的空队列 driver（真机实测多段腿断
-        // 在第二段即此因）；锚点注入（[locomotionAnchors] setter）时再注册，
-        // 读的是当下确定的 driver。
-        // P3 修正：两条订阅都记名，[close] 时撤销——facade 重建走 close 旧
-        // 实例，僵尸 relay 从「无害但常驻」变成结构性不可能（多个旧实例同时
-        // 收事件，站位编排等按事件归属的消费方不能再踩重建窗口）。
-        controller?.walkFinished?.let { walkFlow ->
-            walkEventJob = scope.launch {
-                walkFlow.collect { finished ->
+        // 先由驱动器续走中途路段，整条路线结束后再通知 UI 与对话逻辑。
+        val driver = this.locomotionDriver
+        walkEventJob = controller?.walkFinished?.let { walkFlow ->
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                walkFlow.collect { step ->
+                    val finished = if (driver == null) step else driver.onWalkFinished(step) ?: return@collect
                     if (finished.arrived) {
                         emit(AvatarEvent.WalkArrived(finished.x, finished.z))
                     } else {
@@ -578,7 +571,6 @@ class AvatarSession(
                 }
             }
         }
-        ensureWalkLegRelay()
         queue.listener = object : PlaybackQueue.Listener {
             override fun onPlaybackStarted(item: PlaybackItem) {
                 queue.active()?.let { faceDriver?.onPlaybackStarted(item, it) }
@@ -999,18 +991,36 @@ class AvatarSession(
                         "TOOL round=$round",
                         "calls=[${toolCalls.joinToString(", ") { it.name }}] args=[${toolCalls.joinToString(", ") { it.argumentsJson }}]",
                     )
-                    // 顺序执行（不并行）：多工具并发会有竞态观感，且保证 tool_call_id 对位
-                    for (call in toolCalls) {
-                        val result = tools.invoke(call.name, call.argumentsJson)
+                    // 同批穿戴操作排在明确要求等待到达的移动之后。
+                    val move = toolCalls.firstOrNull {
+                        it.name == "move_to" && AgentToolCatalog.waitsForArrival(it.argumentsJson)
+                    }
+                    val afterArrival = if (move == null) emptySet() else toolCalls.filterTo(mutableSetOf()) {
+                        it.name == "wear_accessory" || it.name == "remove_accessory"
+                    }
+                    val executionOrder = if (afterArrival.isEmpty()) toolCalls else {
+                        toolCalls.filterNot { it in afterArrival } + toolCalls.filter { it in afterArrival }
+                    }
+                    val results = mutableMapOf<ToolCallRequest, ToolResult>()
+                    for (call in executionOrder) {
+                        val result = if (call in afterArrival && results[move]?.isError == true) {
+                            ToolResult(texts.toolMoveToInterrupted, isError = true)
+                        } else {
+                            tools.invoke(call.name, call.argumentsJson)
+                        }
                         Log.i(
                             PROMPT_TAG,
                             "$STREAM_PREFIX TOOL round=$round ${call.name}(${call.argumentsJson.take(200)})" +
                                 " → isError=${result.isError} ${result.content.take(200)}",
                         )
                         emit(AvatarEvent.ToolCallFinished(call.name, result.isError))
+                        results[call] = result
+                    }
+                    // 工具结果按模型原始的 tool_call 顺序回灌。
+                    for (call in toolCalls) {
                         messages += ChatMessage(
                             ChatRole.TOOL,
-                            result.content.take(MAX_TOOL_RESULT_CHARS),
+                            results.getValue(call).content.take(MAX_TOOL_RESULT_CHARS),
                             toolCallId = call.id,
                         )
                     }
@@ -1189,30 +1199,8 @@ class AvatarSession(
         interrupt("close")
         faceDriver?.stop()
         queue.release()
-        // P3：撤销走动订阅（事件转出 + 续腿 relay）——本实例的共享 scope 还
-        // 活着（rig 的槽 scope 跨重建共享），不撤就是常驻僵尸 collector
+        // 会话重建可以沿用同一 scope，因此在这里撤销走动订阅。
         walkEventJob?.cancel()
-        walkEventJob = null
-        walkLegRelayJob?.cancel()
-        walkLegRelayJob = null
-    }
-
-    /**
-     * P2 waypoint 多段腿：把 controller.walkFinished 转交给
-     * [locomotionDriver]（到达=续走下一段，停步=清队列）。惰性幂等——
-     * init 时 driver 可能尚未确定（demo 里 enableLlmMove 随 prefs 异步
-     * 到位），[locomotionAnchors] 注入时（会话接线 effect）再调一次；
-     * 重复调用不重复订阅。
-     */
-    private var walkEventJob: kotlinx.coroutines.Job? = null
-    private var walkLegRelayJob: kotlinx.coroutines.Job? = null
-    private fun ensureWalkLegRelay() {
-        if (walkLegRelayJob != null) return
-        val driver = locomotionDriver ?: return
-        val flow = controller?.walkFinished ?: return
-        walkLegRelayJob = scope.launch {
-            flow.collect { driver.onWalkFinished(it.arrived) }
-        }
     }
 
     // ── Turn internals ────────────────────────────────────────────────────

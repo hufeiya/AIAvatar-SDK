@@ -3,8 +3,12 @@ package com.neethu.orchestrator.locomotion
 import android.util.Log
 import com.neethu.corelib.AvatarActor
 import com.neethu.corelib.CollisionField
+import com.neethu.corelib.WalkFinished
 import com.neethu.corelib.WalkPhase
+import com.neethu.corelib.WalkSnapshot
 import com.neethu.corelib.WalkStartResult
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -70,6 +74,17 @@ open class LocomotionDriver(private val controller: AvatarActor) {
     POSE_ACTIVE,
 }
 
+    /** 起步归因与本次完整路线的完成结果。 */
+    data class RouteStart(val outcome: Outcome, val completion: Deferred<WalkFinished>?)
+
+    private class ActiveRoute(var lastX: Float, var lastZ: Float) {
+        val completion = CompletableDeferred<WalkFinished>()
+
+        fun interruptAt(state: WalkSnapshot?) {
+            completion.complete(WalkFinished(arrived = false, x = state?.x ?: lastX, z = state?.z ?: lastZ))
+        }
+    }
+
     /** 当前锚点表（协议块词表与解析共用同一份，会话内不变）。 */
     var anchors: List<MoveAnchor> = emptyList()
 
@@ -96,6 +111,9 @@ open class LocomotionDriver(private val controller: AvatarActor) {
      */
     private var interLegTurn = false
 
+    private var activeRoute: ActiveRoute? = null
+    private var stopRequested = false
+
     /** 栅格缓存（坑 7：寻路不进渲染线程，调用方算；栅格随场景 attach 重建）。 */
     private var cachedGridField: CollisionField? = null
     private var cachedGrid: NavigationGrid? = null
@@ -110,19 +128,20 @@ open class LocomotionDriver(private val controller: AvatarActor) {
         return walkTo(anchor)
     }
 
-    open fun walkTo(anchor: MoveAnchor): Outcome {
-        controller.getWalkState()?.let { state ->
-            if (state.phase != WalkPhase.IDLE) {
-                Log.i(TAG, "move cue ignored (already walking): target=${anchor.name}")
-                return Outcome.ALREADY_WALKING
-            }
+    open fun walkTo(anchor: MoveAnchor): Outcome = walkToWithCompletion(anchor).outcome
+
+    @Synchronized
+    open fun walkToWithCompletion(anchor: MoveAnchor): RouteStart {
+        val state = controller.getWalkState()
+        if (state != null && state.phase != WalkPhase.IDLE) {
+            Log.i(TAG, "move cue ignored (already walking): target=${anchor.name}")
+            return RouteStart(Outcome.ALREADY_WALKING, null)
         }
         // waypoint 路由（P2 §7.2 V2）：图拓扑（任一锚点带 links）时起点取
         // **全局最近锚点**（不设半径——保证从图节点出发走verified连线，比
         // 直线穿越未知几何安全）；无图走栅格（P1 §7.1，注入碰撞场时）——
         // 语义锚点当自由目标规划，绕开直线会穿墙/穿家具的锚点对；栅格也不
         // 可用 = 直线（V1 行为，bounds clamp 兜底）。
-        val state = controller.getWalkState()
         val graphed = anchors.any { it.links.isNotEmpty() }
         val route: List<MoveAnchor> = when {
             graphed -> {
@@ -131,19 +150,16 @@ open class LocomotionDriver(private val controller: AvatarActor) {
                 } else {
                     null
                 }
-                skipNearFirstLeg(WaypointRouter.route(anchors, from, anchor), controller.getWalkState())
+                skipNearFirstLeg(WaypointRouter.route(anchors, from, anchor), state)
             }
             collisionField != null && state != null -> gridRoute(state.x, state.z, anchor.x, anchor.z, anchor)
             else -> listOf(anchor)
         }
-        pendingLegs.clear()
-        interLegTurn = false // 新路由替换旧状态（转向完成事件丢失也不污染）
-        pendingLegs.addAll(route.drop(1)) // 第一段立即起步，剩余逐段续
-        val outcome = startOrDrop(route.first())
+        val start = startRoute(route, state)
         if (pendingLegs.isNotEmpty()) {
             Log.i(TAG, "waypoint route to '${anchor.name}': ${route.joinToString("→") { it.name }}")
         }
-        return outcome
+        return start
     }
 
     /**
@@ -153,29 +169,44 @@ open class LocomotionDriver(private val controller: AvatarActor) {
      * 注入/规划不可达 → 单段直线兜底——运行时 bounds clamp + P0 碰撞层推离
      * → blocked 归因链（WalkInterrupted(BLOCKED)）接住，不新增 Outcome 值。
      */
+    @Synchronized
     open fun walkToCoords(x: Float, z: Float, speed: Float? = null): Outcome {
-        speed?.let { this.speed = it }
-        controller.getWalkState()?.let { state ->
-            if (state.phase != WalkPhase.IDLE) {
-                Log.i(TAG, "walkToCoords ignored (already walking): target=($x, $z)")
-                return Outcome.ALREADY_WALKING
-            }
-        }
         val state = controller.getWalkState()
+        if (state != null && state.phase != WalkPhase.IDLE) {
+            Log.i(TAG, "walkToCoords ignored (already walking): target=($x, $z)")
+            return Outcome.ALREADY_WALKING
+        }
+        speed?.let { this.speed = it }
         val final = MoveAnchor(
             String.format(Locale.US, "target(%.2f, %.2f)", x, z),
             x,
             z,
         )
         val route = if (state != null) gridRoute(state.x, state.z, x, z, final) else listOf(final)
-        pendingLegs.clear()
-        interLegTurn = false // 新路由替换旧状态（转向完成事件丢失也不污染）
-        pendingLegs.addAll(route.drop(1))
-        val outcome = startOrDrop(route.first())
+        val start = startRoute(route, state)
         if (route.size > 1) {
             Log.i(TAG, "grid route to ($x, $z): ${route.size} legs")
         }
-        return outcome
+        return start.outcome
+    }
+
+    /** 首段立即起步，剩余逐段续。 */
+    private fun startRoute(route: List<MoveAnchor>, state: WalkSnapshot?): RouteStart {
+        val previous = activeRoute
+        val current = ActiveRoute(state?.x ?: 0f, state?.z ?: 0f)
+        activeRoute = current
+        stopRequested = false
+        interLegTurn = false
+        pendingLegs.clear()
+        pendingLegs.addAll(route.drop(1))
+        val outcome = startLeg(route.first())
+        if (outcome != Outcome.STARTED) {
+            pendingLegs.clear()
+            activeRoute = null
+        }
+        // 模型重置等操作可以直接清空引擎动作而无 walkFinished 回调。
+        previous?.interruptAt(state)
+        return RouteStart(outcome, current.completion.takeIf { outcome == Outcome.STARTED })
     }
 
     /**
@@ -228,51 +259,57 @@ open class LocomotionDriver(private val controller: AvatarActor) {
     }
 
     /**
-     * 走动结束转交（AvatarSession 从 controller.walkFinished 收集后调用）：
-     * [arrived]=true 续走下一段——**下一腿航向与当前朝向夹角超过
-     * [INTER_LEG_TURN_GATE_RAD] 时先原地 [AvatarActor.turnTo] 对齐再起步**
+     * 走动结束转交（AvatarSession 从 controller.walkFinished 收集后调用）。
+     * 中途续走或转身时返回 null，整条路线结束时返回到达或中断结果。
+     * 下一腿航向与当前朝向夹角超过
+     * [INTER_LEG_TURN_GATE_RAD] 时先原地 [AvatarActor.turnTo] 对齐再起步
      * （期 P1《楼梯+寻路》验收场景 3 根因：提取步态的引擎位移沿当前朝向+
      * 逐帧转向、没有对齐门，~90° 转角的续腿起走即沿旧航向扫出 R≈v/ω 的
-     * 转弯弧，2.5 m/s RUN 下扫 1.3-2.5m 撞进拐点旁家具被 BLOCKED）；false
-     * （停步/中断）清空队列与挂起的腿间转向。
+     * 转弯弧，2.5 m/s RUN 下扫 1.3-2.5m 撞进拐点旁家具被 BLOCKED）。
      */
-    open fun onWalkFinished(arrived: Boolean) {
-        if (!arrived) {
+    @Synchronized
+    fun onWalkFinished(finished: WalkFinished): WalkFinished? {
+        val route = activeRoute ?: return finished
+        val state = controller.getWalkState()
+        // 新路段已起步时，缓冲中可能还有上一个动作结束的回调。
+        if (state != null && state.phase != WalkPhase.IDLE) return null
+        route.lastX = finished.x
+        route.lastZ = finished.z
+        if (!finished.arrived || stopRequested) {
             if (pendingLegs.isNotEmpty()) Log.i(TAG, "walk interrupted — ${pendingLegs.size} legs dropped")
-            pendingLegs.clear()
-            interLegTurn = false
-            return
+            return finishRoute(finished.copy(arrived = false))
         }
-        // 腿间原地转向完成：航向已对齐，起步队头腿（不再重判转向，防振荡）
-        if (interLegTurn) {
-            interLegTurn = false
-            val leg = pendingLegs.removeFirstOrNull() ?: return
-            Log.i(TAG, "inter-leg turn done → leg '${leg.name}'")
-            startOrDrop(leg)
-            return
+        val next = pendingLegs.firstOrNull() ?: return finishRoute(finished)
+        if (!interLegTurn) {
+            val err = interLegTurnErrorRad(next, state)
+            if (err != null && err > INTER_LEG_TURN_GATE_RAD && controller.turnTo(next.x, next.z)) {
+                Log.i(
+                    TAG,
+                    "arrival → in-place turn ${Math.toDegrees(err.toDouble()).toInt()}° before '${next.name}'",
+                )
+                interLegTurn = true
+                return null
+            }
         }
-        val next = pendingLegs.firstOrNull() ?: return
-        val err = interLegTurnErrorRad(next)
-        if (err != null && err > INTER_LEG_TURN_GATE_RAD && controller.turnTo(next.x, next.z)) {
-            Log.i(
-                TAG,
-                "arrival → in-place turn ${Math.toDegrees(err.toDouble()).toInt()}° before '${next.name}'",
-            )
-            interLegTurn = true
-            return
-        }
+        interLegTurn = false
         pendingLegs.removeFirst()
-        Log.i(TAG, "arrival → next leg '${next.name}'")
-        startOrDrop(next)
+        Log.i(TAG, "waypoint complete → next leg '${next.name}'")
+        return if (startLeg(next) == Outcome.STARTED) null else finishRoute(finished.copy(arrived = false))
     }
 
-    /**
-     * 起步一段腿；拒绝（NO_GAIT/NO_SCENE/…）= 整条路由作废（既有语义）。
-     */
-    private fun startOrDrop(leg: MoveAnchor): Outcome {
-        val outcome = startLeg(leg)
-        if (outcome != Outcome.STARTED) pendingLegs.clear()
-        return outcome
+    open fun onWalkFinished(arrived: Boolean) {
+        val state = controller.getWalkState()
+        onWalkFinished(WalkFinished(arrived, state?.x ?: 0f, state?.z ?: 0f))
+    }
+
+    private fun finishRoute(finished: WalkFinished): WalkFinished {
+        pendingLegs.clear()
+        interLegTurn = false
+        stopRequested = false
+        val route = activeRoute
+        activeRoute = null
+        route?.completion?.complete(finished)
+        return finished
     }
 
     /**
@@ -280,8 +317,8 @@ open class LocomotionDriver(private val controller: AvatarActor) {
      * 无 walk 快照（无渲染层/无场景，V1 直线兜底态）或下一腿就在脚下
      * （方向未定义，交给引擎到达判定秒收）= null——都不转向，直接起步。
      */
-    private fun interLegTurnErrorRad(leg: MoveAnchor): Float? {
-        val state = controller.getWalkState() ?: return null
+    private fun interLegTurnErrorRad(leg: MoveAnchor, state: WalkSnapshot?): Float? {
+        state ?: return null
         val dx = leg.x - state.x
         val dz = leg.z - state.z
         if (dx * dx + dz * dz <= ARRIVE_EPS_M2) return null
@@ -298,13 +335,19 @@ open class LocomotionDriver(private val controller: AvatarActor) {
     }
 
     /** 剩余途经锚点名（诊断/ai_cmd；空 = 无多段腿在排队）。 */
+    @Synchronized
     fun pendingLegsSnapshot(): List<String> = pendingLegs.map { it.name }
 
     /** 停步并回到 idle（`stop_moving` 工具 / 中断语义）。 */
+    @Synchronized
     open fun stopWalking() {
+        val route = activeRoute
+        val position = controller.getWalkState()
         pendingLegs.clear()
         interLegTurn = false
+        stopRequested = route != null
         controller.stopWalk()
+        route?.interruptAt(position)
     }
 
     companion object {

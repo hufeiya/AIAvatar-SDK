@@ -307,7 +307,7 @@ internal fun CompanionScreen(
                             delay(900)
                         }
                         exec.invoke(args)
-                    })
+                    }, timeoutMs = AgentToolCatalog.MOVE_TO_TIMEOUT_MS)
                 }
             AgentToolCatalog.stopMoving(promptTextsOf(ui.lang)) { s.locomotionDriver }
                 .let { (spec, exec) -> s.tools.register(spec, exec) }

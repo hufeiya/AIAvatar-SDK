@@ -41,16 +41,25 @@ fun interface ToolExecutor {
  */
 class ToolRegistry(private val timeoutMs: Long = 10_000L) {
 
-    private data class Entry(val spec: com.neethu.aiadapter.model.ToolSpec, val executor: ToolExecutor)
+    private data class Entry(
+        val spec: com.neethu.aiadapter.model.ToolSpec,
+        val executor: ToolExecutor,
+        val timeoutMs: Long,
+    )
 
     private val entries = LinkedHashMap<String, Entry>()
     /** Monotonic mutation counter — the session pins its protocol on fingerprint change. */
     private val revision = AtomicInteger(0)
 
     /** Registers (or overrides) [spec] with [executor]. */
-    @Synchronized
     fun register(spec: com.neethu.aiadapter.model.ToolSpec, executor: ToolExecutor) {
-        entries[spec.name] = Entry(spec, executor)
+        register(spec, executor, timeoutMs)
+    }
+
+    /** Sets a deadline for a tool that waits for a longer-running action. */
+    @Synchronized
+    fun register(spec: com.neethu.aiadapter.model.ToolSpec, executor: ToolExecutor, timeoutMs: Long) {
+        entries[spec.name] = Entry(spec, executor, timeoutMs)
         revision.incrementAndGet()
     }
 
@@ -91,7 +100,7 @@ class ToolRegistry(private val timeoutMs: Long = 10_000L) {
             return ToolResult("invalid arguments JSON for $name: ${e.message}", isError = true)
         }
         return try {
-            withTimeout(timeoutMs) {
+            withTimeout(entry.timeoutMs) {
                 // Cooperative cancellation point: interrupt() cancels the turn
                 // job and lands here before the executor starts (or between
                 // suspensions inside it).
@@ -99,7 +108,7 @@ class ToolRegistry(private val timeoutMs: Long = 10_000L) {
                 entry.executor.invoke(args.toString())
             }
         } catch (e: TimeoutCancellationException) {
-            ToolResult("tool '$name' timed out after ${timeoutMs}ms", isError = true)
+            ToolResult("tool '$name' timed out after ${entry.timeoutMs}ms", isError = true)
         } catch (e: CancellationException) {
             throw e // real interruption (user barge-in / supersede) — never swallowed
         } catch (e: Exception) {

@@ -62,6 +62,9 @@ object AgentToolCatalog {
     /** [setSkybox] 的关闭哨兵（enum 里排在 id 之后，schema/执行/单测三方同源）。 */
     internal const val SKYBOX_OFF = "off"
 
+    /** Route completion may span several walking segments and turns. */
+    const val MOVE_TO_TIMEOUT_MS = 60_000L
+
     /**
      * `play_effect`（P2 特效，docs/vfx-feasibility.md §六 P2）：放一段场景级
      * 特效（雪花/篝火/魔法阵/舞台灯等）。id 是 enum 白名单（目录定型，schema
@@ -563,12 +566,8 @@ object AgentToolCatalog {
     }
 
     /**
-     * `move_to`（P1 自由走动，docs/locomotion-feasibility.md §7.3）：走向一个
-     * 锚点。**异步语义**（起步即返回"正在走"）而非阻塞等到达——工具层有超时
-     * 上限（默认 10s），正常步速走 2m+ 必超时;到达经 WalkArrived 事件给 UI,
-     * 模型拿到起步确认后自然继续说话("这就过去"),与"边走边说"设计对齐。
-     * anchor 是 enum 白名单（锚点表定型,同 send_haptic 惯例）。[driver] 缝
-     * 惰性取(锚点晚于注册注入时也拿得到);null = 功能未配置。
+     * `move_to` 默认在起步时返回，支持边走边说。需要把后续动作或台词排在到达后时，
+     * `wait_for_arrival` 会等到路线结束再返回。注册方可用 [MOVE_TO_TIMEOUT_MS] 设定期限。
      */
     fun moveTo(
         texts: PromptTexts,
@@ -598,6 +597,13 @@ object AgentToolCatalog {
                                 put("description", "行走速度 m/s(可选,默认 1.0,0.2~3.0)")
                             },
                         )
+                        put(
+                            "wait_for_arrival",
+                            buildJsonObject {
+                                put("type", "boolean")
+                                put("description", texts.toolMoveToWaitDescription)
+                            },
+                        )
                     },
                 )
                 put("required", buildJsonArray { add(JsonPrimitive("anchor")) })
@@ -614,13 +620,26 @@ object AgentToolCatalog {
                     isError = true,
                 )
                 else -> {
+                    val waitForArrival = waitsForArrival(args)
                     // 可选速度:合法才应用,坏值忽略走默认(不为一格参数炸一轮)
                     stringArg(args, "speed")?.toFloatOrNull()?.let { d.speed = it.coerceIn(0.2f, 3.0f) }
-                    when (val outcome = d.walkTo(anchor)) {
-                        LocomotionDriver.Outcome.STARTED ->
-                            ToolResult(texts.toolMoveToStarted(anchor.labelFor(texts.lang)))
+                    val route = if (waitForArrival) d.walkToWithCompletion(anchor) else null
+                    when (route?.outcome ?: d.walkTo(anchor)) {
+                        LocomotionDriver.Outcome.STARTED -> {
+                            val label = anchor.labelFor(texts.lang)
+                            if (route == null) {
+                                ToolResult(texts.toolMoveToStarted(label))
+                            } else {
+                                val finished = route.completion?.await()
+                                if (finished?.arrived == true) {
+                                    ToolResult(texts.toolMoveToArrived(label))
+                                } else {
+                                    ToolResult(texts.toolMoveToInterrupted, isError = true)
+                                }
+                            }
+                        }
                         LocomotionDriver.Outcome.ALREADY_WALKING ->
-                            ToolResult(texts.toolMoveToAlreadyWalking)
+                            ToolResult(texts.toolMoveToAlreadyWalking, isError = waitForArrival)
                         LocomotionDriver.Outcome.NO_MODEL ->
                             ToolResult(texts.toolMoveToNoModel, isError = true)
                         LocomotionDriver.Outcome.NO_SCENE ->
@@ -641,6 +660,9 @@ object AgentToolCatalog {
         }
         return spec to executor
     }
+
+    internal fun waitsForArrival(argumentsJson: String): Boolean =
+        boolArg(argumentsJson, "wait_for_arrival") == true
 
     /**
      * `stop_moving`（P1）：无参停步。与 move_to 配对注册（走不动时停步工具

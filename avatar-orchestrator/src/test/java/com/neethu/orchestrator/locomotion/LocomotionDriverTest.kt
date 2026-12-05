@@ -11,7 +11,9 @@ import com.neethu.corelib.WalkSnapshot
 import com.neethu.corelib.WalkStartResult
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -353,6 +355,45 @@ class LocomotionDriverTest {
             actor.walks.map { it.first to it.second },
         )
         assertEquals(emptyList<String>(), d.pendingLegsSnapshot())
+    }
+
+    @Test
+    fun `rejected continuation completes the route as interrupted at the waypoint`() = runTest {
+        val actor = FakeActor(idleAt(-2.4f, -4.3f))
+        actor.acceptTurn = false
+        val d = LocomotionDriver(actor)
+        d.anchors = cornerAnchors()
+        val route = d.walkToWithCompletion(d.anchors.last())
+        assertEquals(LocomotionDriver.Outcome.STARTED, route.outcome)
+        actor.startResult = WalkStartResult.NO_GAIT
+
+        val waypoint = WalkFinished(arrived = true, x = 0f, z = -4f)
+        val interruption = waypoint.copy(arrived = false)
+        assertEquals(interruption, d.onWalkFinished(waypoint))
+        assertEquals(interruption, requireNotNull(route.completion).await())
+        assertTrue(d.pendingLegsSnapshot().isEmpty())
+    }
+
+    @Test
+    fun `starting from idle after a reset interrupts the old route and accepts a new one`() = runTest {
+        val actor = FakeActor(idleAt(0f, 0f))
+        val d = LocomotionDriver(actor)
+        val oldRoute = d.walkToWithCompletion(MoveAnchor("old", 0f, 2f))
+
+        actor.state = idleAt(1f, 1f)
+        val newRoute = d.walkToWithCompletion(MoveAnchor("new", 2f, 2f))
+        assertEquals(LocomotionDriver.Outcome.STARTED, newRoute.outcome)
+        assertEquals(WalkFinished(arrived = false, x = 1f, z = 1f), requireNotNull(oldRoute.completion).await())
+
+        val completion = requireNotNull(newRoute.completion)
+        actor.state = idleAt(1f, 1f).copy(phase = WalkPhase.WALKING)
+        assertNull(d.onWalkFinished(WalkFinished(arrived = false, x = 1f, z = 1f)))
+        assertFalse(completion.isCompleted)
+
+        actor.state = idleAt(2f, 2f)
+        val arrived = WalkFinished(arrived = true, x = 2f, z = 2f)
+        assertEquals(arrived, d.onWalkFinished(arrived))
+        assertEquals(arrived, completion.await())
     }
 
     @Test

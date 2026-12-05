@@ -17,11 +17,11 @@ internal object FeatureFlags {
 
     /**
      * 实时运镜（docs/cinematic-camera-feasibility.md，[CameraDirector] +
-     * ShotSolver）：LLM `<cam:>` 标签 + 走动/说话事件自动取景 + 0.5s 监督
+     * ShotSolver）：LLM `<cam:>` 标签 + 走动/说话事件自动切镜 + 0.5s 监督
      * 重取景。2026-11-05 下线：自动运镜体验未达标（躺姿顶拍盖脸、solver 空
      * 解回落死循环两已知缺陷未修），暂不可用。
      *
-     * 注意：只关**自动**运镜——手动相机主权完整保留（拖动/捏合、视角 FAB、
+     * 走路时沿用当前方位的基础跟拍仍可用。手动相机操作完整保留（拖动/捏合、视角 FAB、
      * ai_cmd camera_shot 仍走 Solver 落位）；双人脱口秀舞台的
      * DebateCameraDirector 是独立驱动链，不受本开关影响。
      */

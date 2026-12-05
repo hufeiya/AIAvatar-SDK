@@ -76,7 +76,7 @@ sealed interface AvatarEvent {
      */
     data class WalkStarted(val anchor: String, val targetX: Float, val targetZ: Float) : AvatarEvent
 
-    /** 行走到达目标（corelib walkFinished 流转出，到达停步之后发出）。 */
+    /** 整条行走路线到达目标并停步后发出。 */
     data class WalkArrived(val x: Float, val z: Float) : AvatarEvent
 
     /** 行走被中断（stopWalk：用户打断/模型主动停步），坐标为停下位置。 */
