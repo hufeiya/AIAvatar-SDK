@@ -34,8 +34,8 @@ import kotlin.math.cos
  *   边走边比划，§5.3 P2），one-shot 播完自动淡出回纯步态；
  * - 一次性动作播完的 idle 接管也走淡入淡出（原来是硬切）。
  *
- * 混合在**归一化空间**做（slerp/lerp 后单次 retarget），共享骨骼按 overlay
- * 权重 w 混合，单侧独有的骨骼直接取拥有方的值（three.js 同款：未被上.clip
+ * 共用旋转在归一化空间混合；共用平移在各自重定向和剥离位移后混合。共享骨骼按
+ * overlay 权重 w 混合，单侧独有的骨骼直接取拥有方的值（three.js 同款：未被上.clip
  * 绑定的 property 保留另一 clip 的值）。[Slot.boneMask] 控制槽位写集——被
  * 掩码挡掉的骨骼视为该槽不存在，让位给另一槽。
  *
@@ -43,9 +43,8 @@ import kotlin.math.cos
  *
  * 槽位可携带 [LocomotionExtractor]（非原地素材）：hips 平移轨道照常采样，
  * 但写入前减去前向投影（hips 只留起伏+侧向），前向分量以逐帧差值从
- * [consumeExtractedForwardDelta] 交给渲染层积分进 root——可循环、可控速、
- * 不回弹。混合期间暂停回灌（半权重的步态配全额位移=滑步），播放头照常
- * 推进保证恢复后无跳变。
+ * [consumeExtractedRootMotion] 交给渲染层积分进 root。淡入淡出期间按动画权重
+ * 合成各槽本帧的位移；上半身掩码不影响步态位移。
  */
 internal class VrmaAnimationEngine(
     private val engine: Engine
@@ -95,6 +94,12 @@ internal class VrmaAnimationEngine(
         /** 该轨道是否落在本槽写集内（掩码语义：被挡=本槽没有这条轨道）。 */
         fun admits(track: VrmaParser.HumanoidTrack): Boolean =
             boneMask == null || track.boneName in boneMask
+
+        fun sampleTime(): Float = when {
+            animation.duration <= 0f -> 0f
+            looping -> playheadSeconds % animation.duration
+            else -> playheadSeconds.coerceAtMost(animation.duration)
+        }
     }
 
     // Bone mapping: VRM bone name → Filament entity
@@ -153,11 +158,7 @@ internal class VrmaAnimationEngine(
     private var idleTakeover = false
     private var idleSwapPending = false
 
-    /** 方案 C：上一帧的展开前向位移（提取差值的基准）。 */
-    private var lastUnrolledForward = 0f
-
-    /** 方案 C：已提取待渲染层消费的前向位移（模型尺度，米）。 */
-    private var pendingExtracted = 0f
+    private val rootMotion = VrmaRootMotion()
 
     private var hipsRewritten = false
 
@@ -306,7 +307,7 @@ internal class VrmaAnimationEngine(
      * P2 双槽：[fadeSeconds] > 0 且当前有剪辑在播时，现播内容成为淡出的
      * base、新剪辑淡入（crossfade）；无剪辑在播时忽略（无从混合，直接起播）。
      * [boneMask] 限定新剪辑写集（手势 overlay 传 [UPPER_BODY_BONES]）；
-     * [extractor] 挂方案 C 位移提取（走动步态用）。
+     * [extractor] 挂方案 C 位移提取（走动步态用）。返回是否直接切换姿势。
      */
     internal fun play(
         loop: Boolean = true,
@@ -314,14 +315,14 @@ internal class VrmaAnimationEngine(
         fadeSeconds: Float = 0f,
         boneMask: Set<String>? = null,
         extractor: LocomotionExtractor? = null,
-    ) {
-        val anim = incomingAnimation ?: return
+    ): Boolean {
+        val anim = incomingAnimation ?: return false
         incomingAnimation = null
+        rootMotion.clear()
         val slot = Slot(anim, 0f, speed.coerceIn(0.25f, 3f), loop, boneMask, extractor)
         if (fadeSeconds > 0f && isActive()) {
-            // 已有 fade 在跑：先把 overlay 原地晋升成 base（权重跳变可接受，
-            // 连续 crossfade 是罕见路径），再对快照开新 fade。
-            promoteOverlay()
+            // 掩码层不拥有完整姿势，替换它时保留完整的 base。
+            if (overlay?.boneMask == null) promoteOverlay() else dropOverlay()
             val current = base
             if (current != null) {
                 base = current
@@ -334,9 +335,7 @@ internal class VrmaAnimationEngine(
                 idleTakeover = false
                 isPlaying = true
                 baseTrackIndex = indexTracks(current)
-                lastUnrolledForward = extractor?.forwardAt(0f) ?: 0f
-                pendingExtracted = 0f
-                return
+                return false
             }
         }
         base = slot
@@ -347,8 +346,7 @@ internal class VrmaAnimationEngine(
         freezeBase = false
         overlaySettlesIdle = false
         baseTrackIndex = null
-        lastUnrolledForward = extractor?.forwardAt(0f) ?: 0f
-        pendingExtracted = 0f
+        return true
     }
 
     /**
@@ -356,25 +354,27 @@ internal class VrmaAnimationEngine(
      * without one it restores the rest pose.
      *
      * P2：[fadeSeconds] > 0 时淡入淡出——手势 overlay 在走动 base 上快速淡出
-     * （走动继续）；单槽动作冻结当前姿态淡入 idle（急停不再硬切）。
+     * （走动继续；[keepBase] 为 false 时连同步态结束）。返回是否直接切换姿势。
      */
-    fun stop(fadeSeconds: Float = 0f) {
+    fun stop(fadeSeconds: Float = 0f, keepBase: Boolean = true): Boolean {
         val idle = idleAnimation
         val baseSlot = base
-        if (fadeSeconds > 0f && isPlaying && overlay != null && overlaySettlesIdle) {
+        if (!isPlaying || idleTakeover) return false
+        if (fadeSeconds > 0f && overlay != null && overlaySettlesIdle) {
             // 已在淡向 idle（重复 stop 幂等）：不动正在进行的过渡
-            return
+            return false
         }
-        if (fadeSeconds > 0f && isPlaying && overlay != null &&
-            baseSlot != null && baseSlot.looping && !overlaySettlesIdle
+        if (fadeSeconds > 0f && overlay != null && baseSlot != null && baseSlot.looping &&
+            (keepBase || baseSlot.animation === idle)
         ) {
             // 手势 overlay 收尾：淡出回纯 base（走动/idle 循环不中断）
             overlayTarget = 0f
             this.fadeSeconds = fadeSeconds.coerceIn(0.05f, OVERLAY_FADE_OUT_SECONDS * 2f)
-            return
+            return false
         }
         if (idle != null) {
-            if (fadeSeconds > 0f && isPlaying && baseSlot != null && overlay == null) {
+            if (!keepBase && overlay?.boneMask != null) dropOverlay()
+            if (fadeSeconds > 0f && baseSlot != null && overlay == null) {
                 // 单槽动作（步态/手势）淡入 idle：一次性冻结尾帧，循环照常播
                 overlay = Slot(idle, 0f, 1f, looping = true, boneMask = null, extractor = null)
                 overlayWeight = 0f
@@ -383,7 +383,7 @@ internal class VrmaAnimationEngine(
                 freezeBase = !baseSlot.looping
                 overlaySettlesIdle = true
                 baseTrackIndex = indexTracks(baseSlot)
-                return
+                return false
             }
             base = Slot(idle, 0f, 1f, looping = true, boneMask = null, extractor = null)
             overlay = null
@@ -398,6 +398,8 @@ internal class VrmaAnimationEngine(
             overlayWeight = 0f
             restoreRestPose()
         }
+        rootMotion.clear()
+        return true
     }
 
     fun isActive(): Boolean = isPlaying && base != null
@@ -415,20 +417,16 @@ internal class VrmaAnimationEngine(
     /** Duration of the settling animation in seconds (0 when none). */
     fun getDuration(): Float = settleTarget()?.animation?.duration ?: 0f
 
-    /** 运行时改 base 槽变速（方案 C 走动的制动/ease 每帧调；playhead 积分下不跳相位）。 */
+    /** 更新当前步态的播放速率，已经采样的播放头不变。 */
     fun setPlaybackSpeed(speed: Float) {
-        base?.speed = speed.coerceIn(0f, 3f)
+        val value = speed.coerceIn(0f, 3f)
+        val incomingGait = overlay?.takeIf { it.extractor != null && overlayTarget == 1f }
+        (incomingGait ?: base)?.speed = value
+        if (value == 0f && base?.extractor != null) base?.speed = 0f
     }
 
-    /**
-     * 方案 C：取走自上次调用以来提取的前向位移（模型尺度，米，沿槽位
-     * [LocomotionExtractor.forwardDir] 方向）。混合期间不累积（渲染层拿到 0）。
-     */
-    fun consumeExtractedForwardDelta(): Float {
-        val pending = pendingExtracted
-        pendingExtracted = 0f
-        return pending
-    }
+    /** 取走自上次调用以来提取的模型空间位移。 */
+    fun consumeExtractedRootMotion(): VrmaRootMotionDelta? = rootMotion.consume()
 
     /**
      * 走动停滞诊断快照（看门狗触发时打一行，非热路径）：双槽/提取/播放头
@@ -450,12 +448,8 @@ internal class VrmaAnimationEngine(
             " overlayWeight=$overlayWeight" +
             " fadeSeconds=$fadeSeconds" +
             " overlayMask=" + (ov?.boneMask != null) +
-            " pendingExtracted=$pendingExtracted" +
             " idleTakeover=$idleTakeover"
     }
-
-    /** 当前提取前向方向（模型空间 XZ 单位向量）；无提取器时 null。 */
-    fun extractorForwardDir(): FloatArray? = base?.extractor?.forwardDir
 
     /**
      * 方案 C 提取链当前是否在产位移：base 带提取器，或步态正作为 overlay
@@ -471,7 +465,7 @@ internal class VrmaAnimationEngine(
         return ov != null && ov.extractor != null && overlayTarget == 1f
     }
 
-    /** One-shot→idle transition happened since the last call (renderer resets spring bones). */
+    /** A hard switch to idle or rest happened since the last call. */
     fun consumeIdleSwap(): Boolean {
         val pending = idleSwapPending
         idleSwapPending = false
@@ -494,16 +488,22 @@ internal class VrmaAnimationEngine(
     fun update(elapsedSeconds: Float) {
         // Playhead 积分：dt 只在动画真正被采样的帧累积（未被调用 = 暂停），
         // 渲染时钟被 vrmaStartTime 重置/回跳时 dt 取 0，变速不跳相位。
-        val dt = (elapsedSeconds - lastElapsedSeconds).coerceIn(0f, 0.25f)
+        // 提取根位移时与行走引擎使用同一个步长上限。卡帧丢弃超额时间，
+        // 下帧继续正常采样，避免在单帧补走数步。
+        val maxDt = if (base?.extractor != null || overlay?.extractor != null) 0.05f else 0.25f
+        val dt = (elapsedSeconds - lastElapsedSeconds).coerceIn(0f, maxDt)
         lastElapsedSeconds = elapsedSeconds
         if (!isPlaying) return
         val baseSlot = base ?: return
+        val previousBaseTime = baseSlot.playheadSeconds
 
         // 播放头推进：base 冻结（一次性播完淡出 idle）时只有 overlay 前进
         if (!(freezeBase && overlay != null)) {
             baseSlot.playheadSeconds += dt * baseSlot.speed
         }
         val overlaySlot = overlay
+        val previousOverlayTime = overlaySlot?.playheadSeconds ?: 0f
+        val previousWeight = overlayWeight
         if (overlaySlot != null) {
             overlaySlot.playheadSeconds += dt * overlaySlot.speed
             val dir = if (overlayTarget == 1f) 1f else -1f
@@ -521,33 +521,35 @@ internal class VrmaAnimationEngine(
             writeBlended(baseSlot, currentOverlay, tm)
         }
 
-        // 方案 C 提取：base 带提取器且回灌通道干净时累积——纯单槽，或 overlay
-        // 带上半身 mask（hips 归 base 独占，正交组合）；无 mask 的 crossfade
-        // 期间播放头照常推进（基准持续更新，恢复后无跳变），差值丢弃
-        // （半权重步态配全额位移=滑步）。
-        val extractor = baseSlot.extractor
-        if (extractor != null) {
-            val unrolled = extractor.forwardAt(baseSlot.playheadSeconds)
-            val ov = overlay
-            if (ov == null || ov.boneMask != null) {
-                pendingExtracted += unrolled - lastUnrolledForward
-            }
-            lastUnrolledForward = unrolled
+        // 只读取每个槽本帧推进的区间。切槽与加手势都不重置另一个槽的播放头。
+        val rootOverlayWeight = if (overlaySlot != null && overlaySlot.boneMask?.contains("hips") != false) {
+            (previousWeight + overlayWeight) * 0.5f
+        } else {
+            0f
+        }
+        rootMotion.add(
+            baseSlot.extractor, previousBaseTime, baseSlot.playheadSeconds, baseSlot.looping,
+            1f - rootOverlayWeight,
+        )
+        if (overlaySlot != null) {
+            rootMotion.add(
+                overlaySlot.extractor, previousOverlayTime, overlaySlot.playheadSeconds, overlaySlot.looping,
+                rootOverlayWeight,
+            )
         }
 
         // 一次性播完的接管（P2 双槽语义）：
-        // - 淡入完成 → overlay 晋升为 base；目标是 idle 时置接管/弹簧标记；
-        // - overlay 是一次性且播完、base 在循环（走动中的手势）→ 淡出回纯步态，
-        //   **不晋升**（晋升会把一次性手势变成 base 杀掉走动）；
+        // - 全身淡入完成 → overlay 晋升为 base；目标是 idle 时置接管标记；
+        // - 掩码手势即使达到满权重也保持叠加；播完淡出回 base；
         // - overlay 一次性播完且 base 不循环 → 晋升后按单槽一次性接管（淡入 idle）；
         // - 纯单槽一次性到尾 → 淡入 idle（有 idle）或回 rest pose（没有）。
         if (currentOverlay != null) {
-            if (overlayTarget == 1f && overlayWeight >= 1f) {
+            if (overlayTarget == 1f && overlayWeight >= 1f && currentOverlay.boneMask == null) {
                 promoteOverlay()
             } else if (overlayTarget == 1f && !currentOverlay.looping &&
                 currentOverlay.playheadSeconds >= currentOverlay.animation.duration
             ) {
-                if (baseSlot.looping) {
+                if (baseSlot.looping || currentOverlay.boneMask != null) {
                     overlayTarget = 0f
                     fadeSeconds = OVERLAY_FADE_OUT_SECONDS
                 } else {
@@ -571,6 +573,7 @@ internal class VrmaAnimationEngine(
             overlay = null
             overlayWeight = 0f
             restoreRestPose()
+            idleSwapPending = true
         }
     }
 
@@ -578,7 +581,7 @@ internal class VrmaAnimationEngine(
     private fun settleTarget(): Slot? =
         overlay?.takeIf { overlayTarget == 1f } ?: base
 
-    /** overlay 晋升为 base（淡入完成）。目标为 idle 时置接管/弹簧标记。 */
+    /** overlay 晋升为 base（淡入完成）。目标为 idle 时标记接管。 */
     private fun promoteOverlay() {
         val slot = overlay ?: return
         base = slot
@@ -587,7 +590,6 @@ internal class VrmaAnimationEngine(
         baseTrackIndex = null
         if (overlaySettlesIdle) {
             idleTakeover = true
-            idleSwapPending = true
         }
         overlaySettlesIdle = false
     }
@@ -596,6 +598,7 @@ internal class VrmaAnimationEngine(
     private fun dropOverlay() {
         overlay = null
         overlayWeight = 0f
+        idleTakeover = base != null && base?.animation === idleAnimation
     }
 
     /** fade 期间 base 轨道索引（key = bone\u0001path）。 */
@@ -615,21 +618,14 @@ internal class VrmaAnimationEngine(
     private fun writeSlot(slot: Slot, tm: TransformManager) {
         val anim = slot.animation
         if (anim.duration <= 0f) return
-        val time = if (slot.looping) slot.playheadSeconds % anim.duration
-                   else slot.playheadSeconds.coerceAtMost(anim.duration)
-        // 提取的 f 与本帧采样同一时间基（单循环内插值），剥离的量与
-        // consumeExtractedForwardDelta 累积的量在循环边界恰好互补。
-        val forwardNow = slot.extractor?.forwardAt(time)
+        val time = slot.sampleTime()
 
         for (track in anim.humanoidTracks) {
             if (!slot.admits(track)) continue
             val entity = boneEntityMap[track.boneName] ?: continue
             when (track.path) {
                 "rotation" -> writeRotation(track, time, entity, tm, 0f, null)
-                "translation" -> {
-                    val pos = interpolateVector3(track.times, track.values, time)
-                    writeTranslationSample(track, pos, anim, entity, tm, forwardNow)
-                }
+                "translation" -> applyTranslation(tm, entity, sampleTranslation(slot, track, time))
             }
         }
     }
@@ -638,18 +634,13 @@ internal class VrmaAnimationEngine(
      * 双槽混合写入：共享骨骼（双方都有且都放行）按 overlay 权重混合；
      * 单侧独有的骨骼取拥有方——mask 挡掉的轨道视同不存在（走动步态保全身、
      * 手势 overlay 只写上半身的正交组合就在这条规则里成立）。
-     * 提取在混合期不生效（半权重步态配全额位移=滑步），hips 平移按普通
-     * 插值处理。
+     * hips 平移混合前，从两个槽各自的姿态中剥离已交给 root 的前向位移。
      */
     private fun writeBlended(baseSlot: Slot, overlaySlot: Slot, tm: TransformManager) {
         val baseAnim = baseSlot.animation
         val overlayAnim = overlaySlot.animation
-        val baseTime = if (baseAnim.duration <= 0f) 0f
-            else if (baseSlot.looping) baseSlot.playheadSeconds % baseAnim.duration
-            else baseSlot.playheadSeconds.coerceAtMost(baseAnim.duration)
-        val overlayTime = if (overlayAnim.duration <= 0f) 0f
-            else if (overlaySlot.looping) overlaySlot.playheadSeconds % overlayAnim.duration
-            else overlaySlot.playheadSeconds.coerceAtMost(overlayAnim.duration)
+        val baseTime = baseSlot.sampleTime()
+        val overlayTime = overlaySlot.sampleTime()
         val w = overlayWeight
 
         val baseIndex = baseTrackIndex
@@ -672,20 +663,13 @@ internal class VrmaAnimationEngine(
                     }
                 }
                 "translation" -> {
+                    val pos = sampleTranslation(overlaySlot, track, overlayTime)
                     if (baseTrack != null) {
                         covered.add(key)
-                        val va = interpolateVector3(baseTrack.times, baseTrack.values, baseTime)
-                        val vb = interpolateVector3(track.times, track.values, overlayTime)
-                        val blended = floatArrayOf(
-                            va[0] + (vb[0] - va[0]) * w,
-                            va[1] + (vb[1] - va[1]) * w,
-                            va[2] + (vb[2] - va[2]) * w,
-                        )
-                        writeTranslationSample(track, blended, overlayAnim, entity, tm, null)
-                    } else {
-                        val pos = interpolateVector3(track.times, track.values, overlayTime)
-                        writeTranslationSample(track, pos, overlayAnim, entity, tm, null)
+                        val basePos = sampleTranslation(baseSlot, baseTrack, baseTime)
+                        for (axis in 0..2) pos[axis] = basePos[axis] * (1f - w) + pos[axis] * w
                     }
+                    applyTranslation(tm, entity, pos)
                 }
             }
         }
@@ -693,17 +677,13 @@ internal class VrmaAnimationEngine(
         // base 带提取器（走动步态 + 上半身手势 overlay 的正交组合）时，hips
         // 平移照常剥离前向分量——overlay 挡不住 hips 归 base 独占的事实。
         val baseTracks = baseIndex?.values ?: baseAnim.humanoidTracks
-        val baseForward = if (baseSlot.extractor != null) baseSlot.extractor!!.forwardAt(baseTime) else null
         for (track in baseTracks) {
             if (!baseSlot.admits(track)) continue
             if (trackKey(track) in covered) continue
             val entity = boneEntityMap[track.boneName] ?: continue
             when (track.path) {
                 "rotation" -> writeRotation(track, baseTime, entity, tm, 0f, null)
-                "translation" -> {
-                    val pos = interpolateVector3(track.times, track.values, baseTime)
-                    writeTranslationSample(track, pos, baseAnim, entity, tm, baseForward)
-                }
+                "translation" -> applyTranslation(tm, entity, sampleTranslation(baseSlot, track, baseTime))
             }
         }
     }
@@ -750,17 +730,16 @@ internal class VrmaAnimationEngine(
 
     /**
      * 平移写入：delta 语义（相对素材 rest）+ 身高比缩放 + 可选前向分量剥离
-     * （方案 C 单槽步态）。[restHips] 取**样本所属动画**的 rest（双槽混合时
+     * （方案 C 步态）。平移基准取样本所属动画的 rest（双槽混合时
      * 两个素材的 rest 各自正确）。
      */
-    private fun writeTranslationSample(
+    private fun sampleTranslation(
+        slot: Slot,
         track: VrmaParser.HumanoidTrack,
-        pos: FloatArray,
-        ownerAnim: VrmaParser.VrmaAnimation,
-        entity: Int,
-        tm: TransformManager,
-        subtractForwardAt: Float?,
-    ) {
+        time: Float,
+    ): FloatArray {
+        val pos = interpolateVector3(track.times, track.values, time)
+        val ownerAnim = slot.animation
         // Scale by height ratio
         val animHipsY = ownerAnim.restHipsPosition[1]
         val scale = if (animHipsY > 0.01f) targetHipsY / animHipsY else 1.0f
@@ -784,15 +763,15 @@ internal class VrmaAnimationEngine(
             pos[2] = restTz + (pos[2] - animRest[2]) * scale
         }
 
-        // 方案 C：剥离烘焙的前向分量（渲染层经 consumeExtractedForwardDelta
+        // 方案 C：剥离烘焙的前向分量（渲染层经 consumeExtractedRootMotion
         // 积分进 root，与这里的剥离在循环边界互补，视觉无净差）。
-        val extractor = subtractForwardAt?.let { base?.extractor }
-        if (extractor != null) {
+        val extractor = slot.extractor
+        if (track.boneName == "hips" && extractor != null) {
+            val subtractForwardAt = extractor.forwardAt(time)
             pos[0] -= extractor.forwardDir[0] * subtractForwardAt
             pos[2] -= extractor.forwardDir[2] * subtractForwardAt
         }
-
-        applyTranslation(tm, entity, pos)
+        return pos
     }
 
     // ── Transform Application ────────────────────────────────────────────

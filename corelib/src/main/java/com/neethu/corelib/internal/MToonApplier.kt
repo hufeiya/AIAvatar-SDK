@@ -61,6 +61,7 @@ internal class MToonApplier(
     private val hiddenInstances = ArrayList<MaterialInstance>()
     private val textureCache = HashMap<Pair<Int, Boolean>, Texture?>()
     private var whiteTexture: Texture? = null
+    private var pendingUploadBytes = 0L
 
     // ── key light (single directional light, three-vrm semantics) ────────
 
@@ -134,6 +135,7 @@ internal class MToonApplier(
             }
         }
 
+        flushTextureUploads()
         Log.i(
             TAG,
             "MToon applied: ${parseResult.materials.size} materials, " +
@@ -351,6 +353,8 @@ internal class MToonApplier(
         try {
             val w = bitmap.width
             val h = bitmap.height
+            val pixelBytes = bitmap.byteCount
+            if (pendingUploadBytes + pixelBytes > MAX_PENDING_UPLOAD_BYTES) flushTextureUploads()
             val levels = max(1.0, floor(ln(max(w, h).toDouble()) / ln(2.0)) + 1.0).toInt()
             val tex = Texture.Builder()
                 .width(w).height(h).levels(levels)
@@ -359,7 +363,7 @@ internal class MToonApplier(
                     Texture.Usage.SAMPLEABLE or Texture.Usage.GEN_MIPMAPPABLE or Texture.Usage.UPLOADABLE,
                 )
                 .build(engine)
-            val px = ByteBuffer.allocateDirect(bitmap.byteCount).order(ByteOrder.LITTLE_ENDIAN)
+            val px = ByteBuffer.allocateDirect(pixelBytes).order(ByteOrder.LITTLE_ENDIAN)
             bitmap.copyPixelsToBuffer(px)
             px.rewind()
             tex.setImage(
@@ -367,16 +371,21 @@ internal class MToonApplier(
                 Texture.PixelBufferDescriptor(px, Texture.Format.RGBA, Texture.Type.UBYTE),
             )
             tex.generateMipmaps(engine)
-            // Upload commands execute on the driver thread at the next
-            // beginFrame; without a flush here every pixel buffer stays alive
-            // until then and 20+ 2K textures OOM the 256 MB java heap (measured
-            // on device). Draining per texture keeps at most one buffer pending.
-            engine.flushAndWait()
+            // Filament retains pending pixel buffers until the driver drains them.
+            // Batch the waits at a bounded size to avoid stalling for every texture.
+            pendingUploadBytes += pixelBytes
+            if (pendingUploadBytes >= MAX_PENDING_UPLOAD_BYTES) flushTextureUploads()
             textures.add(tex)
             return tex
         } finally {
             bitmap.recycle()
         }
+    }
+
+    private fun flushTextureUploads() {
+        if (pendingUploadBytes == 0L) return
+        engine.flushAndWait()
+        pendingUploadBytes = 0L
     }
 
     /**
@@ -472,6 +481,7 @@ internal class MToonApplier(
 
     companion object {
         private const val TAG = "MToonApplier"
+        private const val MAX_PENDING_UPLOAD_BYTES = 32L * 1024L * 1024L
         private const val MTOON_PI = 3.14159265f
 
         /**

@@ -41,6 +41,9 @@ internal class LocomotionEngine {
         /** Turn-rate cap (rad/s, ~150°/s) for both in-place turns and walk corrections. */
         private const val TURN_RATE_RAD_PER_S = 2.6f
 
+        /** Angular acceleration and braking for explicit in-place turns (rad/s²). */
+        private const val TURN_ACCEL_RAD_PER_S2 = 14f
+
         /** Start-up speed ramp (seconds) so the first steps don't lurch. */
         private const val EASE_IN_SECONDS = 0.35f
 
@@ -117,9 +120,7 @@ internal class LocomotionEngine {
      * 即到达（照常发 arrived 事件）。startWalk/stopWalk 都会退出本模式。
      */
     private var turnOnly = false
-
-    /** 原地转向的到达容差（rad，~3°）——比行进对齐门更紧，站定就正对。 */
-    private val TURN_ARRIVE_RAD = 0.06f
+    private var turnElapsed = 0f
 
     /**
      * Start (or retarget) a walk. Retargeting mid-walk keeps the heading and
@@ -193,6 +194,7 @@ internal class LocomotionEngine {
             this.targetZ = targetZ
         }
         turnOnly = true
+        turnElapsed = 0f
         phase = WalkPhase.TURNING
         arrivedFlag = false
         return true
@@ -245,9 +247,14 @@ internal class LocomotionEngine {
             }
             val desired = atan2(dx, dz)
             val err = wrapAngle(desired - headingRad)
-            val d = err.coerceIn(-TURN_RATE_RAD_PER_S * dtSeconds, TURN_RATE_RAD_PER_S * dtSeconds)
+            val remaining = abs(err)
+            val rampRate = TURN_ACCEL_RAD_PER_S2 * (turnElapsed + dtSeconds * 0.5f)
+            val brakeRate = sqrt(2f * TURN_ACCEL_RAD_PER_S2 * remaining)
+            val maxStep = minOf(rampRate, brakeRate, TURN_RATE_RAD_PER_S) * dtSeconds
+            turnElapsed += dtSeconds
+            val d = err.coerceIn(-maxStep, maxStep)
             headingRad += d
-            if (abs(err) <= TURN_ARRIVE_RAD) {
+            if (remaining <= maxStep) {
                 turnOnly = false
                 phase = WalkPhase.IDLE
                 arrivedFlag = true

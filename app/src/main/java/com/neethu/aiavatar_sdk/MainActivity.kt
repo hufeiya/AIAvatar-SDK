@@ -69,6 +69,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -154,11 +155,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import android.graphics.BitmapFactory
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -1120,7 +1124,13 @@ private fun DemoScreen(
         if (imported != null) controller.loadModelFromFile(imported.absolutePath, forceReload = force)
         else controller.loadModel("vrms/${uiState.selectedModel}", forceReload = force)
     }
+    val windowInfo = LocalWindowInfo.current
     LaunchedEffect(uiState.selectedModel) {
+        // Let Android deliver the initial focus event before binding a large model on the UI thread.
+        if (controller.state.value is AvatarState.Idle) {
+            withTimeoutOrNull(1_500) { snapshotFlow { windowInfo.isWindowFocused }.first { it } }
+            yield()
+        }
         loadSelectedModel(false)
     }
 

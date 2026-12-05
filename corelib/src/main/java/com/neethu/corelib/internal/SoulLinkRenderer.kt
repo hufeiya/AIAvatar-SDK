@@ -27,11 +27,8 @@ import com.google.android.filament.gltfio.UbershaderProvider
 import com.google.android.filament.utils.KTX1Loader
 import com.google.android.filament.utils.Manipulator
 import com.google.android.filament.utils.ModelViewer
-import com.google.gson.Gson
-import com.google.gson.JsonObject
 import com.neethu.corelib.DriveMath
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.asin
 import kotlin.math.atan2
@@ -85,6 +82,7 @@ import com.neethu.corelib.camera.SolverInput
 import com.neethu.corelib.camera.ShotPose as SolverShotPose
 import com.neethu.corelib.camera.ShotSupervision
 import com.neethu.corelib.camera.ShotSupervision.SupervisionSample as CameraSupervisionSample
+import com.neethu.corelib.stage.internal.HumanoidBoneResolver
 import com.neethu.corelib.vfx.VfxAnchor
 import com.neethu.corelib.vfx.VfxHandle
 import com.neethu.corelib.vfx.VfxInfo
@@ -882,7 +880,6 @@ internal class SoulLinkRenderer(
         // VRMA animation takes priority over built-in animations
         val vrma = vrmaEngine
         if (vrma != null && vrma.isActive()) {
-            if (vrma.consumeIdleSwap()) pendingSpringReset = true
             val elapsed = (frameTimeNanos - vrmaStartTime).toDouble() / 1_000_000_000.0
             vrma.update(elapsed.toFloat())
         } else {
@@ -901,6 +898,7 @@ internal class SoulLinkRenderer(
                 }
             }
         }
+        if (vrma?.consumeIdleSwap() == true) pendingSpringReset = true
 
         // Hips drag offset re-application: runs after the animation pass
         // (which rewrites the hips local transform every frame) and before
@@ -2001,7 +1999,7 @@ internal class SoulLinkRenderer(
                 if (layouts.isNotEmpty()) {
                     finalBuffer = patched
                     mtoonParse = GlbMToon.ParseResult(
-                        isVrm0 = parseVrmMetaVersion(bytes) == "0",
+                        isVrm0 = json.getAsJsonObject("extensions")?.let { it.has("VRM") && !it.has("VRMC_vrm") } == true,
                         materials = materials,
                         meshLayouts = layouts,
                     )
@@ -2035,7 +2033,8 @@ internal class SoulLinkRenderer(
 
             // VRM 0.x models face the opposite direction from VRM 1.0.
             // Apply a 180° Y rotation to the root so the character faces the camera.
-            if (vrmaEngine?.getVrmMetaVersion() == "0") {
+            isVrm0 = vrmaEngine?.getVrmMetaVersion() == "0"
+            if (isVrm0) {
                 val rootEntity = asset.root
                 val tm = modelViewer.engine.transformManager
                 val rootInstance = tm.getInstance(rootEntity)
@@ -2080,25 +2079,21 @@ internal class SoulLinkRenderer(
                 }
             }
 
-            // Resolve the humanoid hips bone for hips-drag (mouse.html semantics)
-            isVrm0 = parseVrmMetaVersion(bytes) == "0"
-            hipsEntity = resolveHipsEntity(asset, bytes)
+            // Resolve the bone table once for locomotion, camera, pose overlays and accessories.
+            boneSemantics = HumanoidBoneResolver.resolveAll(asset, bytes)
+            hipsEntity = resolveHumanoidEntity("hips")
             // 换模型丢弃上一个角色的拖拽位移，基线重新捕获
             hipsDragOffset.fill(0f)
             hipsDragState = HipsDragOffsetSolver.initial()
 
             // Resolve the bones the camera-shot driver frames against
             // (chest falls back spine → upperChest is tried first).
-            headEntity = resolveHumanoidEntity(asset, bytes, "head")
-            chestEntity = resolveHumanoidEntity(asset, bytes, "upperChest", "chest", "spine")
-            spineEntity = resolveHumanoidEntity(asset, bytes, "spine")
-            neckEntity = resolveHumanoidEntity(asset, bytes, "neck")
+            headEntity = resolveHumanoidEntity("head")
+            chestEntity = resolveHumanoidEntity("upperChest", "chest", "spine")
+            spineEntity = resolveHumanoidEntity("spine")
+            neckEntity = resolveHumanoidEntity("neck")
 
-            // 配饰管理器（P1.5 单人桥接）：与团播同构——一次解析全语义表供挂点
-            // 查询（HumanoidBoneResolver 与 AvatarRuntime 共用），管理器随骨架
-            // 重建；spec 解析器/碰撞缝经回调注入，跨模型保留。
-            boneSemantics = com.neethu.corelib.stage.internal.HumanoidBoneResolver
-                .resolveAll(asset, bytes)
+            // 配饰管理器随骨架重建，沿用已经解析的语义表定位挂点。
             ensureAccessoryLoaders()
             accessoryManager = AccessoryManager(
                 host = accessoryHost,
@@ -2125,9 +2120,9 @@ internal class SoulLinkRenderer(
             lookAtEngine = VrmLookAtEngine(modelViewer.engine).also { gaze ->
                 gaze.bind(
                     headEntity,
-                    resolveHumanoidEntity(asset, bytes, "neck"),
-                    resolveHumanoidEntity(asset, bytes, "leftEye"),
-                    resolveHumanoidEntity(asset, bytes, "rightEye"),
+                    resolveHumanoidEntity("neck"),
+                    resolveHumanoidEntity("leftEye"),
+                    resolveHumanoidEntity("rightEye"),
                 )
             }
 
@@ -2137,11 +2132,11 @@ internal class SoulLinkRenderer(
             // model faces +Z).
             breathEngine = VrmBreathEngine(modelViewer.engine).also { breath ->
                 breath.bind(
-                    resolveHumanoidEntity(asset, bytes, "spine"),
-                    resolveHumanoidEntity(asset, bytes, "chest"),
-                    resolveHumanoidEntity(asset, bytes, "upperChest"),
-                    resolveHumanoidEntity(asset, bytes, "leftShoulder"),
-                    resolveHumanoidEntity(asset, bytes, "rightShoulder"),
+                    resolveHumanoidEntity("spine"),
+                    resolveHumanoidEntity("chest"),
+                    resolveHumanoidEntity("upperChest"),
+                    resolveHumanoidEntity("leftShoulder"),
+                    resolveHumanoidEntity("rightShoulder"),
                 )
                 breath.setEnabled(breathEnabled)
                 breath.setSpeaking(breathSpeaking)
@@ -2157,17 +2152,17 @@ internal class SoulLinkRenderer(
                 mimic.bind(
                     neckEntity,
                     headEntity,
-                    resolveHumanoidEntity(asset, bytes, "leftUpperArm"),
-                    resolveHumanoidEntity(asset, bytes, "leftLowerArm"),
-                    resolveHumanoidEntity(asset, bytes, "leftHand"),
-                    resolveHumanoidEntity(asset, bytes, "rightUpperArm"),
-                    resolveHumanoidEntity(asset, bytes, "rightLowerArm"),
-                    resolveHumanoidEntity(asset, bytes, "rightHand"),
-                    resolveHumanoidEntity(asset, bytes, "spine"),
-                    resolveHumanoidEntity(asset, bytes, "chest"),
-                    resolveHumanoidEntity(asset, bytes, "upperChest"),
-                    resolveHumanoidEntity(asset, bytes, "leftShoulder"),
-                    resolveHumanoidEntity(asset, bytes, "rightShoulder"),
+                    resolveHumanoidEntity("leftUpperArm"),
+                    resolveHumanoidEntity("leftLowerArm"),
+                    resolveHumanoidEntity("leftHand"),
+                    resolveHumanoidEntity("rightUpperArm"),
+                    resolveHumanoidEntity("rightLowerArm"),
+                    resolveHumanoidEntity("rightHand"),
+                    resolveHumanoidEntity("spine"),
+                    resolveHumanoidEntity("chest"),
+                    resolveHumanoidEntity("upperChest"),
+                    resolveHumanoidEntity("leftShoulder"),
+                    resolveHumanoidEntity("rightShoulder"),
                 )
             }
 
@@ -2218,76 +2213,8 @@ internal class SoulLinkRenderer(
         }
     }
 
-    /** Detects the VRM meta version ("0" or "1") from GLB bytes. */
-    private fun parseVrmMetaVersion(glbBytes: ByteArray): String {
-        return try {
-            val json = parseGlbJson(glbBytes) ?: return "1"
-            val ext = json.getAsJsonObject("extensions") ?: return "1"
-            if (ext.has("VRMC_vrm")) "1" else if (ext.has("VRM")) "0" else "1"
-        } catch (e: Exception) {
-            "1"
-        }
-    }
-
-    /**
-     * Resolves a humanoid bone node entity by its VRM semantic name(s), trying
-     * each in order (VRM 1.0: `VRMC_vrm.humanoid.humanBones.<name>.node`;
-     * VRM 0.x: `VRM.humanoid.humanBones[]` with `bone == <name>`).
-     * Returns 0 when none of [semantics] resolve.
-     */
-    private fun resolveHumanoidEntity(asset: FilamentAsset, glbBytes: ByteArray, vararg semantics: String): Int {
-        return try {
-            val json = parseGlbJson(glbBytes) ?: return 0
-            val ext = json.getAsJsonObject("extensions") ?: return 0
-            val nodes = json.getAsJsonArray("nodes")
-
-            for (semantic in semantics) {
-                var nodeIndex = -1
-
-                // VRM 1.0
-                ext.getAsJsonObject("VRMC_vrm")?.getAsJsonObject("humanoid")
-                    ?.getAsJsonObject("humanBones")?.getAsJsonObject(semantic)
-                    ?.get("node")?.asInt?.let { nodeIndex = it }
-
-                // VRM 0.x
-                if (nodeIndex < 0) {
-                    ext.getAsJsonObject("VRM")?.getAsJsonObject("humanoid")
-                        ?.getAsJsonArray("humanBones")?.forEach { el ->
-                            val obj = el.asJsonObject
-                            if (obj.get("bone")?.asString == semantic) {
-                                nodeIndex = obj.get("node")?.asInt ?: -1
-                            }
-                        }
-                }
-                if (nodeIndex < 0 || nodes == null) continue
-
-                val nodeName = nodes[nodeIndex].asJsonObject.get("name")?.asString ?: continue
-                asset.getFirstEntityByName(nodeName)?.let { return it }
-            }
-            0
-        } catch (e: Exception) {
-            android.util.Log.w("SoulLinkRenderer", "Failed to resolve humanoid entity", e)
-            0
-        }
-    }
-
-    /** Resolves the humanoid hips node entity for hips-drag (three-vrm mouse.html semantics). */
-    private fun resolveHipsEntity(asset: FilamentAsset, glbBytes: ByteArray): Int {
-        return resolveHumanoidEntity(asset, glbBytes, "hips")
-    }
-
-    private fun parseGlbJson(glbBytes: ByteArray): JsonObject? {
-        val buf = ByteBuffer.wrap(glbBytes).order(ByteOrder.LITTLE_ENDIAN)
-        if (buf.remaining() < 12) return null
-        buf.int; buf.int; buf.int // magic, version, length
-        if (buf.remaining() < 8) return null
-        val chunkLen = buf.int
-        val chunkType = buf.int
-        if (chunkType != 0x4E4F534A) return null
-        val jsonBytes = ByteArray(chunkLen)
-        buf.get(jsonBytes)
-        return Gson().fromJson(String(jsonBytes, Charsets.UTF_8), JsonObject::class.java)
-    }
+    private fun resolveHumanoidEntity(vararg semantics: String): Int =
+        semantics.firstNotNullOfOrNull { name -> boneSemantics[name.lowercase()]?.takeIf { it != 0 } } ?: 0
 
     fun loadEnvironment(iblPath: String) {
         try {
@@ -2635,8 +2562,7 @@ internal class SoulLinkRenderer(
         if (overlayGesture) {
             android.util.Log.i("SoulLinkRenderer", "gesture overlay while walking (upper-body mask, fade=$fade s)")
         }
-        vrmaEngine?.play(loop, speed, fade, mask, null)
-        pendingSpringReset = true
+        if (vrmaEngine?.play(loop, speed, fade, mask, null) == true) pendingSpringReset = true
         notifyVrmaStarted()
     }
 
@@ -2656,10 +2582,9 @@ internal class SoulLinkRenderer(
      * idle loop, so restart the playback clock for a clean phase.
      * P2：[fadeSeconds] > 0 时淡入淡出（步态淡回 idle / 手势 overlay 淡出）。
      */
-    fun stopVrmaAnimation(fadeSeconds: Float = 0f) {
-        vrmaEngine?.stop(fadeSeconds)
+    fun stopVrmaAnimation(fadeSeconds: Float = 0f, keepBase: Boolean = true) {
+        if (vrmaEngine?.stop(fadeSeconds, keepBase) == true) pendingSpringReset = true
         vrmaStartTime = System.nanoTime()
-        pendingSpringReset = true
     }
 
     /**
@@ -3490,8 +3415,7 @@ internal class SoulLinkRenderer(
     ) {
         currentAnimationIndex = -1
         vrmaStartTime = System.nanoTime()
-        vrmaEngine?.play(loop, speed, fadeSeconds, boneMask, extractor)
-        pendingSpringReset = true
+        if (vrmaEngine?.play(loop, speed, fadeSeconds, boneMask, extractor) == true) pendingSpringReset = true
         notifyVrmaStarted()
     }
 
@@ -3688,7 +3612,7 @@ internal class SoulLinkRenderer(
         }
         activeGait = null
         locomotionEngine.stopWalk()
-        stopVrmaAnimation(walkFadeSeconds)
+        stopVrmaAnimation(walkFadeSeconds, keepBase = false)
         val stopClip = walkStopClip
         if (wasWalking && !skippedStartClip && stopClip != null &&
             loadVrmaAnimation(stopClip.clipAssetPath)
@@ -3718,7 +3642,8 @@ internal class SoulLinkRenderer(
         val rad = Math.toRadians(yawDeg.toDouble()).toFloat()
         val tx = s.x + sin(rad) * 1f
         val tz = s.z + cos(rad) * 1f
-        return locomotionEngine.startTurnTo(tx, tz, scenePlacement?.bounds)
+        // The point is only a direction for an in-place turn. Clamping it would change the yaw.
+        return locomotionEngine.startTurnTo(tx, tz, bounds = null)
     }
 
     // ── 模拟量驱动/视角通道（手柄与 ai_cmd pad 共用，docs/gamepad-control-feasibility.md）──
@@ -4080,7 +4005,7 @@ internal class SoulLinkRenderer(
         // 改写 engine 目标），再做本帧状态机更新——同帧生效
         updateLookAxis(dtSeconds)
         updateDriveAxes(mat)
-        val external = activeGait?.extractor != null
+        val external = extractionEnabled && activeGait?.extractor != null
         // 方案 C 每帧自愈：走动中步态槽的提取链断供（base 被手势/待机/停步
         // 淡入时序顶掉成无提取器剪辑，或播放被停）= 提取位移恒 0 而状态机
         // 照常 WALKING → 原地冻结（真机 2026-10-24 遥测实锤）。起步 crossfade
@@ -4154,37 +4079,33 @@ internal class SoulLinkRenderer(
         // 链上——补回同样的倍数，剥离与回灌才严格抵消（否则 unit-cube 大
         // 缩放模型上走动速度差一个数量级，真机实测 0.13 m/s 爬行即此因）。
         // 方向用 root 旋转（归一化，剔除 mat 自带缩放/翻转），乘 renderScale。
-        val extracted = vrmaEngine?.consumeExtractedForwardDelta() ?: 0f
-        if (extracted != 0f && extractionEnabled) {
-            vrmaEngine?.extractorForwardDir()?.let { dir ->
-                val scale = activeGait?.renderScale ?: 1f
-                val step = extracted * scale
-                val c0x = mat[0]; val c0z = mat[2]
-                val c2x = mat[8]; val c2z = mat[10]
-                val l0 = kotlin.math.sqrt(c0x * c0x + c0z * c0z).coerceAtLeast(1e-6f)
-                val l2 = kotlin.math.sqrt(c2x * c2x + c2z * c2z).coerceAtLeast(1e-6f)
-                val wx = (c0x / l0) * dir[0] * step + (c2x / l2) * dir[2] * step
-                val wz = (c0z / l0) * dir[0] * step + (c2z / l2) * dir[2] * step
-                // ★写入点②（方案 C 提取回灌，坑 3 原文物化）：跑步/默认步态就是
-                // 提取模式，只滤写入点①的话提取位移照样穿模——必须同样过坑 12
-                // 共用过滤组件。P1 地面吸附只走写入点①：本写入点 grounded=false
-                // 只动 x/z 不动 y——提取步进的落点 y 由下一帧①在同点采样补齐
-                // （一帧滞后，被 9Hz 吸附平滑吸收）；悬崖归零同理只护程序位移
-                // 路径（现行场景无悬崖，楼梯级差 0.16 ≪ snapDown 0.35 恒在吸附窗内）。
-                commandedX += wx
-                commandedZ += wz
-                val filtered = collisionFilter.filterRootMotion(
-                    mat, wx, 0f, wz,
-                    suspended = collisionSuspended, grounded = false,
-                )
-                mat[12] = filtered.x
-                mat[14] = filtered.z
-                actualX += filtered.actualDx
-                actualZ += filtered.actualDz
-                if (filtered.blocked) frameBlockerId = filtered.colliderId
-                logCollisionBlocked(filtered.blocked, filtered.colliderId, filtered.x, filtered.z)
-                tm.setTransform(instance, mat)
-            }
+        val extracted = vrmaEngine?.consumeExtractedRootMotion()
+        val gait = activeGait
+        if (extracted != null && gait != null && extractionEnabled &&
+            (locomotionEngine.snapshot().phase == com.neethu.corelib.WalkPhase.WALKING || startClipDeadlineNanos != 0L)
+        ) {
+            val stepX = extracted.x * gait.renderScale
+            val stepZ = extracted.z * gait.renderScale
+            val c0x = mat[0]; val c0z = mat[2]
+            val c2x = mat[8]; val c2z = mat[10]
+            val l0 = kotlin.math.sqrt(c0x * c0x + c0z * c0z).coerceAtLeast(1e-6f)
+            val l2 = kotlin.math.sqrt(c2x * c2x + c2z * c2z).coerceAtLeast(1e-6f)
+            val wx = (c0x / l0) * stepX + (c2x / l2) * stepZ
+            val wz = (c0z / l0) * stepX + (c2z / l2) * stepZ
+            // ★写入点②：提取位移也经过碰撞过滤，落点高度由下一帧的地面吸附补齐。
+            commandedX += wx
+            commandedZ += wz
+            val filtered = collisionFilter.filterRootMotion(
+                mat, wx, 0f, wz,
+                suspended = collisionSuspended, grounded = false,
+            )
+            mat[12] = filtered.x
+            mat[14] = filtered.z
+            actualX += filtered.actualDx
+            actualZ += filtered.actualDz
+            if (filtered.blocked) frameBlockerId = filtered.colliderId
+            logCollisionBlocked(filtered.blocked, filtered.colliderId, filtered.x, filtered.z)
+            tm.setTransform(instance, mat)
         }
         // §4.3 步骤 3（坑 8）：WALKING 中实际位移/指令位移连续 N 帧 < 0.1 =
         // 被场景棱柱顶死 → stopWalk + BLOCKED 归因。碰撞全发生在上面两个
@@ -4197,14 +4118,17 @@ internal class SoulLinkRenderer(
         // 链，本期不动。
         if (locomotionEngine.consumeArrived()) {
             val s = locomotionEngine.snapshot()
+            val wasWalking = activeGait != null
             activeGait = null
-            // 到达：配置了停步剪辑就播（one-shot 播完自动接管 idle），否则
-            // crossfade 淡回 idle（fade=0 时硬切，P1 行为）
-            val stopClip = walkStopClip
-            if (stopClip != null && loadVrmaAnimation(stopClip.clipAssetPath)) {
-                playVrmaAnimationInternal(loop = false, speed = 1f, fadeSeconds = 0f, extractor = null)
-            } else {
-                stopVrmaAnimation(walkFadeSeconds)
+            // 原地转向结束时保留正在播的姿势，续腿会自行淡入步态。
+            if (wasWalking) {
+                if (external) vrmaEngine?.setPlaybackSpeed(0f)
+                val stopClip = walkStopClip
+                if (stopClip != null && loadVrmaAnimation(stopClip.clipAssetPath)) {
+                    playVrmaAnimationInternal(loop = false, speed = 1f, fadeSeconds = 0f, extractor = null)
+                } else {
+                    stopVrmaAnimation(walkFadeSeconds, keepBase = false)
+                }
             }
             onWalkFinished?.invoke(com.neethu.corelib.WalkFinished(arrived = true, x = s.x, z = s.z))
         }

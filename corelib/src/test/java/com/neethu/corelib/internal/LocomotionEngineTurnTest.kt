@@ -46,6 +46,29 @@ class LocomotionEngineTurnTest {
     }
 
     @Test
+    fun `explicit turns ease in and out and reach the same heading at 60 and 120 Hz`() {
+        val durations = listOf(60, 120).map { hz ->
+            val engine = LocomotionEngine()
+            assertTrue(engine.startTurnTo(2f, 0f, null))
+            val dt = 1f / hz
+            var heading = 0f
+            val rates = mutableListOf<Float>()
+            while (engine.snapshot().phase != WalkPhase.IDLE && rates.size < 2 * hz) {
+                val motion = engine.update(dt, 0f, 0f, 0f, rootHeadingRad = heading)!!
+                heading += motion.dHeadingRad
+                rates += motion.dHeadingRad / dt
+            }
+            assertTrue("turn did not arrive at $hz Hz", engine.consumeArrived())
+            assertEquals((Math.PI / 2).toFloat(), heading, 0.001f)
+            assertTrue("turn jolted from rest at $hz Hz", rates.first() < 0.3f)
+            assertTrue("turn never accelerated at $hz Hz", rates.max() > 2f)
+            assertTrue("turn jolted to a stop at $hz Hz", rates.last() < 0.3f)
+            rates.size * dt
+        }
+        assertEquals(durations[0], durations[1], 0.05f)
+    }
+
+    @Test
     fun `目标在脚下立即到达不空转`() {
         val engine = LocomotionEngine()
         assertTrue(engine.startTurnTo(0f, 0f, null))

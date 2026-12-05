@@ -1,6 +1,5 @@
 package com.neethu.corelib.internal
 
-import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
@@ -42,6 +41,14 @@ internal class LocomotionExtractor private constructor(
         val loops = (t / duration).toInt()
         return loops * netForwardMeters + sampleForward(t - loops * duration)
     }
+
+    /** 只取本帧播放头走过的区间；一次性剪辑到尾后不再贡献位移。 */
+    fun deltaBetween(previous: Float, current: Float, looping: Boolean): Float =
+        if (looping) {
+            forwardAt(current) - forwardAt(previous)
+        } else {
+            sampleForward(current.coerceAtMost(duration)) - sampleForward(previous.coerceAtMost(duration))
+        }
 
     /** 单循环内的前向位移（关键帧分段线性插值）。 */
     private fun sampleForward(t: Float): Float {
@@ -108,9 +115,10 @@ internal class LocomotionExtractor private constructor(
             // 随模型的 hips 缩放比浮动（bindToModel 的 targetHipsY 可能是
             // 陈旧世界高度，unit-cube 缩放模型上差一个数量级），固定阈值只
             // 能定在素材口径上。
+            val first = delta(0)
             val last = delta(n - 1)
-            val netX = last[0] * scale
-            val netZ = last[2] * scale
+            val netX = (last[0] - first[0]) * scale
+            val netZ = (last[2] - first[2]) * scale
             val netLen = sqrt(netX * netX + netZ * netZ)
             if (netLen / scale < MIN_NET_FORWARD_METERS) return null
             val dirX = netX / netLen
@@ -127,15 +135,45 @@ internal class LocomotionExtractor private constructor(
             val base = forwardAtKey[0]
             for (i in 0 until n) forwardAtKey[i] -= base
 
-            val net = forwardAtKey[n - 1]
-            if (abs(net) / scale < MIN_NET_FORWARD_METERS) return null
             return LocomotionExtractor(
                 duration = clipDuration,
-                netForwardMeters = net,
+                netForwardMeters = forwardAtKey[n - 1],
                 forwardDir = floatArrayOf(dirX, 0f, dirZ),
                 times = times,
                 forwardAtKey = forwardAtKey,
             )
         }
+    }
+}
+
+/** 本帧从步态平移轨道提取的模型空间位移（米）。 */
+internal data class VrmaRootMotionDelta(val x: Float, val z: Float)
+
+/** 在写入世界根节点前，按各槽的动画权重合成方向可不同的步态。 */
+internal class VrmaRootMotion {
+    private var x = 0f
+    private var z = 0f
+
+    fun add(
+        extractor: LocomotionExtractor?,
+        previous: Float,
+        current: Float,
+        looping: Boolean,
+        weight: Float,
+    ) {
+        if (extractor == null || previous == current || weight == 0f) return
+        val step = extractor.deltaBetween(previous, current, looping) * weight
+        x += extractor.forwardDir[0] * step
+        z += extractor.forwardDir[2] * step
+    }
+
+    fun consume(): VrmaRootMotionDelta? {
+        if (x == 0f && z == 0f) return null
+        return VrmaRootMotionDelta(x, z).also { clear() }
+    }
+
+    fun clear() {
+        x = 0f
+        z = 0f
     }
 }

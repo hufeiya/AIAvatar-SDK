@@ -43,6 +43,7 @@ internal class VrmSpringBoneManager(
         /** Length of the virtual tail created for a joint with no child node (model units, per VRM spec). */
         private const val VIRTUAL_TAIL_LENGTH = 0.07f
         private const val VIRTUAL_TAIL_MIN_LENGTH = 0.01f
+        private const val DEFAULT_SUBSTEP_TARGET_HZ = 120f
     }
 
     // ── Data Classes ─────────────────────────────────────────────────────
@@ -82,20 +83,14 @@ internal class VrmSpringBoneManager(
     /** Runtime state for each joint in a chain (updated every frame). */
     private class JointState(
         val entity: Int,              // Filament entity
+        val tailEntity: Int,          // actual tail node, or 0 for a fixed-length virtual tail
         var boneLength: Float,        // world-unit constraint length, refreshed every frame
         val restBoneLength: Float,    // world-unit rest bone length (bind time, fixed)
         val boneAxis: FloatArray,     // joint-local rest direction [x,y,z]
         val restLocalQuat: FloatArray, // [x,y,z,w]
         val restLocalMat: FloatArray, // 4x4 column-major
         var prevTail: FloatArray,     // tail position in CENTER space [x,y,z]
-        var currentTail: FloatArray,  // tail position in CENTER space [x,y,z]
-        val hasVirtualTail: Boolean,  // no real tail node: keep the fixed 7cm length
-        // World position of the TAIL NODE at the end of the previous frame, i.e. the
-        // bone-snapped position headPos + boneDir * restBoneLength (three-vrm reads
-        // child.matrixWorld here). NOT the verlet tail: the verlet tail is a free
-        // particle and would make the measured length grow without bound while the
-        // head keeps moving, locking the chain in the drag direction.
-        val lastTailNodeWorld: FloatArray
+        var currentTail: FloatArray   // tail position in CENTER space [x,y,z]
     )
 
     /** Resolved runtime spring chain with state for each joint. */
@@ -128,6 +123,7 @@ internal class VrmSpringBoneManager(
     private var nodeNames: Map<Int, String> = emptyMap()  // glTF node index → name (diagnostics)
     private var isEnabled: Boolean = true
     private var isInitialized: Boolean = false
+    private var previousSubstepSeconds: Float? = null
 
     /**
      * 外部碰撞体（P2-3 配饰实验，docs/accessory-feasibility.md §5.6）：
@@ -319,7 +315,7 @@ internal class VrmSpringBoneManager(
                 // Bone axis (joint-local) and length from the resolved tail node
                 var boneAxis: FloatArray? = null
                 var boneLength = 0f
-                var isVirtualTail = false
+                var boundTailEntity = 0
                 val tailEntity = joint.tailNodeIndex?.let { nodeEntityMap[it] }
                 if (tailEntity != null && tailEntity != 0) {
                     val tailInstance = tm.getInstance(tailEntity)
@@ -334,6 +330,7 @@ internal class VrmSpringBoneManager(
                         boneLength = vecLength(worldDir)
                         if (boneLength > 1e-6f) {
                             boneAxis = normalizeVec(quatRotateVec(invWorldQuat, worldDir))
+                            boundTailEntity = tailEntity
                         }
                     }
                 }
@@ -341,7 +338,6 @@ internal class VrmSpringBoneManager(
                 if (boneAxis == null) {
                     // Virtual tail: 7 cm along the hierarchy parent→node direction (VRM spec).
                     // The length is scaled into world units of the asset root.
-                    isVirtualTail = true
                     val parentWorldPos = nodeParent[joint.nodeIndex]
                         ?.let { nodeEntityMap[it] }
                         ?.takeIf { it != 0 }
@@ -378,15 +374,14 @@ internal class VrmSpringBoneManager(
 
                 jointStates.add(JointState(
                     entity = entity,
+                    tailEntity = boundTailEntity,
                     boneLength = boneLength,
                     restBoneLength = boneLength,
                     boneAxis = boneAxis,
                     restLocalQuat = localQuat,
                     restLocalMat = localMat.clone(),
                     prevTail = tailCenter.clone(),
-                    currentTail = tailCenter.clone(),
-                    hasVirtualTail = isVirtualTail,
-                    lastTailNodeWorld = tailWorld.clone()
+                    currentTail = tailCenter.clone()
                 ))
                 validParams.add(joint)
             }
@@ -409,6 +404,7 @@ internal class VrmSpringBoneManager(
         }
 
         runtimeSprings = springs
+        previousSubstepSeconds = null
         isInitialized = true
         val centered = springs.count { it.centerEntity != 0 }
         Log.i(TAG, "Bound ${springs.size} spring chains, " +
@@ -417,22 +413,19 @@ internal class VrmSpringBoneManager(
 
     // ── Physics Update (called every frame) ──────────────────────────────
 
-    /**
-     * Update spring bone simulation. Call after animation update, before render.
-     * @param deltaTime Seconds since last frame, clamped to [0.001, 0.05].
-     */
     /** 子步进目标(2026-11-10 XR 调优):update() 内以 ceil(dt·targetHz) 做子步,
      *  默认 120Hz。XR 桥(XrAvatarMount)经 SoulLink 透传设 45:dt 27.8ms→2 步、
      *  13.9ms→1 步,弹簧块 9~10ms 降一半以上(剖析见 SoulLinkRenderer)。 */
-    @Volatile var substepTargetHz: Float = 120f
+    @Volatile var substepTargetHz: Float = DEFAULT_SUBSTEP_TARGET_HZ
 
     /** 碰撞体总开关(2026-11-10 XR A/B):false=跳过模型自带+外部碰撞体遍历。
      *  动机:转头时发丝链激烈甩动疑为碰撞体互推失稳(豆包头发频闪同病),
      *  关碰撞体即可与「弹簧开但无碰撞」对照定位。 */
     @Volatile var collidersEnabled: Boolean = true
 
+    /** Update after the animated pose has been applied and before rendering. */
     fun update(deltaTime: Float) {
-        if (!isEnabled || !isInitialized) return
+        if (!isEnabled || !isInitialized || !deltaTime.isFinite() || deltaTime <= 0f) return
 
         val tm = engine.transformManager
 
@@ -457,9 +450,13 @@ internal class VrmSpringBoneManager(
         // Substep the integration so no single step exceeds ~1/substepTargetHz: a
         // long frame (jank) would otherwise inject an outsized inertia/stiffness
         // step into the Verlet state and send the chains flailing.
-        val steps = max(1, kotlin.math.ceil(deltaTime * substepTargetHz).toInt().coerceAtMost(8))
+        val targetHz = substepTargetHz.takeIf { it.isFinite() && it > 0f } ?: DEFAULT_SUBSTEP_TARGET_HZ
+        val steps = max(1, kotlin.math.ceil(deltaTime * targetHz).toInt().coerceAtMost(8))
         val sdt = deltaTime / steps
-        repeat(steps) { stepSprings(sdt, tm) }
+        repeat(steps) {
+            stepSprings(SpringBoneStep(sdt, previousSubstepSeconds, targetHz), tm)
+            previousSubstepSeconds = sdt
+        }
 
         if (debugLogEnabled && ++debugLogFrameCounter % 60 == 0) {
             debugLogState(tm)
@@ -519,7 +516,8 @@ internal class VrmSpringBoneManager(
         nodeEntities.entries.firstOrNull { it.value == entity }?.key?.let { nodeNames[it] }
 
     /** Runs one integration substep over all springs. */
-    private fun stepSprings(deltaTime: Float, tm: TransformManager) {
+    private fun stepSprings(step: SpringBoneStep, tm: TransformManager) {
+        val tailWorldMat = FloatArray(16)
         for (spring in runtimeSprings) {
             // Center-space conversion (world space when null)
             val centerWorld = spring.centerWorld
@@ -538,18 +536,21 @@ internal class VrmSpringBoneManager(
                 val headPos = floatArrayOf(worldMat[12], worldMat[13], worldMat[14])
                 val worldScale = vecLength(floatArrayOf(worldMat[0], worldMat[1], worldMat[2]))
 
-                // ── Per-frame bone length (three-vrm _calcWorldSpaceBoneLength) ──
-                // three-vrm measures the length against the tail NODE's world position
-                // from the end of the previous frame, which slackens the constraint by
-                // exactly the per-frame head displacement and absorbs fast animation
-                // motion. Joints with a virtual tail keep their fixed 7cm length.
-                if (!state.hasVirtualTail) {
-                    val lenX = state.lastTailNodeWorld[0] - headPos[0]
-                    val lenY = state.lastTailNodeWorld[1] - headPos[1]
-                    val lenZ = state.lastTailNodeWorld[2] - headPos[2]
-                    val newLen = vecLength(floatArrayOf(lenX, lenY, lenZ))
-                    if (newLen > 1e-6f) {
-                        state.boneLength = newLen
+                // Measure both endpoints in the current pose. Pairing the new head with
+                // last frame's tail makes walking and turning appear to stretch the bone.
+                if (state.tailEntity != 0) {
+                    val tailInstance = tm.getInstance(state.tailEntity)
+                    if (tailInstance != 0) {
+                        tm.getWorldTransform(tailInstance, tailWorldMat)
+                        val dx = tailWorldMat[12] - headPos[0]
+                        val dy = tailWorldMat[13] - headPos[1]
+                        val dz = tailWorldMat[14] - headPos[2]
+                        val length = sqrt(dx * dx + dy * dy + dz * dz)
+                        state.boneLength = if (length.isFinite() && length > 1e-6f) {
+                            length
+                        } else {
+                            state.restBoneLength
+                        }
                     }
                 }
 
@@ -577,11 +578,13 @@ internal class VrmSpringBoneManager(
                 // Inertia integrates in CENTER space (three-vrm VRMSpringBoneJoint.update):
                 // when the spring has a center node and the whole model is moved/rotated,
                 // the tails move with it and produce no false reaction.
-                val dragFactor = 1f - params.dragForce
+                val drag = params.dragForce.coerceIn(0f, 1f)
+                val retention = step.retention(drag)
+                val inertiaScale = retention * step.inertiaTimeScale
                 val nextTailCenter = floatArrayOf(
-                    state.currentTail[0] + (state.currentTail[0] - state.prevTail[0]) * dragFactor,
-                    state.currentTail[1] + (state.currentTail[1] - state.prevTail[1]) * dragFactor,
-                    state.currentTail[2] + (state.currentTail[2] - state.prevTail[2]) * dragFactor
+                    state.currentTail[0] + (state.currentTail[0] - state.prevTail[0]) * inertiaScale,
+                    state.currentTail[1] + (state.currentTail[1] - state.prevTail[1]) * inertiaScale,
+                    state.currentTail[2] + (state.currentTail[2] - state.prevTail[2]) * inertiaScale
                 )
 
                 // Convert the tail point to world space
@@ -590,14 +593,16 @@ internal class VrmSpringBoneManager(
                 // Stiffness: pull toward the rest bone direction; gravity: world-space down.
                 val combinedRot = quatMultiply(parentRot, state.restLocalQuat)
                 val stiffnessDir = quatRotateVec(combinedRot, state.boneAxis)
+                val forceSeconds = step.forceSeconds(drag, retention)
+                val stiffnessStep = params.stiffness * forceSeconds
                 // 风外力与重力同点叠加（世界系；调用方限幅防 Verlet 失稳）
                 var nextTail = floatArrayOf(
-                    converted[0] + stiffnessDir[0] * params.stiffness * deltaTime
-                            + (params.gravityDir[0] * params.gravityPower + windAccel[0]) * deltaTime,
-                    converted[1] + stiffnessDir[1] * params.stiffness * deltaTime
-                            + (params.gravityDir[1] * params.gravityPower + windAccel[1]) * deltaTime,
-                    converted[2] + stiffnessDir[2] * params.stiffness * deltaTime
-                            + (params.gravityDir[2] * params.gravityPower + windAccel[2]) * deltaTime
+                    converted[0] + stiffnessDir[0] * stiffnessStep +
+                        (params.gravityDir[0] * params.gravityPower + windAccel[0]) * forceSeconds,
+                    converted[1] + stiffnessDir[1] * stiffnessStep +
+                        (params.gravityDir[1] * params.gravityPower + windAccel[1]) * forceSeconds,
+                    converted[2] + stiffnessDir[2] * stiffnessStep +
+                        (params.gravityDir[2] * params.gravityPower + windAccel[2]) * forceSeconds
                 )
 
                 // ── Length Constraint ──
@@ -668,13 +673,6 @@ internal class VrmSpringBoneManager(
                 quaternionToMatrix(newLocalRot, localMat)
                 localMat[12] = tx; localMat[13] = ty; localMat[14] = tz
                 tm.setTransform(instance, localMat)
-
-                // Record where the tail NODE now sits (bone-snapped: head + dir * restLen).
-                // `currentDir` is the final bone direction, so this is exactly what
-                // three-vrm reads from child.matrixWorld on the next frame.
-                state.lastTailNodeWorld[0] = headPos[0] + currentDir[0] * state.restBoneLength
-                state.lastTailNodeWorld[1] = headPos[1] + currentDir[1] * state.restBoneLength
-                state.lastTailNodeWorld[2] = headPos[2] + currentDir[2] * state.restBoneLength
             }
         }
     }
@@ -685,6 +683,7 @@ internal class VrmSpringBoneManager(
      */
     fun reset() {
         if (!isInitialized) return
+        previousSubstepSeconds = null
         val tm = engine.transformManager
 
         for (spring in runtimeSprings) {
@@ -711,6 +710,7 @@ internal class VrmSpringBoneManager(
                 val headPos = floatArrayOf(worldMat[12], worldMat[13], worldMat[14])
                 val worldQuat = matrixToQuaternion(worldMat)
                 val worldBoneDir = quatRotateVec(worldQuat, state.boneAxis)
+                state.boneLength = state.restBoneLength
                 val tailWorld = floatArrayOf(
                     headPos[0] + worldBoneDir[0] * state.boneLength,
                     headPos[1] + worldBoneDir[1] * state.boneLength,
@@ -719,8 +719,6 @@ internal class VrmSpringBoneManager(
                 val tailCenter = centerWorldInv?.let { mat4MulPoint(it, tailWorld) } ?: tailWorld
                 state.prevTail = tailCenter.clone()
                 state.currentTail = tailCenter.clone()
-                tailWorld.copyInto(state.lastTailNodeWorld)
-                state.boneLength = state.restBoneLength
             }
         }
     }

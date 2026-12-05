@@ -400,7 +400,6 @@ internal class AvatarRuntime(
         // VRMA 优先于内置动画
         val vrma = vrmaEngine
         if (vrma != null && vrma.isActive()) {
-            if (vrma.consumeIdleSwap()) pendingSpringReset = true
             val elapsed = (frameTimeNanos - vrmaStartTime).toDouble() / 1_000_000_000.0
             vrma.update(elapsed.toFloat())
         } else {
@@ -417,6 +416,7 @@ internal class AvatarRuntime(
                 }
             }
         }
+        if (vrma?.consumeIdleSwap() == true) pendingSpringReset = true
 
         applyHipsDragOffset(hipsBefore)
         updateLocomotion(dt)
@@ -689,9 +689,8 @@ internal class AvatarRuntime(
     ) {
         currentAnimationIndex = -1
         vrmaStartTime = System.nanoTime()
-        vrmaEngine?.play(loop, speed, fadeSeconds, boneMask, extractor)
+        if (vrmaEngine?.play(loop, speed, fadeSeconds, boneMask, extractor) == true) pendingSpringReset = true
         notifyVrmaStarted(loop)
-        pendingSpringReset = true
     }
 
     /**
@@ -813,7 +812,7 @@ internal class AvatarRuntime(
         activeGait = null
         blockedWalkWindow.reset()
         locomotionEngine.stopWalk()
-        stopVrmaAnimation(walkFadeSeconds)
+        stopVrmaAnimation(walkFadeSeconds, keepBase = false)
         val stopClip = walkStopClip
         if (wasWalking && !skippedStartClip && stopClip != null &&
             loadVrmaAnimation(stopClip.clipAssetPath)
@@ -874,7 +873,7 @@ internal class AvatarRuntime(
 
         val mat = FloatArray(16)
         tm.getTransform(instance, mat)
-        val external = activeGait?.extractor != null
+        val external = extractionEnabled && activeGait?.extractor != null
         // 方案 C 每帧自愈（单虚拟人同款）：走动中提取链断供（base 被手势/
         // 待机顶掉成无提取器剪辑）= 位移恒 0 而状态机照常 WALKING → 原地冻结。
         if (external && locomotionEngine.snapshot().phase != com.neethu.corelib.WalkPhase.IDLE &&
@@ -937,35 +936,33 @@ internal class AvatarRuntime(
             resetWalkStallWatchdog()
         }
         // 方案 C 提取回灌（骨骼写入位移被 root→hips 链路放大，补回同倍数）
-        val extracted = vrmaEngine?.consumeExtractedForwardDelta() ?: 0f
-        if (extracted != 0f && extractionEnabled) {
-            vrmaEngine?.extractorForwardDir()?.let { dir ->
-                val scale = activeGait?.renderScale ?: 1f
-                val step = extracted * scale
-                val c0x = mat[0]; val c0z = mat[2]
-                val c2x = mat[8]; val c2z = mat[10]
-                val l0 = kotlin.math.sqrt(c0x * c0x + c0z * c0z).coerceAtLeast(1e-6f)
-                val l2 = kotlin.math.sqrt(c2x * c2x + c2z * c2z).coerceAtLeast(1e-6f)
-                val wx = (c0x / l0) * dir[0] * step + (c2x / l2) * dir[2] * step
-                val wz = (c0z / l0) * dir[0] * step + (c2z / l2) * dir[2] * step
-                // ★写入点②（方案 C 提取回灌，坑 3）：跑步/默认步态就是提取模式，
-                // 只滤写入点①的话提取位移照样穿模——同样过坑 12 共用过滤组件
-                // （grounded=false 只动 x/z，落点 y 由下一帧写入点①在同点采样
-                // 补齐，一帧滞后被吸附平滑吸收）。
-                commandedX += wx
-                commandedZ += wz
-                val filtered = collisionFilter.filterRootMotion(
-                    mat, wx, 0f, wz,
-                    suspended = collisionSuspended, grounded = false,
-                    selfId = id,
-                )
-                mat[12] = filtered.x
-                mat[14] = filtered.z
-                tm.setTransform(instance, mat)
-                actualX += filtered.actualDx
-                actualZ += filtered.actualDz
-                if (filtered.blocked) frameBlockerId = filtered.colliderId
-            }
+        val extracted = vrmaEngine?.consumeExtractedRootMotion()
+        val gait = activeGait
+        if (extracted != null && gait != null && extractionEnabled &&
+            (locomotionEngine.snapshot().phase == com.neethu.corelib.WalkPhase.WALKING || startClipDeadlineNanos != 0L)
+        ) {
+            val stepX = extracted.x * gait.renderScale
+            val stepZ = extracted.z * gait.renderScale
+            val c0x = mat[0]; val c0z = mat[2]
+            val c2x = mat[8]; val c2z = mat[10]
+            val l0 = kotlin.math.sqrt(c0x * c0x + c0z * c0z).coerceAtLeast(1e-6f)
+            val l2 = kotlin.math.sqrt(c2x * c2x + c2z * c2z).coerceAtLeast(1e-6f)
+            val wx = (c0x / l0) * stepX + (c2x / l2) * stepZ
+            val wz = (c0z / l0) * stepX + (c2z / l2) * stepZ
+            // ★写入点②：提取位移也经过碰撞过滤，落点高度由下一帧的地面吸附补齐。
+            commandedX += wx
+            commandedZ += wz
+            val filtered = collisionFilter.filterRootMotion(
+                mat, wx, 0f, wz,
+                suspended = collisionSuspended, grounded = false,
+                selfId = id,
+            )
+            mat[12] = filtered.x
+            mat[14] = filtered.z
+            tm.setTransform(instance, mat)
+            actualX += filtered.actualDx
+            actualZ += filtered.actualDz
+            if (filtered.blocked) frameBlockerId = filtered.colliderId
         }
         // §4.3 步骤 3（坑 8，SoulLinkRenderer 同源镜像）：WALKING 中实际位移/
         // 指令位移连续 N 帧 < 0.1 = 被棱柱或别人顶死 → stopWalk + BLOCKED 归因
@@ -983,11 +980,12 @@ internal class AvatarRuntime(
             val wasWalking = activeGait != null
             activeGait = null
             if (wasWalking) {
+                if (external) vrmaEngine?.setPlaybackSpeed(0f)
                 val stopClip = walkStopClip
                 if (stopClip != null && loadVrmaAnimation(stopClip.clipAssetPath)) {
                     playVrmaAnimationInternal(loop = false, speed = 1f, fadeSeconds = 0f, extractor = null)
                 } else {
-                    stopVrmaAnimation(walkFadeSeconds)
+                    stopVrmaAnimation(walkFadeSeconds, keepBase = false)
                 }
             }
             onWalkFinished?.invoke(WalkFinished(arrived = true, x = s.x, z = s.z, avatarId = id))
@@ -1232,15 +1230,13 @@ internal class AvatarRuntime(
             locomotionEngine.snapshot().phase != com.neethu.corelib.WalkPhase.IDLE
         val mask = if (overlayGesture) VrmaAnimationEngine.UPPER_BODY_BONES else boneMask
         val fade = if (overlayGesture && fadeSeconds <= 0f) 0.2f else fadeSeconds
-        vrmaEngine?.play(loop, speed, fade, mask, null)
+        if (vrmaEngine?.play(loop, speed, fade, mask, null) == true) pendingSpringReset = true
         notifyVrmaStarted(loop)
-        pendingSpringReset = true
     }
 
-    fun stopVrmaAnimation(fadeSeconds: Float = 0f) {
-        vrmaEngine?.stop(fadeSeconds)
+    fun stopVrmaAnimation(fadeSeconds: Float = 0f, keepBase: Boolean = true) {
+        if (vrmaEngine?.stop(fadeSeconds, keepBase) == true) pendingSpringReset = true
         vrmaStartTime = System.nanoTime()
-        pendingSpringReset = true
     }
 
     fun getVrmaDuration(): Float = vrmaEngine?.getDuration() ?: 0f

@@ -100,6 +100,65 @@ class LocomotionExtractorTest {
     }
 
     @Test
+    fun `initial hips offset does not bias travel direction`() {
+        val t = track(1f, 3) { time -> floatArrayOf(5f, 0f, 2f - time) }
+        val ex = requireNotNull(LocomotionExtractor.analyze(t, rest, false, 1f, 1f))
+        assertEquals(0f, ex.forwardDir[0], 1e-5f)
+        assertEquals(-1f, ex.forwardDir[2], 1e-5f)
+        assertEquals(1f, ex.netForwardMeters, 1e-5f)
+    }
+
+    @Test
+    fun `gait fade integrates continuously across refresh rates and resumes at current playhead`() {
+        val t = track(1f, 5) { time -> floatArrayOf(0f, 0f, time) }
+        val ex = requireNotNull(LocomotionExtractor.analyze(t, rest, false, 1f, 1f))
+        for (fps in listOf(24, 60, 120)) {
+            val motion = VrmaRootMotion()
+            var traveled = 0f
+            val dt = 1f / fps
+            for (frame in 1..fps / 4) {
+                val previous = (frame - 1) * dt
+                val current = frame * dt
+                val weight = (previous + current) * 2f
+                motion.add(ex, previous, current, looping = true, weight = weight)
+                val delta = requireNotNull(motion.consume())
+                assertTrue(delta.z in 0f..(dt + 1e-5f))
+                traveled += delta.z
+            }
+            assertEquals(0.125f, traveled, 1e-5f)
+            motion.add(ex, 0.25f, 0.25f + dt, looping = true, weight = 1f)
+            assertEquals(dt, requireNotNull(motion.consume()).z, 1e-5f)
+            assertNull(motion.consume())
+        }
+    }
+
+    @Test
+    fun `mixing two gait directions preserves each frame's local interval`() {
+        val forward = track(1f, 3) { time -> floatArrayOf(0f, 0f, time) }
+        val sideways = track(1f, 3) { time -> floatArrayOf(-time, 0f, 0f) }
+        val from = requireNotNull(LocomotionExtractor.analyze(forward, rest, false, 1f, 1f))
+        val to = requireNotNull(LocomotionExtractor.analyze(sideways, rest, false, 1f, 1f))
+        val motion = VrmaRootMotion()
+
+        // Outgoing gait crosses a loop boundary while the incoming clip is still fading in.
+        motion.add(from, 3.99f, 4.01f, looping = true, weight = 0.75f)
+        motion.add(to, 0.10f, 0.12f, looping = true, weight = 0.25f)
+        val delta = requireNotNull(motion.consume())
+
+        assertEquals(-0.005f, delta.x, 1e-5f)
+        assertEquals(0.015f, delta.z, 1e-5f)
+    }
+
+    @Test
+    fun `one shot root motion stops at the clip end`() {
+        val t = track(1f, 3) { time -> floatArrayOf(0f, 0f, time * 2f) }
+        val ex = requireNotNull(LocomotionExtractor.analyze(t, rest, false, 1f, 1f))
+
+        assertEquals(0.02f, ex.deltaBetween(0.99f, 1.01f, looping = false), 1e-5f)
+        assertEquals(0f, ex.deltaBetween(1.01f, 1.03f, looping = false), 1e-5f)
+    }
+
+    @Test
     fun `degenerate inputs return null`() {
         assertNull(LocomotionExtractor.analyze(null, rest, false, 1f, 1f))
         val rot = VrmaParser.HumanoidTrack("hips", "rotation", floatArrayOf(0f, 1f), FloatArray(8) { 0f })
